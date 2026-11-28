@@ -114,6 +114,10 @@ describe("MCP wrapper: notion_upload_file", () => {
     const dir = await mkdtemp(join(tmpdir(), "notion-mcp-upload-"));
     const path = join(dir, "probe.pdf");
     await writeFile(path, Buffer.from("%PDF-1.4\nprobe"));
+    // v3.6 explicitly confines path uploads; MCP-transferred temp files need
+    // a per-invocation root, not a global exception for AppData paths.
+    const priorUploadRoot = process.env.NOTION_UPLOAD_ROOT;
+    process.env.NOTION_UPLOAD_ROOT = dir;
     notionStub.fileUploads.create.mockResolvedValue({ id: "fu-probe", status: "pending" });
     notionStub.fileUploads.send.mockResolvedValue({
       id: "fu-probe",
@@ -138,6 +142,8 @@ describe("MCP wrapper: notion_upload_file", () => {
       });
       expect(notionStub.fileUploads.send).toHaveBeenCalledTimes(1);
     } finally {
+      if (priorUploadRoot === undefined) delete process.env.NOTION_UPLOAD_ROOT;
+      else process.env.NOTION_UPLOAD_ROOT = priorUploadRoot;
       await rm(dir, { recursive: true, force: true });
     }
   });

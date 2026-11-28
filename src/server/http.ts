@@ -225,7 +225,6 @@ export async function startHttp(
   const bindError = unauthenticatedBindError(config);
   if (bindError) throw new Error(bindError);
   setActiveTransport("http");
-
   // Legacy leg: one transport per session; the connected server lives behind it.
   const transports: Record<string, NodeStreamableHTTPServerTransport> = {};
   // A 2025-era client that goes away without a DELETE would leave its session
@@ -296,13 +295,17 @@ export async function startHttp(
 
   // Bind first so we know the real port (PORT=0 -> OS-assigned) before building
   // the DNS-rebinding allowlist. Reject (don't hang) on a bind failure like EADDRINUSE.
-  await new Promise<void>((resolve, reject) => {
-    httpServer.once("error", reject);
-    httpServer.listen(config.port, config.host, () => {
-      httpServer.removeListener("error", reject);
-      resolve();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      httpServer.once("error", reject);
+      httpServer.listen(config.port, config.host, () => {
+        httpServer.removeListener("error", reject);
+        resolve();
+      });
     });
-  });
+  } catch (error) {
+    throw error;
+  }
   const addr = httpServer.address();
   const port = typeof addr === "object" && addr ? addr.port : config.port;
 
