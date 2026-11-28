@@ -417,11 +417,15 @@ register({
       asSdk<CreateViewQueryBody>({ view_id, page_size: pageSize })
     )) as unknown as ViewQueryPage;
     const queryId = first.id;
+    const validQueryId = typeof queryId === "string" && queryId.trim().length > 0;
     const totalCount = first.total_count;
 
     // Notion creates a server-side view-query job even for the first page.
     // Release it for every exit path, including a failed follow-up page.
     const cleanupQuery = async () => {
+      // A malformed create response cannot identify the job to delete.
+      // Never send an undefined, empty, or whitespace-only query_id.
+      if (!validQueryId) return;
       try {
         await notion.views.queries.delete(
           asSdk<DeleteViewQueryBody>({ view_id, query_id: queryId })
@@ -434,8 +438,9 @@ register({
     // Do not silently manufacture a complete empty result if the upstream
     // query API omits essential row/completion metadata. A partial/malformed
     // response is an error, not proof that all rows were retrieved.
-    const validatePage = (page: ViewQueryPage): OperationResult<unknown> | null => {
-      if (!Array.isArray(page?.results) || typeof page.has_more !== "boolean" ||
+    const validatePage = (page: ViewQueryPage, isFirst = false): OperationResult<unknown> | null => {
+      if ((isFirst && !validQueryId) ||
+          !Array.isArray(page?.results) || typeof page.has_more !== "boolean" ||
           page.results.some((row) => !row || typeof row.id !== "string" || !row.id)) {
         return { ok: false, error: {
           code: "view_query_response_incomplete",
@@ -447,7 +452,7 @@ register({
     };
 
     try {
-      const malformedFirst = validatePage(first);
+      const malformedFirst = validatePage(first, true);
       if (malformedFirst) return malformedFirst;
       if (!paginate) {
         const rows = await hydrateIds(first.results);

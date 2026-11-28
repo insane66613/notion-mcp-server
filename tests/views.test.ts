@@ -138,6 +138,26 @@ describe("list_views", () => {
 
 describe("query_view", () => {
   it.each([
+    { label: "missing", id: undefined },
+    { label: "empty", id: "" },
+    { label: "whitespace", id: "   " },
+  ])("rejects an invalid initial query job ID ($label) before hydration or cleanup", async ({ id }) => {
+    notionStub.views.queries.create.mockResolvedValue({
+      ...(id === undefined ? {} : { id }),
+      results: [{ id: "p-1" }], has_more: true, next_cursor: "c1",
+    });
+    const response = await dispatch("query_view", {
+      view_id: "v-1", hydrate: false, paginate: true,
+    });
+    expect(response).toMatchObject({
+      ok: false, error: { code: "view_query_response_incomplete" },
+    });
+    expect(notionStub.views.queries.results).not.toHaveBeenCalled();
+    expect(notionStub.views.queries.delete).not.toHaveBeenCalled();
+    expect(notionStub.pages.retrieve).not.toHaveBeenCalled();
+  });
+
+  it.each([
     { id: "q-no-rows", has_more: false },
     { id: "q-no-completion", results: [{ id: "p-1" }] },
   ])("rejects malformed upstream query metadata instead of claiming completeness: %j", async (first) => {
