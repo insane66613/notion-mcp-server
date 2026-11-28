@@ -7,7 +7,7 @@ import { tryHandler } from "../utils/handler.js";
 import { slimView, slimPage, truncatedRowWarnings } from "../utils/slim.js";
 import { mapWithConcurrency } from "../dispatch/concurrency.js";
 import { stableStringify } from "../utils/stable-json.js";
-import { WHERE_SCHEMA, compileWhere } from "../schema/filter-dsl.js";
+import { WHERE_SCHEMA, compileWhere, type PropertyTypes } from "../schema/filter-dsl.js";
 import {
   asSdk,
   type CreateViewBody,
@@ -124,44 +124,46 @@ async function resolveViewTarget(
   return { data_source_id: sources[0].id, database_id };
 }
 
-// Saved quick filters are keyed by data-source property name or ID.
-// Their values are property-filter conditions without a nested "property"
-// selector. Validate the shape before any mutating Notion API request.
+// Quick-filter values are property conditions without their own property selector.
+// A PATCH can remove one pinned key using null; CREATE cannot.
 const quickFiltersSchema = (allowSelectiveClear: boolean) =>
   z.record(z.string().min(1), z.unknown()).superRefine((input, ctx) => {
-  for (const [property, condition] of Object.entries(input)) {
-    if (allowSelectiveClear && condition === null) continue;
-    if (!condition || typeof condition !== "object" || Array.isArray(condition) ||
-        Object.keys(condition).length === 0 ||
-        Object.prototype.hasOwnProperty.call(condition, "property") ||
-        Object.prototype.hasOwnProperty.call(condition, "and") ||
-        Object.prototype.hasOwnProperty.call(condition, "or")) {
-      ctx.addIssue({ code: "custom", path: [property],
-        message: "A quick filter must be a nonempty property condition without property/and/or." });
+    for (const [property, condition] of Object.entries(input)) {
+      if (allowSelectiveClear && condition === null) continue;
+      if (!condition || typeof condition !== "object" || Array.isArray(condition) ||
+          Object.keys(condition).length === 0 ||
+          ["property", "and", "or"].some((key) =>
+            Object.prototype.hasOwnProperty.call(condition, key))) {
+        ctx.addIssue({ code: "custom", path: [property],
+          message: "Quick filters require a nonempty property condition without property/and/or." });
+      }
     }
-  }
-});
+  });
 const QUICK_FILTERS_SCHEMA = quickFiltersSchema(false);
 const QUICK_FILTER_PATCH_SCHEMA = quickFiltersSchema(true);
 
-// Compile the typed `where` DSL into a Notion filter, or pass `filter` through.
+// Validate mutually exclusive filter inputs before making any API requests.
+function viewFilterConflict(where: unknown, filter: unknown): OpError | undefined {
+  if (where === undefined || filter === undefined) return undefined;
+  return {
+    code: "filter_conflict",
+    message: "Pass `where` (typed DSL) or `filter` (raw JSON), not both.",
+    fix: "Use exactly one of `where` or `filter`.",
+  };
+}
+
+// Use the data source's property types when compiling `where`, rather than
+// misinferring (for example) a status property's string as a select.
 function compileViewFilter(
   where: unknown,
-  filter: unknown
+  filter: unknown,
+  propertyTypes?: PropertyTypes
 ): { ok: true; filter?: unknown } | { ok: false; error: OpError } {
-  if (where !== undefined && filter !== undefined) {
-    return {
-      ok: false,
-      error: {
-        code: "filter_conflict",
-        message: "Pass `where` (typed DSL) or `filter` (raw JSON), not both.",
-        fix: "Use exactly one of `where` or `filter`.",
-      },
-    };
-  }
+  const conflict = viewFilterConflict(where, filter);
+  if (conflict) return { ok: false, error: conflict };
   if (where !== undefined) {
     try {
-      return { ok: true, filter: compileWhere(where as never) };
+      return { ok: true, filter: compileWhere(where as never, propertyTypes) };
     } catch (err) {
       return {
         ok: false,
@@ -175,6 +177,41 @@ function compileViewFilter(
   }
   if (filter !== undefined) return { ok: true, filter };
   return { ok: true };
+}
+
+// Reject missing/unusable schemas rather than silently falling back to value
+// inference, which is precisely what caused the status/select false conflict.
+type ViewFilterProperties = Record<string, { id?: string; type: string }>;
+async function resolveViewFilterProperties(
+  notion: ClientInstance,
+  dataSourceId: string
+): Promise<{ ok: true; properties: ViewFilterProperties } | { ok: false; error: OpError }> {
+  try {
+    const source = await notion.dataSources.retrieve({ data_source_id: dataSourceId });
+    const properties = (source as { properties?: unknown }).properties;
+    if (
+      !properties || typeof properties !== "object" || Array.isArray(properties) ||
+      Object.keys(properties).length === 0 ||
+      Object.values(properties).some(
+        (item) => !item || typeof item !== "object" || Array.isArray(item) ||
+          typeof (item as { type?: unknown }).type !== "string" ||
+          (item as { type: string }).type.trim().length === 0
+      )
+    ) {
+      return { ok: false, error: {
+        code: "view_filter_schema_unavailable",
+        message: "The data source did not return usable property types.",
+        fix: "Verify the target data_source_id and its schema before retrying.",
+      } };
+    }
+    return { ok: true, properties: properties as ViewFilterProperties };
+  } catch {
+    return { ok: false, error: {
+      code: "view_filter_schema_unavailable",
+      message: "The data source's property types could not be retrieved.",
+      fix: "Verify data source access and retry only after checking its schema.",
+    } };
+  }
 }
 
 // Notion often returns property IDs, not property names, in saved view filters.
@@ -210,16 +247,16 @@ function canonicalViewFilter(
   return stableStringify(normalize(filter ?? null));
 }
 
-// Quick-filter keys, unlike advanced-filter values, are themselves property
-// identifiers. Compare them using the same name/ID schema normalization.
+// Quick-filter property names, IDs and encoded IDs must compare identically.
+// This is separate from the advanced filter: the key is the property selector.
 function canonicalQuickFilters(
-  value: unknown,
-  properties: Record<string, { id?: string }> = {}
+  value: unknown, properties: Record<string, { id?: string }> = {}
 ): string {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return stableStringify([]);
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    return stableStringify([]);
   const entries = Object.entries(value as Record<string, unknown>)
-    .map(([property, condition]) => canonicalViewFilter({ property, condition }, properties))
-    .sort();
+    .map(([property, condition]) =>
+      canonicalViewFilter({ property, condition }, properties)).sort();
   return stableStringify(entries);
 }
 
@@ -447,6 +484,24 @@ register({
 // create_view
 // ──────────────────────────────────────────────────────────────────────────
 
+// Serialize check-then-create Dashboard mutations inside this server process.
+// No local mutex can coordinate separate MCP servers or external Notion writers.
+const dashboardWrites = new Map<string, Promise<void>>();
+// A completed create whose membership readback lagged must not be retried as
+// a fresh create in this process. Keep the ID until a later read confirms it.
+const pendingDashboardWidgetIds = new Map<string, string>();
+
+function serializeDashboardWrite<T>(viewId: string, run: () => Promise<T>): Promise<T> {
+  const previous = dashboardWrites.get(viewId) ?? Promise.resolve();
+  const current = previous.then(run, run);
+  const settled = current.then(() => {}, () => {});
+  dashboardWrites.set(viewId, settled);
+  void settled.then(() => {
+    if (dashboardWrites.get(viewId) === settled) dashboardWrites.delete(viewId);
+  });
+  return current;
+}
+
 // Notion exposes dashboard rows as read-only layout metadata. Never guess
 // row placement or create a duplicate after layout cannot be inspected.
 function checkDashboardCapacity(
@@ -508,7 +563,7 @@ const CreateViewParams = z.object({
     "Typed filter DSL (same shape as query_database `where`). Mutually exclusive with `filter`."
   ),
   filter: z.unknown().optional().describe("Raw Notion view filter JSON. Mutually exclusive with `where`."),
-  quick_filters: QUICK_FILTERS_SCHEMA.optional().describe("Pinned view filter-bar conditions by property name or ID, separate from advanced filter."),
+  quick_filters: QUICK_FILTERS_SCHEMA.optional().describe("Pinned view filters by property name or ID. Each value is a property condition without a property key."),
   sorts: z.array(z.unknown()).optional(),
   configuration: z
     .unknown()
@@ -522,7 +577,7 @@ register({
   access: "write",
   domain: "views",
   description:
-    "Create a database view or Dashboard widget with advanced filters, pinned quick filters and optional placement. Honors 4-per-row/12-total limits.",
+    "Create a database view, or add a filtered widget to an existing Dashboard with view_id, data_source_id and optional placement. Honors 4-per-row/12-total limits.",
   batchable: true,
   schema: CreateViewParams,
   example: {
@@ -545,6 +600,7 @@ register({
     data_source_id, database_id, view_id, placement,
     name, type, where, filter, quick_filters, sorts, configuration, verbose,
   }) => {
+    const run = async (): Promise<OperationResult<unknown>> => {
     if (REQUIRES_CONFIG[type] && configuration === undefined) {
       return { ok: false, error: {
         code: "missing_view_config",
@@ -563,8 +619,8 @@ register({
       code: "placement_without_dashboard", message: "placement requires view_id.",
       fix: "Supply the Dashboard view_id or remove placement.",
     } };
-    const compiled = compileViewFilter(where, filter);
-    if (!compiled.ok) return { ok: false, error: compiled.error };
+    const conflict = viewFilterConflict(where, filter);
+    if (conflict) return { ok: false, error: conflict };
     const notion = await getClient();
     if (view_id) {
       const dashboard = await notion.views.retrieve({ view_id });
@@ -575,6 +631,17 @@ register({
       ? { data_source_id }
       : await resolveViewTarget(notion, database_id, data_source_id);
     if (resolved.error) return { ok: false, error: resolved.error };
+    if (!resolved.data_source_id) return { ok: false, error: {
+      code: "missing_target", message: "The view's data source could not be resolved.",
+      fix: "Supply a valid data_source_id.",
+    } };
+    // Ordinary views and Dashboard widgets use the declared property type.
+    const propertyResult = where !== undefined
+      ? await resolveViewFilterProperties(notion, resolved.data_source_id)
+      : { ok: true as const, properties: {} as ViewFilterProperties };
+    if (!propertyResult.ok) return { ok: false, error: propertyResult.error };
+    const compiled = compileViewFilter(where, filter, propertyResult.properties);
+    if (!compiled.ok) return { ok: false, error: compiled.error };
     const body = {
       data_source_id: resolved.data_source_id,
       // Dashboard widgets are scoped to view_id; ordinary views keep their database_id.
@@ -589,6 +656,8 @@ register({
     };
     const view = await notion.views.create(asSdk<CreateViewBody>(body));
     return { ok: true, data: slimView(view, verbose ?? false) };
+    };
+    return view_id ? serializeDashboardWrite(view_id, run) : run();
   }),
 });
 
@@ -612,7 +681,7 @@ register({
   name: "ensure_dashboard_widget",
   access: "write",
   domain: "views",
-  description: "Idempotently reconcile one named Dashboard widget by membership, source, type, advanced filter and pinned quick filters. A same-name mismatch is a conflict, not permission to create duplicates.",
+  description: "Idempotently reconcile one named Dashboard widget by membership, data source, type and filter. A mismatched same-name widget is a conflict, not a duplicate opportunity.",
   batchable: true,
   schema: EnsureDashboardWidgetParams,
   example: {
@@ -623,9 +692,10 @@ register({
   // No atomic rollback: ensure may reuse an existing widget. Deleting it on
   // failure of another batch item would be destructive.
   handler: tryHandler(async ({
-    view_id, data_source_id, placement, name, type, where, filter,
-    quick_filters, sorts, configuration, verbose, dry_run,
+    view_id, data_source_id, placement, name, type, where, filter, quick_filters,
+    sorts, configuration, verbose, dry_run,
   }): Promise<OperationResult<unknown>> => {
+    const run = async (): Promise<OperationResult<unknown>> => {
     if (type === "dashboard") return { ok: false, error: {
       code: "nested_dashboard_not_supported",
       message: "A Dashboard widget cannot itself be another Dashboard.",
@@ -635,8 +705,8 @@ register({
       code: "missing_view_config", message: `A ${type} widget needs configuration.`,
       fix: `Pass configuration with ${REQUIRES_CONFIG[type]}.`,
     } };
-    const compiled = compileViewFilter(where, filter);
-    if (!compiled.ok) return { ok: false, error: compiled.error };
+    const conflict = viewFilterConflict(where, filter);
+    if (conflict) return { ok: false, error: conflict };
     const notion = await getClient();
     const dashboard = await notion.views.retrieve({ view_id });
     const target = dashboard as {
@@ -658,17 +728,39 @@ register({
       filter?: unknown; quick_filters?: unknown; dashboard_view_id?: string;
     }>;
     const sameName = fullViews.filter((item) => item.name === name);
-    // A saved filter can refer to an ID while the input used a property name.
-    // Resolve the source schema only when comparing an existing named widget.
-    const needsPropertyMapping = sameName.length > 0 &&
-      (compiled.filter != null || quick_filters != null ||
-       sameName.some((item) => item.filter != null || item.quick_filters != null));
-    const source = needsPropertyMapping
-      ? await notion.dataSources.retrieve({ data_source_id })
-      : null;
-    const properties = (source as {
-      properties?: Record<string, { id?: string }>
-    } | null)?.properties ?? {};
+    const conflictError: OpError = {
+      code: "dashboard_widget_conflict",
+      message: `Widget "${name}" exists with different source, type, filter or quick filters (or is duplicated).`,
+      fix: "Inspect the existing widget and reconcile the intended source/filter before creating.",
+    };
+    // Reject objective source/type conflicts and duplicates *before* asking
+    // for a schema. Never interpret a foreign source's filter with ours.
+    if (sameName.length > 1 ||
+      (sameName.length === 1 && (
+        sameName[0].type !== type || sameName[0].data_source_id !== data_source_id
+      ))) return { ok: false, error: conflictError };
+
+    const pendingKey = JSON.stringify([view_id, name]);
+    const pendingId = pendingDashboardWidgetIds.get(pendingKey);
+    const pendingError: OpError | undefined = pendingId ? {
+      code: "dashboard_widget_verification_pending",
+      message: `Widget "${name}" was created as ${pendingId}, but membership is not yet verifiable.`,
+      fix: "Inspect the Dashboard and created widget before attempting another creation.",
+    } : undefined;
+    // If the last create has not appeared in Dashboard membership yet, do not
+    // issue a schema request or another create; preserve the uncertainty HOLD.
+    if (pendingError && sameName.length === 0) return { ok: false, error: pendingError };
+
+    const needsPropertyMapping = sameName.length === 1 &&
+      (filter != null || quick_filters != null ||
+       sameName[0].filter != null || sameName[0].quick_filters != null);
+    const propertyResult = (where !== undefined || needsPropertyMapping)
+      ? await resolveViewFilterProperties(notion, data_source_id)
+      : { ok: true as const, properties: {} as ViewFilterProperties };
+    if (!propertyResult.ok) return { ok: false, error: pendingError ?? propertyResult.error };
+    const properties = propertyResult.properties;
+    const compiled = compileViewFilter(where, filter, properties);
+    if (!compiled.ok) return { ok: false, error: compiled.error };
     const expectedFilter = canonicalViewFilter(compiled.filter, properties);
     const expectedQuickFilters = canonicalQuickFilters(quick_filters, properties);
     const matches = sameName.filter((item) =>
@@ -676,15 +768,14 @@ register({
       canonicalViewFilter(item.filter, properties) === expectedFilter &&
       canonicalQuickFilters(item.quick_filters, properties) === expectedQuickFilters
     );
-    if (sameName.length > 0 && (sameName.length !== 1 || matches.length !== 1))
-      return { ok: false, error: {
-        code: "dashboard_widget_conflict",
-        message: `Widget "${name}" exists with different source, type, filter or quick filters (or is duplicated).`,
-        fix: "Inspect the existing widget and reconcile the intended source/filter before creating.",
-      } };
-    if (matches.length === 1) return {
-      ok: true, data: { action: "existing", widget: slimView(matches[0], verbose ?? false), verified: true },
-    };
+    if (sameName.length === 1 && matches.length === 0)
+      return { ok: false, error: conflictError };
+    if (matches.length === 1) {
+      pendingDashboardWidgetIds.delete(pendingKey);
+      return {
+        ok: true, data: { action: "existing", widget: slimView(matches[0], verbose ?? false), verified: true },
+      };
+    }
     const capacityError = checkDashboardCapacity(dashboard, placement);
     if (capacityError) return { ok: false, error: capacityError };
     if (dry_run) return { ok: true, data: {
@@ -709,10 +800,14 @@ register({
       verified = (child as {dashboard_view_id?: string}).dashboard_view_id === view_id &&
         Boolean(p.configuration?.rows?.some((r) => r.widgets?.some((w) => w.view_id === created.id)));
     } catch { /* The created id remains authoritative; do not retry blindly. */ }
+    if (verified) pendingDashboardWidgetIds.delete(pendingKey);
+    else pendingDashboardWidgetIds.set(pendingKey, created.id);
     return { ok: true, data: {
       action: "created", widget: slimView(created, verbose ?? false), verified,
       ...(verified ? {} : { verification_required: true }),
     } };
+    };
+    return serializeDashboardWrite(view_id, run);
   }),
 });
 
@@ -727,15 +822,13 @@ const UpdateViewParams = z.object({
     "Replace the view filter (typed DSL). Mutually exclusive with `filter`."
   ),
   filter: z.unknown().optional().describe("Replace the view filter (raw JSON). Mutually exclusive with `where`."),
-  quick_filters: QUICK_FILTER_PATCH_SCHEMA.optional().describe(
-    "Patch pinned quick filters by property name or ID. Omitted keys are preserved; null removes one key. To clear all, use clear:['quick_filters']."
-  ),
+  quick_filters: QUICK_FILTER_PATCH_SCHEMA.optional().describe("Patch pinned quick filter keys. Omitted keys are preserved; null removes a key."),
   sorts: z.array(z.unknown()).optional(),
   configuration: z.unknown().optional(),
   clear: z
     .array(z.enum(["filter", "quick_filters", "sorts", "configuration"]))
     .optional()
-    .describe("Fields to clear (set to null)."),
+    .describe("Fields to clear (set to null), including all quick_filters."),
   verbose: VERBOSE,
 });
 
@@ -744,7 +837,7 @@ register({
   access: "write",
   domain: "views",
   description:
-    "Update a view's name, advanced filter, pinned quick filter keys, sorts and configuration. Quick filter keys are patched (not replaced); null removes one, clear removes all.",
+    "Update a view's name, advanced filter, pinned quick-filter patch, sorts and configuration; clear can remove all quick filters.",
   batchable: true,
   schema: UpdateViewParams,
   example: { view_id: "<view-id>", name: "Renamed" },
@@ -752,11 +845,12 @@ register({
     const compiled = compileViewFilter(where, filter);
     if (!compiled.ok) return { ok: false, error: compiled.error };
     const toClear = new Set(clear ?? []);
-    if (quick_filters !== undefined && toClear.has("quick_filters")) return {
-      ok: false, error: { code: "quick_filter_conflict",
-        message: "Cannot replace and clear quick_filters in the same request.",
-        fix: "Pass quick_filters or clear:['quick_filters'], not both." },
-    };
+    if (quick_filters !== undefined && toClear.has("quick_filters"))
+      return { ok: false, error: {
+        code: "quick_filter_conflict",
+        message: "Cannot patch and clear quick_filters in one request.",
+        fix: "Provide quick_filters or clear:['quick_filters'], not both.",
+      } };
     const body: Record<string, unknown> = { view_id };
     if (name !== undefined) body.name = name;
     if (compiled.filter !== undefined) body.filter = compiled.filter;
