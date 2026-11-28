@@ -431,9 +431,26 @@ register({
       }
     };
 
+    // Do not silently manufacture a complete empty result if the upstream
+    // query API omits essential row/completion metadata. A partial/malformed
+    // response is an error, not proof that all rows were retrieved.
+    const validatePage = (page: ViewQueryPage): OperationResult<unknown> | null => {
+      if (!Array.isArray(page?.results) || typeof page.has_more !== "boolean" ||
+          page.results.some((row) => !row || typeof row.id !== "string" || !row.id)) {
+        return { ok: false, error: {
+          code: "view_query_response_incomplete",
+          message: "Notion returned a view-query page without valid results or has_more metadata.",
+          fix: "Treat this query as indeterminate; verify the original view before relying on its rows.",
+        } };
+      }
+      return null;
+    };
+
     try {
+      const malformedFirst = validatePage(first);
+      if (malformedFirst) return malformedFirst;
       if (!paginate) {
-        const rows = await hydrateIds(first.results ?? []);
+        const rows = await hydrateIds(first.results);
         // This is a one-shot read: the query job is deleted in finally.
         // Never expose a continuation cursor that has already been invalidated.
         const incomplete = first.request_status?.type === "incomplete";
@@ -483,6 +500,8 @@ register({
           })
         )) as unknown as ViewQueryPage;
         pagesWalked += 1;
+        const malformedPage = validatePage(page);
+        if (malformedPage) return malformedPage;
         if (page.request_status?.type === "incomplete") {
           incomplete = true;
           if (page.request_status.incomplete_reason)

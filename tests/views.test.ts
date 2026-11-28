@@ -137,6 +137,41 @@ describe("list_views", () => {
 // ────────────────────────────────────────────────────────────────────────
 
 describe("query_view", () => {
+  it.each([
+    { id: "q-no-rows", has_more: false },
+    { id: "q-no-completion", results: [{ id: "p-1" }] },
+  ])("rejects malformed upstream query metadata instead of claiming completeness: %j", async (first) => {
+    notionStub.views.queries.create.mockResolvedValue(first);
+    const response = await dispatch("query_view", { view_id: "v-1", hydrate: false });
+    expect(response).toMatchObject({
+      ok: false,
+      error: { code: "view_query_response_incomplete" },
+    });
+    expect(notionStub.views.queries.delete).toHaveBeenCalledWith({
+      view_id: "v-1", query_id: first.id,
+    });
+  });
+
+  it("rejects malformed follow-up pages while still deleting the server-side query", async () => {
+    notionStub.views.queries.create.mockResolvedValue({
+      id: "q-later-missing", results: [{ id: "p-1" }],
+      has_more: true, next_cursor: "c1",
+    });
+    notionStub.views.queries.results.mockResolvedValue({
+      id: "q-later-missing", results: [{ id: "p-2" }],
+      // has_more missing: this must not be silently treated as terminal.
+    });
+    const response = await dispatch("query_view", {
+      view_id: "v-1", hydrate: false, paginate: true,
+    });
+    expect(response).toMatchObject({
+      ok: false, error: { code: "view_query_response_incomplete" },
+    });
+    expect(notionStub.views.queries.delete).toHaveBeenCalledWith({
+      view_id: "v-1", query_id: "q-later-missing",
+    });
+  });
+
   it("creates a query and hydrates first-page ids to rows", async () => {
     notionStub.views.queries.create.mockImplementation(async (args) => {
       calls.push({ method: "views.queries.create", args });
