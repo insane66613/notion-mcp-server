@@ -99,6 +99,7 @@ Every id field (`page_id`, `block_id`, `database_id`, `view_id`, …) also accep
 }
 
 <<<<<<< HEAD
+<<<<<<< HEAD
 // create a native linked database block on a page pointing to an existing data source
 {
   "operation": "create_view",
@@ -185,6 +186,32 @@ Every id field (`page_id`, `block_id`, `database_id`, `view_id`, …) also accep
     "icon": { "type": "icon", "icon": { "name": "gavel", "color": "blue" } },
     "cover": { "type": "external", "external": { "url": "https://example.com/cover.png" } },
     "is_locked": false
+  }
+}
+
+// reciprocal dual_property relation + name-only rollup on update_data_source
+{
+  "operation": "update_data_source",
+  "payload": {
+    "data_source_id": "<data-source-id>",
+    "properties": {
+      "Related Cases": {
+        "type": "relation",
+        "relation": {
+          "data_source_id": "<target-data-source-id>",
+          "type": "dual_property",
+          "dual_property": { "synced_property_name": "Linked Records" }
+        }
+      },
+      "Case Count": {
+        "type": "rollup",
+        "rollup": {
+          "relation_property_name": "Related Cases",
+          "rollup_property_name": "Title",
+          "function": "count"
+        }
+      }
+    }
   }
 }
 
