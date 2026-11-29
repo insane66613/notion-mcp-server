@@ -78,12 +78,35 @@ describe("P0 interactive HTML blocks lifecycle", () => {
       ['<script>window.parent.postMessage("data", "*");</script>', "form_or_navigation"],
       ['<script>localStorage.setItem("x", "secret")</script>', "form_or_navigation"],
       ['<meta http-equiv="refresh" content="0;url=https://evil.test">', "form_or_navigation"],
+      ['<a href="java&#x73;cript:alert(1)">bad</a>', "dangerous_url_scheme"],
+      ['<a href="javascript&#58;alert(1)">bad</a>', "dangerous_url_scheme"],
+      ['<img src="&#x2f;&#x2f;evil.test/x">', "external_resource_url"],
+      ['<svg/onload=alert(1)>', "inline_event_handler"],
+      ['<style>body{background:url(\\68ttps://evil.test/i)}</style>', "unsafe_css_construct"],
+      ['<style>body{background:u/**/rl(https://evil.test/i)}</style>', "unsafe_css_construct"],
+      ['<img src="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=">', "dangerous_url_scheme"],
     ];
     for (const [html, expectedCode] of cases) {
       const result = await dispatch("validate_html_block", { component_id: "adversarial", html });
       expect(result).toMatchObject({ ok: true, data: { valid: false } });
       expect((result as any).data.issues.map((issue: { code: string }) => issue.code)).toContain(expectedCode);
     }
+  });
+
+  it("rejects permissive CSP and spoofed Notion navigation hosts", async () => {
+    const lax = await dispatch("validate_html_block", {
+      component_id: "bad-csp",
+      html: `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src https:; connect-src *"></head><body><p>sample</p></body></html>`,
+    });
+    expect(lax).toMatchObject({ ok: true, data: { valid: false } });
+    expect((lax as any).data.issues.map((issue: { code: string }) => issue.code)).toContain("unrestricted_csp");
+
+    const spoofed = await dispatch("validate_html_block", {
+      component_id: "bad-host",
+      html: '<a href="https://www.notion.so.evil.test/3ab5030fc6e5801eb170cd93167dd607" target="_blank" rel="noopener noreferrer">click</a>',
+    });
+    expect(spoofed).toMatchObject({ ok: true, data: { valid: false } });
+    expect((spoofed as any).data.issues.map((issue: { code: string }) => issue.code)).toContain("external_resource_url");
   });
 
   it("creates, reads, lists, updates, ensures idempotently, and refreshes interactive HTML embed blocks", async () => {
@@ -229,8 +252,8 @@ describe("P1 visual component registry, dashboard compiler, relations, and visua
         component_type: id,
         props: defRes.data.example_props,
       })) as { ok: boolean; data: { valid: boolean; html: string } };
-      expect(rendered.ok).toBe(true);
-      expect(rendered.data.valid).toBe(true);
+      expect(rendered.ok, `${id}: ${JSON.stringify(rendered)}`).toBe(true);
+      expect(rendered.data.valid, `invalid visual component: ${id}`).toBe(true);
       expect(rendered.data.html).toContain("Content-Security-Policy");
     }
   });
@@ -291,7 +314,7 @@ describe("P1 visual component registry, dashboard compiler, relations, and visua
           failed_count: 1,
           effects: [
             { step: "callout", id: "banner", status: "completed" },
-            { step: "tabs", id: "tab_container", status: "failed" },
+            { step: "tabs", id: "tab_container", status: "indeterminate", reason_code: "write_outcome_unverified" },
           ],
         },
       },
@@ -315,10 +338,35 @@ describe("P1 visual component registry, dashboard compiler, relations, and visua
     expect(result).toMatchObject({ ok: false, error: {
       code: "dashboard_partial_failure",
       details: { effects: [
-        { step: "callout", status: "failed" },
+        { step: "callout", status: "indeterminate" },
         { step: "tabs", status: "completed" },
       ] },
     } });
+  });
+
+  it("redacts remote write failures and classifies timeout results as indeterminate", async () => {
+    const sensitive = "Bearer ntn_TEST_PRIVATE_CREDENTIAL_123456789";
+    notionStub.blocks.children.append.mockRejectedValueOnce(
+      new Error(`Socket timeout: ${sensitive} signed-url=https://private.test/path?token=secret`)
+    );
+    const result = await dispatch("apply_dashboard_manifest", {
+      manifest: {
+        dashboard_id: "credential-fixture",
+        title: "Synthetic Secret Containment",
+        target_page_id: PAGE,
+        banner_callout: { text: "STAGING" },
+        visuals: [], native_views: [],
+      },
+    });
+    expect(result).toMatchObject({ ok: false, error: { details: {
+      reconciliation_required: true,
+      indeterminate_count: 1,
+      effects: [{ status: "indeterminate", reason_code: "write_outcome_unverified" }],
+    } } });
+    const serialized = JSON.stringify(result);
+    expect(serialized).not.toContain(sensitive);
+    expect(serialized).not.toContain("private.test");
+    expect(serialized).not.toContain("token=secret");
   });
 
   it("inspects dual_property relations, paginates >25 relations, builds graphs, and distinguishes inaccessible vs empty", async () => {

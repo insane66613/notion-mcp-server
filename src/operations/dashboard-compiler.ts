@@ -333,8 +333,9 @@ register({
           },
         ]);
         completed.push({ step: "callout", id: "banner", result: { block_id: res[0]?.id } });
-      } catch (e) {
-        failed.push({ step: "callout", id: "banner", error: e instanceof Error ? e.message : String(e) });
+      } catch {
+        // A rejected write promise may have committed remotely; never disclose raw exception data.
+        failed.push({ step: "callout", id: "banner", error: "write_outcome_unverified" });
       }
     }
 
@@ -359,8 +360,8 @@ register({
           },
         ]);
         completed.push({ step: "tabs", id: "tab_container", result: { block_id: res[0]?.id } });
-      } catch (e) {
-        failed.push({ step: "tabs", id: "tab_container", error: e instanceof Error ? e.message : String(e) });
+      } catch {
+        failed.push({ step: "tabs", id: "tab_container", error: "write_outcome_unverified" });
       }
     }
 
@@ -385,12 +386,17 @@ register({
           attach_to: { block_id: manifest.target_page_id, attach_as: "embed", caption },
         });
         if (!up.ok) {
-          failed.push({ step: "html_visual", id: v.component_id, error: up.error.message });
+          failed.push({ step: "html_visual", id: v.component_id, error: "write_outcome_unverified" });
         } else {
-          completed.push({ step: "html_visual", id: v.component_id, result: up.data });
+          const artifact = up.data as { file_upload_id?: string; block_id?: string; block_type?: string };
+          completed.push({ step: "html_visual", id: v.component_id, result: {
+            file_upload_id: artifact.file_upload_id,
+            block_id: artifact.block_id,
+            block_type: artifact.block_type,
+          } });
         }
-      } catch (e) {
-        failed.push({ step: "html_visual", id: v.component_id, error: e instanceof Error ? e.message : String(e) });
+      } catch {
+        failed.push({ step: "html_visual", id: v.component_id, error: "write_outcome_unverified" });
       }
     }
 
@@ -417,8 +423,8 @@ register({
         };
         const createdView = await notion.views.create(asSdk<CreateViewBody>(body));
         completed.push({ step: "native_view", id: nv.id, result: { view_id: createdView.id } });
-      } catch (e) {
-        failed.push({ step: "native_view", id: nv.id, error: e instanceof Error ? e.message : String(e) });
+      } catch {
+        failed.push({ step: "native_view", id: nv.id, error: "write_outcome_unverified" });
       }
     }
 
@@ -434,22 +440,23 @@ register({
       const done = completed.find((item) => item.step === step && item.id === id);
       if (done) return { step, id, status: "completed" as const, result: done.result };
       const problem = failed.find((item) => item.step === step && item.id === id);
-      return { step, id, status: "failed" as const, error: problem?.error ?? "Outcome unverified" };
+      return { step, id, status: "indeterminate" as const, reason_code: problem?.error ?? "write_outcome_unverified" };
     });
     if (failed.length > 0) {
       return {
         ok: false,
         error: {
           code: "dashboard_partial_failure",
-          message: `Dashboard ${manifest.dashboard_id} had ${completed.length} completed and ${failed.length} failed non-atomic steps; outcome requires reconciliation.`,
-          fix: "Inspect the target page and effect ledger. Reconcile each completed and failed step before any new apply; do not automatically retry the entire manifest.",
+          message: `Dashboard ${manifest.dashboard_id} had ${completed.length} confirmed completed and ${failed.length} indeterminate non-atomic steps; remote writes may have committed.`,
+          fix: "Read back and reconcile every effect against the target page before any retry. Never repeat the full manifest after a timeout or unknown write outcome.",
           details: {
             dashboard_id: manifest.dashboard_id,
             target_page_id: manifest.target_page_id,
             non_atomic: true,
             reconciliation_required: true,
             completed_count: completed.length,
-            failed_count: failed.length,
+            failed_count: failed.length, // legacy field; unsuccessful API responses are not proof of non-commit
+            indeterminate_count: failed.length,
             effects,
             warnings: check.warnings,
           },

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { inspectHtmlPolicy } from "./html-policy.js";
 
 export const DEFAULT_MAX_HTML_BYTES = 4_500_000; // Safe margin beneath Notion's 5 MiB free workspace cap
 
@@ -202,6 +203,9 @@ export function validateHtmlBundle(
       issues.push({ severity: rule.severity, code: rule.code, message: rule.message });
     }
   }
+  // Parse as HTML5 to resolve entity-encoded attributes and malformed SVG/tag recovery.
+  // The raw regex rules above remain supplemental, not the trust boundary.
+  issues.push(...inspectHtmlPolicy(html));
 
   if (!/<meta[^>]+http-equiv=["']Content-Security-Policy["']/i.test(html)) {
     issues.push({
