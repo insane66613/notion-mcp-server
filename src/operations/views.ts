@@ -135,18 +135,17 @@ async function resolveViewTarget(
   return { data_source_id: sources[0].id, database_id };
 }
 
-// Quick-filter values are property conditions without their own property selector.
-// A PATCH can remove one pinned key using null; CREATE cannot.
+// Quick-filter values are `{}` (pin without pre-applied criteria) or a property condition
+// without its own property selector. A PATCH can remove one pinned key using null; CREATE cannot.
 const quickFiltersSchema = (allowSelectiveClear: boolean) =>
   z.record(z.string().min(1), z.unknown()).superRefine((input, ctx) => {
     for (const [property, condition] of Object.entries(input)) {
       if (allowSelectiveClear && condition === null) continue;
       if (!condition || typeof condition !== "object" || Array.isArray(condition) ||
-          Object.keys(condition).length === 0 ||
           ["property", "and", "or"].some((key) =>
             Object.prototype.hasOwnProperty.call(condition, key))) {
         ctx.addIssue({ code: "custom", path: [property],
-          message: "Quick filters require a nonempty property condition without property/and/or." });
+          message: "Quick filters require `{}` or a property condition object without property/and/or." });
       }
     }
   });
@@ -257,21 +256,46 @@ const VIEW_CONFIG_PROPERTY_KEYS = new Set([
   "toggle_column_id",
 ]);
 
+const RESPONSE_ONLY_CONFIG_KEYS = new Set([
+  "property_name",
+  "date_property_name",
+  "end_date_property_name",
+  "map_by_property_name",
+]);
+
 function normalizePropertySelectors(
   value: unknown,
   aliases: Map<string, string>,
-  keys: ReadonlySet<string>
+  keys: ReadonlySet<string>,
+  options?: { stripResponseOnly?: boolean; stripReferenceLineIds?: boolean }
 ): unknown {
-  if (Array.isArray(value)) return value.map((item) => normalizePropertySelectors(item, aliases, keys));
+  if (Array.isArray(value)) {
+    return value.map((item) => normalizePropertySelectors(item, aliases, keys, options));
+  }
   if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(
-    Object.entries(value as Record<string, unknown>).map(([key, item]) => [
+  const entries: Array<[string, unknown]> = [];
+  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    if (options?.stripResponseOnly && RESPONSE_ONLY_CONFIG_KEYS.has(key)) continue;
+    if (key === "reference_lines" && Array.isArray(item) && options?.stripReferenceLineIds) {
+      entries.push([
+        key,
+        item.map((line) => {
+          if (!line || typeof line !== "object" || Array.isArray(line)) return line;
+          const { id: _dropId, ...rest } = line as Record<string, unknown>;
+          void _dropId;
+          return rest;
+        }),
+      ]);
+      continue;
+    }
+    entries.push([
       key,
       keys.has(key) && typeof item === "string"
         ? (aliases.get(item) ?? item)
-        : normalizePropertySelectors(item, aliases, keys),
-    ])
-  );
+        : normalizePropertySelectors(item, aliases, keys, options),
+    ]);
+  }
+  return Object.fromEntries(entries);
 }
 
 function canonicalViewFilter(
@@ -286,20 +310,22 @@ function canonicalViewSorts(
   sorts: unknown,
   properties: Record<string, { id?: string }> = {}
 ): string {
+  if (!Array.isArray(sorts) || sorts.length === 0) return stableStringify(null);
   const aliases = buildPropertyAliasMap(properties);
-  const normalized = Array.isArray(sorts)
-    ? normalizePropertySelectors(sorts, aliases, new Set(["property"]))
-    : null;
-  return stableStringify(normalized);
+  return stableStringify(normalizePropertySelectors(sorts, aliases, new Set(["property"])));
 }
 
 function canonicalViewConfiguration(
   configuration: unknown,
-  properties: Record<string, { id?: string }> = {}
+  properties: Record<string, { id?: string }> = {},
+  stripReferenceLineIds = true
 ): string {
   const aliases = buildPropertyAliasMap(properties);
   return stableStringify(
-    normalizePropertySelectors(configuration ?? null, aliases, VIEW_CONFIG_PROPERTY_KEYS)
+    normalizePropertySelectors(configuration ?? null, aliases, VIEW_CONFIG_PROPERTY_KEYS, {
+      stripResponseOnly: true,
+      stripReferenceLineIds,
+    })
   );
 }
 
@@ -856,6 +882,11 @@ register({
       code: "missing_view_config", message: `A ${type} widget needs configuration.`,
       fix: `Pass configuration with ${REQUIRES_CONFIG[type]}.`,
     } };
+    if (configuration !== undefined && configuration.type !== type) return { ok: false, error: {
+      code: "configuration_type_mismatch",
+      message: `Widget type is "${type}", but configuration.type is "${configuration.type}".`,
+      fix: `Set configuration.type to "${type}" or match the widget view type.`,
+    } };
     const conflict = viewFilterConflict(where, filter);
     if (conflict) return { ok: false, error: conflict };
     const notion = await getClient();
@@ -1056,5 +1087,92 @@ register({
     const result = await notion.views.delete({ view_id });
     const r = result as { id?: string; deleted?: boolean };
     return { ok: true, data: { id: r.id ?? view_id, deleted: r.deleted ?? true } };
+  }),
+});
+
+// ──────────────────────────────────────────────────────────────────────────
+// create_linked_database
+// ──────────────────────────────────────────────────────────────────────────
+
+const CreateLinkedDatabaseParams = z.object({
+  page_id: notionId().describe("Host page ID where the linked database block will be created."),
+  data_source_id: notionId().describe("Canonical data source ID that the linked database references."),
+  name: z.string().min(1).describe("Initial view tab name."),
+  type: z.enum(VIEW_TYPES).default("table"),
+  after_block_id: notionId("block").optional().describe("Optional existing block ID to insert after."),
+  show_data_source_title: z.boolean().optional(),
+  where: WHERE_SCHEMA.optional(),
+  filter: z.unknown().optional(),
+  quick_filters: QUICK_FILTERS_SCHEMA.optional(),
+  sorts: z.array(z.unknown()).optional(),
+  configuration: VIEW_CONFIGURATION_SCHEMA.optional(),
+  verbose: VERBOSE,
+});
+
+register({
+  name: "create_linked_database",
+  access: "write",
+  domain: "views",
+  description:
+    "Create a native linked database block on a page pointing to an existing canonical data_source_id.",
+  batchable: true,
+  schema: CreateLinkedDatabaseParams,
+  example: {
+    page_id: "<host-page-id>",
+    data_source_id: "<canonical-data-source-id>",
+    name: "Open Items",
+    type: "table",
+    show_data_source_title: false,
+  },
+  handler: tryHandler(async ({
+    page_id, data_source_id, name, type, after_block_id, show_data_source_title,
+    where, filter, quick_filters, sorts, configuration, verbose,
+  }) => {
+    if (REQUIRES_CONFIG[type] && configuration === undefined) {
+      return {
+        ok: false,
+        error: {
+          code: "missing_view_config",
+          message: `A ${type} linked database view requires \`configuration\`.`,
+          fix: `Pass \`configuration\` with ${REQUIRES_CONFIG[type]}.`,
+        },
+      };
+    }
+    if (configuration !== undefined && configuration.type !== type) {
+      return {
+        ok: false,
+        error: {
+          code: "configuration_type_mismatch",
+          message: `View type is "${type}", but configuration.type is "${configuration.type}".`,
+          fix: `Set configuration.type to "${type}".`,
+        },
+      };
+    }
+    const conflict = viewFilterConflict(where, filter);
+    if (conflict) return { ok: false, error: conflict };
+    const notion = await getClient();
+    const propertyResult = where !== undefined
+      ? await resolveViewFilterProperties(notion, data_source_id)
+      : { ok: true as const, properties: {} as ViewFilterProperties };
+    if (!propertyResult.ok) return { ok: false, error: propertyResult.error };
+    const compiled = compileViewFilter(where, filter, propertyResult.properties);
+    if (!compiled.ok) return { ok: false, error: compiled.error };
+    const view = await notion.views.create(
+      asSdk<CreateViewBody>({
+        data_source_id,
+        create_database: {
+          parent: { type: "page_id", page_id },
+          ...(after_block_id ? { position: { type: "after_block", block_id: after_block_id } } : {}),
+          ...(show_data_source_title !== undefined ? { show_data_source_title } : {}),
+        },
+        name,
+        type,
+        ...(compiled.filter !== undefined ? { filter: compiled.filter } : {}),
+        ...(quick_filters !== undefined ? { quick_filters } : {}),
+        ...(sorts !== undefined ? { sorts } : {}),
+        ...(configuration !== undefined ? { configuration } : {}),
+      })
+    );
+    return { ok: true, data: slimView(view, verbose ?? false) };
   }),
 });

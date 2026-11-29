@@ -561,3 +561,19 @@ register({
     return { ok: true, data: slimDatabase(response, params.verbose ?? false) };
   }),
 });
+
+register({
+  name: "get_database",
+  access: "read",
+  domain: "databases",
+  description:
+    "Retrieve database metadata including title, show_data_source_title, icon, cover, is_inline, is_locked, and child data_sources.",
+  batchable: true,
+  schema: z.object({ database_id: notionId(), verbose: VERBOSE }),
+  example: { database_id: "<database-id>" },
+  handler: tryHandler(async ({ database_id, verbose }) => {
+    const notion = await getClient();
+    const response = await notion.databases.retrieve({ database_id });
+    return { ok: true, data: slimDatabase(response, verbose ?? false) };
+  }),
+});

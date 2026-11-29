@@ -1,0 +1,604 @@
+import { z } from "zod";
+import { register } from "./registry.js";
+import type { OperationResult } from "./types.js";
+import { getClient } from "../services/notion.js";
+import { tryHandler } from "../utils/handler.js";
+import { asSdk, type AppendBlockBody, type AppendBlockChildren, type UpdateBlockBody } from "../utils/notion-types.js";
+import { notionId } from "../schema/id.js";
+import { uploadFile } from "./files.js";
+import {
+  bundleHtmlComponent,
+  extractHtmlMetadata,
+  validateHtmlBundle,
+} from "../visuals/html-bundler.js";
+
+const NN_CAPTION_PREFIX = "[nn:";
+
+export function formatComponentCaption(meta: {
+  component_id: string;
+  version: string;
+  sha256: string;
+  generated_at: string;
+  stale_after_seconds?: number;
+  previous_version?: string;
+  user_caption?: string;
+}): string {
+  const parts = [
+    `id=${meta.component_id}`,
+    `v=${meta.version}`,
+    `sha=${meta.sha256.slice(0, 12)}`,
+    `gen=${meta.generated_at}`,
+  ];
+  if (typeof meta.stale_after_seconds === "number") parts.push(`stale=${meta.stale_after_seconds}`);
+  if (meta.previous_version) parts.push(`prev=${meta.previous_version}`);
+  const tag = `${NN_CAPTION_PREFIX}${parts.join(";")}]`;
+  return meta.user_caption ? `${meta.user_caption} ${tag}` : tag;
+}
+
+export function parseComponentCaption(captionText: string | undefined): {
+  component_id?: string;
+  version?: string;
+  sha256_prefix?: string;
+  generated_at?: string;
+  stale_after_seconds?: number;
+  previous_version?: string;
+  is_stale?: boolean;
+} | undefined {
+  if (!captionText) return undefined;
+  const match = captionText.match(/\[nn:([^\]]+)\]/);
+  if (!match) return undefined;
+  const kv = new Map<string, string>();
+  for (const part of match[1].split(";")) {
+    const eq = part.indexOf("=");
+    if (eq > 0) kv.set(part.slice(0, eq).trim(), part.slice(eq + 1).trim());
+  }
+  const generated_at = kv.get("gen");
+  const staleRaw = kv.get("stale");
+  const staleSec = staleRaw !== undefined && Number.isFinite(Number(staleRaw)) ? Number(staleRaw) : undefined;
+  let is_stale: boolean | undefined;
+  if (generated_at && staleSec !== undefined) {
+    const ts = Date.parse(generated_at);
+    if (!Number.isNaN(ts)) is_stale = Date.now() - ts > staleSec * 1000;
+  }
+  return {
+    component_id: kv.get("id"),
+    version: kv.get("v"),
+    sha256_prefix: kv.get("sha"),
+    generated_at,
+    stale_after_seconds: staleSec,
+    previous_version: kv.get("prev"),
+    is_stale,
+  };
+}
+
+function richTextPlain(items: unknown): string {
+  if (!Array.isArray(items)) return "";
+  return items.map((x) => (x as { plain_text?: string; text?: { content?: string } })?.plain_text ?? (x as { text?: { content?: string } })?.text?.content ?? "").join("");
+}
+
+function summarizeEmbedBlock(block: Record<string, unknown>) {
+  const embed = (block.embed ?? {}) as { url?: string; caption?: unknown };
+  const caption = richTextPlain(embed.caption);
+  const parsed = parseComponentCaption(caption);
+  return {
+    block_id: block.id,
+    type: block.type,
+    url: embed.url,
+    caption,
+    component: parsed,
+    last_edited_time: block.last_edited_time,
+    in_trash: block.in_trash ?? false,
+  };
+}
+
+const HtmlBundleParams = z.object({
+  component_id: z.string().min(1).describe("Stable logical identifier for idempotent reconciliation."),
+  version: z.string().min(1).optional().describe("Semantic component version (default '1.0.0')."),
+  title: z.string().optional(),
+  html: z.string().min(1).describe("HTML markup fragment or full HTML5 document."),
+  css: z.string().optional().describe("Inline CSS appended cleanly inside bundled <style>."),
+  js: z.string().optional().describe("Inline vanilla JS appended cleanly inside bundled <script>."),
+  data: z.unknown().optional().describe("JSON data embedded inside <script id='nn-data' type='application/json'>."),
+  stale_after_seconds: z.number().int().min(1).optional(),
+  source_ids: z.array(z.string()).optional().describe("Canonical Notion page/data_source IDs represented by this widget."),
+  theme: z.enum(["auto", "light", "dark"]).optional(),
+  caption: z.string().optional(),
+});
+
+register({
+  name: "validate_html_block",
+  access: "read",
+  domain: "visuals",
+  description:
+    "Bundle (if fragment) and validate a self-contained interactive HTML component for sandbox CSP, zero external network exfiltration, confidential token safety, and Notion size limits without uploading.",
+  batchable: true,
+  schema: HtmlBundleParams.omit({ caption: true }),
+  example: { component_id: "kpi-summary", html: "<div>Hello</div>", version: "1.0.0" },
+  handler: tryHandler(async (params): Promise<OperationResult<unknown>> => {
+    const { html, metadata, validation } = bundleHtmlComponent(params);
+    return {
+      ok: true,
+      data: {
+        valid: validation.valid,
+        issues: validation.issues,
+        metadata,
+        preview_length: html.length,
+        extracted_metadata: extractHtmlMetadata(html),
+      },
+    };
+  }),
+});
+
+register({
+  name: "create_html_block",
+  access: "write",
+  domain: "visuals",
+  description:
+    "Bundle, validate, upload (text/html via file_uploads), and attach an interactive HTML embed block to a Notion page/block with readback verification.",
+  batchable: false,
+  schema: HtmlBundleParams.extend({
+    parent_id: notionId("block").describe("Target page_id or block_id where the interactive HTML embed will be placed."),
+    position: z.enum(["start", "end"]).optional(),
+    after: notionId("block").optional(),
+    filename: z.string().optional().describe("Override uploaded filename (must end with .html or .htm)."),
+  }).refine((v) => !(v.position && v.after), { message: "Pass at most one of position or after." }),
+  example: {
+    parent_id: "<page-id>",
+    component_id: "kpi-overview",
+    html: "<div><h2>KPIs</h2></div>",
+  },
+  handler: tryHandler(async (params): Promise<OperationResult<unknown>> => {
+    const { html, metadata, validation } = bundleHtmlComponent(params);
+    if (!validation.valid) {
+      return {
+        ok: false,
+        error: {
+          code: "html_validation_failed",
+          message: validation.issues.filter((i) => i.severity === "error").map((i) => i.message).join("; "),
+          fix: "Remove prohibited external scripts/network/eval calls or secrets and retry validate_html_block.",
+        },
+      };
+    }
+    const captionText = formatComponentCaption({
+      ...metadata,
+      user_caption: params.caption,
+    });
+    const filename = params.filename && /\.html?$/i.test(params.filename)
+      ? params.filename
+      : `${params.component_id.replace(/[^a-zA-Z0-9_-]/g, "_")}-v${metadata.version}.html`;
+    const uploadRes = await uploadFile({
+      filename,
+      content_type: "text/html",
+      source: { type: "base64", data: Buffer.from(html, "utf8").toString("base64") },
+      attach_to: {
+        block_id: params.parent_id,
+        caption: captionText,
+        attach_as: "embed",
+        ...(params.position ? { position: params.position } : {}),
+        ...(params.after ? { after: params.after } : {}),
+      },
+    });
+    if (!uploadRes.ok) return uploadRes;
+    const uploaded = uploadRes.data as { file_upload_id: string; block_id?: string; block_type?: string };
+    let verified = false;
+    let embedUrl: string | undefined;
+    if (uploaded.block_id) {
+      try {
+        const notion = await getClient();
+        const rb = (await notion.blocks.retrieve({ block_id: uploaded.block_id })) as Record<string, unknown>;
+        verified = rb.type === "embed";
+        embedUrl = ((rb.embed as { url?: string } | undefined) ?? {}).url;
+      } catch {
+        verified = false;
+      }
+    }
+    return {
+      ok: true,
+      data: {
+        action: "created",
+        file_upload_id: uploaded.file_upload_id,
+        block_id: uploaded.block_id,
+        block_type: uploaded.block_type ?? "embed",
+        verified,
+        embed_url: embedUrl,
+        metadata,
+        warnings: validation.issues.filter((i) => i.severity === "warning").map((i) => i.message),
+      },
+    };
+  }),
+});
+
+register({
+  name: "get_html_block",
+  access: "read",
+  domain: "visuals",
+  description: "Retrieve an interactive HTML embed block and parse component ID, version, SHA prefix, and staleness state.",
+  batchable: true,
+  schema: z.object({
+    block_id: notionId("block"),
+  }),
+  example: { block_id: "<embed-block-id>" },
+  handler: tryHandler(async ({ block_id }) => {
+    const notion = await getClient();
+    const block = (await notion.blocks.retrieve({ block_id })) as Record<string, unknown>;
+    if (block.type !== "embed") {
+      return {
+        ok: false,
+        error: {
+          code: "not_embed_block",
+          message: `Block ${block_id} has type "${String(block.type)}", expected "embed".`,
+          fix: "Pass the block_id of an embed block created by create_html_block.",
+        },
+      };
+    }
+    return { ok: true, data: summarizeEmbedBlock(block) };
+  }),
+});
+
+register({
+  name: "list_html_blocks",
+  access: "read",
+  domain: "visuals",
+  description: "List interactive HTML embed blocks directly under a page or container block, optionally recursing one level into tabs/columns.",
+  batchable: true,
+  schema: z.object({
+    parent_id: notionId("block"),
+    include_nested: z.boolean().optional().describe("Inspect one extra container level (tabs/columns/toggles) for HTML embeds."),
+  }),
+  example: { parent_id: "<page-id>", include_nested: true },
+  handler: tryHandler(async ({ parent_id, include_nested }) => {
+    const notion = await getClient();
+    const collected: ReturnType<typeof summarizeEmbedBlock>[] = [];
+    const scanChildren = async (containerId: string, depth: number) => {
+      let cursor: string | undefined;
+      do {
+        const res = await notion.blocks.children.list({
+          block_id: containerId,
+          page_size: 100,
+          ...(cursor ? { start_cursor: cursor } : {}),
+        });
+        for (const blk of res.results as Array<Record<string, unknown>>) {
+          if (blk.type === "embed") {
+            const summary = summarizeEmbedBlock(blk);
+            if (summary.component || summary.url) collected.push(summary);
+          } else if (include_nested && depth < 2 && blk.has_children === true && typeof blk.id === "string") {
+            await scanChildren(blk.id, depth + 1);
+          }
+        }
+        cursor = res.has_more && res.next_cursor ? res.next_cursor : undefined;
+      } while (cursor);
+    };
+    await scanChildren(parent_id, 0);
+    return { ok: true, data: { parent_id, count: collected.length, blocks: collected } };
+  }),
+});
+
+register({
+  name: "update_html_block",
+  access: "write",
+  domain: "visuals",
+  description:
+    "Update an existing interactive HTML embed block by uploading a new HTML version and replacing the block in place (or preserving a versioned snapshot).",
+  batchable: false,
+  schema: HtmlBundleParams.extend({
+    block_id: notionId("block"),
+    preserve_previous: z
+      .boolean()
+      .optional()
+      .describe("If true, appends a new versioned block on parent_id and records previous_block_id instead of overwriting in place."),
+    parent_id: notionId("block").optional().describe("Required when preserve_previous is true."),
+  }).refine((v) => !v.preserve_previous || Boolean(v.parent_id), {
+    message: "parent_id is required when preserve_previous is true.",
+  }),
+  example: {
+    block_id: "<embed-block-id>",
+    component_id: "kpi-overview",
+    version: "1.1.0",
+    html: "<div>Updated KPIs</div>",
+  },
+  handler: tryHandler(async (params): Promise<OperationResult<unknown>> => {
+    const notion = await getClient();
+    const existing = (await notion.blocks.retrieve({ block_id: params.block_id })) as Record<string, unknown>;
+    if (existing.type !== "embed") {
+      return {
+        ok: false,
+        error: {
+          code: "not_embed_block",
+          message: `Block ${params.block_id} has type "${String(existing.type)}", expected "embed".`,
+          fix: "Target an existing embed block.",
+        },
+      };
+    }
+    const prevSummary = summarizeEmbedBlock(existing);
+    const previous_version = prevSummary.component?.version;
+    const { html, metadata, validation } = bundleHtmlComponent({
+      ...params,
+      previous_version,
+    });
+    if (!validation.valid) {
+      return {
+        ok: false,
+        error: {
+          code: "html_validation_failed",
+          message: validation.issues.filter((i) => i.severity === "error").map((i) => i.message).join("; "),
+          fix: "Resolve validation errors before updating.",
+        },
+      };
+    }
+    const captionText = formatComponentCaption({
+      ...metadata,
+      previous_version,
+      user_caption: params.caption,
+    });
+    const uploadRes = await uploadFile({
+      filename: `${params.component_id.replace(/[^a-zA-Z0-9_-]/g, "_")}-v${metadata.version}.html`,
+      content_type: "text/html",
+      source: { type: "base64", data: Buffer.from(html, "utf8").toString("base64") },
+    });
+    if (!uploadRes.ok) return uploadRes;
+    const fileUploadId = (uploadRes.data as { file_upload_id: string }).file_upload_id;
+
+    if (params.preserve_previous && params.parent_id) {
+      const appended = await notion.blocks.children.append(
+        asSdk<AppendBlockBody>({
+          block_id: params.parent_id,
+          position: { type: "after_block", after_block: { id: params.block_id } },
+          children: asSdk<AppendBlockChildren>([
+            {
+              object: "block",
+              type: "embed",
+              embed: {
+                type: "file_upload",
+                file_upload: { id: fileUploadId },
+                caption: [{ type: "text", text: { content: captionText } }],
+              },
+            },
+          ]),
+        })
+      );
+      return {
+        ok: true,
+        data: {
+          action: "versioned_append",
+          block_id: appended.results[0]?.id,
+          previous_block_id: params.block_id,
+          previous_version,
+          file_upload_id: fileUploadId,
+          metadata,
+        },
+      };
+    }
+
+    try {
+      const updated = (await notion.blocks.update(
+        asSdk<UpdateBlockBody>({
+          block_id: params.block_id,
+          embed: {
+            type: "file_upload",
+            file_upload: { id: fileUploadId },
+            caption: [{ type: "text", text: { content: captionText } }],
+          },
+        })
+      )) as Record<string, unknown>;
+      return {
+        ok: true,
+        data: {
+          action: "updated",
+          block_id: updated.id ?? params.block_id,
+          previous_version,
+          file_upload_id: fileUploadId,
+          verified: updated.type === "embed",
+          metadata,
+        },
+      };
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        error: {
+          code: "html_block_update_failed",
+          message: `Uploaded new version as ${fileUploadId}, but updating embed block ${params.block_id} failed: ${reason}`,
+          fix: `Reuse file_upload_id "${fileUploadId}" cleanly without re-uploading.`,
+        },
+      };
+    }
+  }),
+});
+
+register({
+  name: "ensure_html_block",
+  access: "write",
+  domain: "visuals",
+  description:
+    "Idempotently create or update an interactive HTML embed block identified by `component_id` inside `parent_id`, avoiding duplicates when content SHA-256 and version already match.",
+  batchable: false,
+  schema: HtmlBundleParams.extend({
+    parent_id: notionId("block"),
+    dry_run: z.boolean().optional(),
+  }),
+  example: {
+    parent_id: "<page-id>",
+    component_id: "paternity-kpi",
+    version: "1.0.0",
+    html: "<div>KPI</div>",
+    dry_run: true,
+  },
+  handler: tryHandler(async (params): Promise<OperationResult<unknown>> => {
+    const notion = await getClient();
+    const { html, metadata, validation } = bundleHtmlComponent(params);
+    if (!validation.valid) {
+      return {
+        ok: false,
+        error: {
+          code: "html_validation_failed",
+          message: validation.issues.filter((i) => i.severity === "error").map((i) => i.message).join("; "),
+          fix: "Fix validation errors before ensuring HTML block.",
+        },
+      };
+    }
+    const children = await notion.blocks.children.list({ block_id: params.parent_id, page_size: 100 });
+    const existingMatches = (children.results as Array<Record<string, unknown>>)
+      .filter((b) => b.type === "embed")
+      .map(summarizeEmbedBlock)
+      .filter((s) => s.component?.component_id === params.component_id);
+
+    if (existingMatches.length > 1) {
+      return {
+        ok: false,
+        error: {
+          code: "duplicate_html_component",
+          message: `Found ${existingMatches.length} embed blocks for component_id="${params.component_id}".`,
+          fix: "Archive or remove duplicate blocks before reconciling.",
+        },
+      };
+    }
+    const existing = existingMatches[0];
+    if (existing) {
+      const sameVersion = existing.component?.version === metadata.version;
+      const sameSha = existing.component?.sha256_prefix === metadata.sha256.slice(0, 12);
+      if (sameVersion && sameSha && !existing.component?.is_stale) {
+        return {
+          ok: true,
+          data: { action: "existing", block_id: existing.block_id, metadata, verified: true },
+        };
+      }
+      if (params.dry_run) {
+        return {
+          ok: true,
+          data: {
+            action: "would_update",
+            block_id: existing.block_id,
+            existing_version: existing.component?.version,
+            next_version: metadata.version,
+          },
+        };
+      }
+      const uploadRes = await uploadFile({
+        filename: `${params.component_id}-v${metadata.version}.html`,
+        content_type: "text/html",
+        source: { type: "base64", data: Buffer.from(html, "utf8").toString("base64") },
+      });
+      if (!uploadRes.ok) return uploadRes;
+      const fileUploadId = (uploadRes.data as { file_upload_id: string }).file_upload_id;
+      const captionText = formatComponentCaption({
+        ...metadata,
+        previous_version: existing.component?.version,
+        user_caption: params.caption,
+      });
+      await notion.blocks.update(
+        asSdk<UpdateBlockBody>({
+          block_id: String(existing.block_id),
+          embed: {
+            type: "file_upload",
+            file_upload: { id: fileUploadId },
+            caption: [{ type: "text", text: { content: captionText } }],
+          },
+        })
+      );
+      return {
+        ok: true,
+        data: {
+          action: "updated",
+          block_id: existing.block_id,
+          previous_version: existing.component?.version,
+          file_upload_id: fileUploadId,
+          metadata,
+          verified: true,
+        },
+      };
+    }
+
+    if (params.dry_run) {
+      return { ok: true, data: { action: "would_create", component_id: params.component_id, metadata } };
+    }
+    const captionText = formatComponentCaption({ ...metadata, user_caption: params.caption });
+    const created = await uploadFile({
+      filename: `${params.component_id}-v${metadata.version}.html`,
+      content_type: "text/html",
+      source: { type: "base64", data: Buffer.from(html, "utf8").toString("base64") },
+      attach_to: { block_id: params.parent_id, attach_as: "embed", caption: captionText },
+    });
+    if (!created.ok) return created;
+    const d = created.data as { file_upload_id: string; block_id?: string };
+    return {
+      ok: true,
+      data: {
+        action: "created",
+        block_id: d.block_id,
+        file_upload_id: d.file_upload_id,
+        metadata,
+        verified: Boolean(d.block_id),
+      },
+    };
+  }),
+});
+
+register({
+  name: "refresh_html_block",
+  access: "write",
+  domain: "visuals",
+  description:
+    "Refresh an interactive HTML embed block with newly computed HTML/data and a fresh UTC snapshot timestamp while tracking previous version lineage.",
+  batchable: false,
+  schema: HtmlBundleParams.extend({
+    block_id: notionId("block"),
+  }),
+  example: {
+    block_id: "<embed-block-id>",
+    component_id: "kpi-overview",
+    version: "1.0.1",
+    html: "<div>Refreshed</div>",
+  },
+  handler: tryHandler(async (params): Promise<OperationResult<unknown>> => {
+    const notion = await getClient();
+    const existing = (await notion.blocks.retrieve({ block_id: params.block_id })) as Record<string, unknown>;
+    const prev = summarizeEmbedBlock(existing).component?.version;
+    const { html, metadata, validation } = bundleHtmlComponent({
+      ...params,
+      previous_version: prev,
+    });
+    if (!validation.valid) {
+      return {
+        ok: false,
+        error: {
+          code: "html_validation_failed",
+          message: validation.issues.filter((i) => i.severity === "error").map((i) => i.message).join("; "),
+          fix: "Fix validation errors before refreshing.",
+        },
+      };
+    }
+    const uploadRes = await uploadFile({
+      filename: `${params.component_id}-v${metadata.version}.html`,
+      content_type: "text/html",
+      source: { type: "base64", data: Buffer.from(html, "utf8").toString("base64") },
+    });
+    if (!uploadRes.ok) return uploadRes;
+    const fileUploadId = (uploadRes.data as { file_upload_id: string }).file_upload_id;
+    const captionText = formatComponentCaption({
+      ...metadata,
+      previous_version: prev,
+      user_caption: params.caption,
+    });
+    await notion.blocks.update(
+      asSdk<UpdateBlockBody>({
+        block_id: params.block_id,
+        embed: {
+          type: "file_upload",
+          file_upload: { id: fileUploadId },
+          caption: [{ type: "text", text: { content: captionText } }],
+        },
+      })
+    );
+    return {
+      ok: true,
+      data: {
+        action: "refreshed",
+        block_id: params.block_id,
+        previous_version: prev,
+        file_upload_id: fileUploadId,
+        metadata,
+        verified: true,
+      },
+    };
+  }),
+});

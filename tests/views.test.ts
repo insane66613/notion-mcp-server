@@ -631,7 +631,7 @@ describe("create_view", () => {
 
   it("rejects invalid quick filters before any network call", async () => {
     for (const quick_filters of [
-      { Status: {} }, { Status: { property: "Status", status: { equals: "Done" } } },
+      { Status: { property: "Status", status: { equals: "Done" } } },
       { Status: { and: [{ status: { equals: "Done" } }] } },
       { Status: "Done" },
       { Status: null },
@@ -642,6 +642,21 @@ describe("create_view", () => {
       expect(res).toMatchObject({ ok: false });
     }
     expect(notionStub.views.create).not.toHaveBeenCalled();
+  });
+
+  it("allows empty {} quick filter objects (pin without pre-selected criteria)", async () => {
+    notionStub.views.create.mockResolvedValue({
+      object: "view", id: "v-qf-empty", name: "Pinned", type: "table",
+      quick_filters: { Status: {}, Assignee: {} },
+    });
+    const res = await dispatch("create_view", {
+      database_id: "db-1", data_source_id: "ds-1", name: "Pinned", type: "table",
+      quick_filters: { Status: {}, Assignee: {} },
+    });
+    expect(res).toMatchObject({ ok: true, data: { id: "v-qf-empty" } });
+    expect(notionStub.views.create).toHaveBeenCalledWith(
+      expect.objectContaining({ quick_filters: { Status: {}, Assignee: {} } })
+    );
   });
 
   it("rejects a calendar view without required configuration", async () => {
@@ -754,7 +769,7 @@ describe("update_view", () => {
   });
 
   it("rejects invalid quick filter conditions even during a patch", async () => {
-    for (const value of [[], {}, "Done", { property: "Status" }]) {
+    for (const value of [[], "Done", { property: "Status" }]) {
       const res = await dispatch("update_view", { view_id: "v-1", quick_filters: { Status: value } });
       expect(res).toMatchObject({ ok: false });
     }
@@ -798,7 +813,6 @@ describe("delete_view", () => {
   });
 });
 
-<<<<<<< HEAD
 describe("quick_filters parity across v3.6 view writes", () => {
   it("forwards pinned filters when creating a view", async () => {
     notionStub.views.create.mockResolvedValue({ id: "created", type: "table", name: "Open" });
