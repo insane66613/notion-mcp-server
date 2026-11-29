@@ -210,6 +210,7 @@ register({
   },
   rollback: async (data) => {
     if (typeof data !== "object" || data === null) return;
+    if ((data as { object?: string }).object === "async_task") return;
     const id = (data as { id?: string }).id;
     if (!id) return;
     const notion = await getClient();
@@ -261,7 +262,7 @@ register({
     // With an explicit markdown_version, use Notion's native Markdown API
     // rather than round-tripping Notion-flavored v2 through a local GFM parser.
     // Omitted markdown_version preserves the existing block conversion behavior.
-    const children = params.template || params.markdown_version !== undefined
+    const children = params.template || params.markdown_version !== undefined || params.allow_async
       ? undefined
       : params.markdown !== undefined
         ? parseMarkdownToBlocks(params.markdown)
@@ -287,15 +288,22 @@ register({
       ...(params.markdown_version !== undefined
         ? { markdown: params.markdown!, markdown_version: params.markdown_version }
         : {}),
+      ...(params.allow_async && params.markdown !== undefined
+        ? { markdown: params.markdown, allow_async: true }
+        : params.allow_async !== undefined
+          ? { allow_async: params.allow_async }
+          : {}),
       ...(params.template ? { template: params.template } : {}),
       ...(params.icon !== undefined ? { icon: params.icon } : {}),
       ...(params.cover !== undefined ? { cover: params.cover } : {}),
       ...(params.position !== undefined ? { position: params.position } : {}),
-      ...(params.allow_async !== undefined ? { allow_async: params.allow_async } : {}),
       ...(params.notifications ? { notifications: params.notifications } : {}),
       ...filterPropertiesQuery(params.filter_properties, !params.verbose),
     };
     const response = await notion.pages.create(asSdk<CreatePageBody>(body));
+    if ((response as { object?: string }).object === "async_task") {
+      return withWarnings({ ok: true, data: response }, warnings);
+    }
     if (tail.length) {
       const failed = await appendBlockTree(notion, response.id, tail, undefined, params.notifications).then(
         () => undefined,
