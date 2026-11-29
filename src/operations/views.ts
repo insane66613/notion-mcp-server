@@ -8,6 +8,7 @@ import { slimView, slimPage, truncatedRowWarnings } from "../utils/slim.js";
 import { mapWithConcurrency } from "../dispatch/concurrency.js";
 import { stableStringify } from "../utils/stable-json.js";
 import { WHERE_SCHEMA, compileWhere, type PropertyTypes } from "../schema/filter-dsl.js";
+import { VIEW_CONFIGURATION_SCHEMA, VIEW_TYPES } from "../schema/view-config.js";
 import {
   asSdk,
   type CreateViewBody,
@@ -24,19 +25,6 @@ const VERBOSE = z.boolean().optional();
 // keep the fan-out gentle (matches the dispatch batch default) to avoid bursting
 // past Notion's rate limit — a 429 here would surface as a hydration miss.
 const HYDRATE_CONCURRENCY = 3;
-
-const VIEW_TYPES = [
-  "table",
-  "board",
-  "list",
-  "calendar",
-  "timeline",
-  "gallery",
-  "form",
-  "chart",
-  "map",
-  "dashboard",
-] as const;
 
 // View types whose SDK config carries a required field — we require an explicit
 // `configuration` so the call fails locally with a fix instead of a raw API 400.
@@ -659,10 +647,9 @@ const CreateViewParams = z.object({
   filter: z.unknown().optional().describe("Raw Notion view filter JSON. Mutually exclusive with `where`."),
   quick_filters: QUICK_FILTERS_SCHEMA.optional().describe("Pinned view filters by property name or ID. Each value is a property condition without a property key."),
   sorts: z.array(z.unknown()).optional(),
-  configuration: z
-    .unknown()
-    .optional()
-    .describe("Type-specific layout/grouping config (required for calendar/board/timeline/chart/map)."),
+  configuration: VIEW_CONFIGURATION_SCHEMA.optional().describe(
+    "Typed layout, grouping, or chart configuration matching `type` (required for calendar/board/timeline/chart/map)."
+  ),
   verbose: VERBOSE,
 });
 
@@ -714,6 +701,13 @@ register({
         code: "invalid_view_position",
         message: "Top-level view `position` only applies when adding a view to an existing database (not with view_id or create_database).",
         fix: "Remove `position`, or use create_database.position ({ type: 'after_block', block_id }) for page placement of a linked database.",
+      } };
+    }
+    if (configuration !== undefined && configuration.type !== type) {
+      return { ok: false, error: {
+        code: "configuration_type_mismatch",
+        message: `View type is "${type}", but configuration.type is "${configuration.type}".`,
+        fix: `Set configuration.type to "${type}" or match the view type.`,
       } };
     }
     if (view_id && (database_id || !data_source_id || type === "dashboard")) {
@@ -936,7 +930,9 @@ const UpdateViewParams = z.object({
   filter: z.unknown().optional().describe("Replace the view filter (raw JSON). Mutually exclusive with `where`."),
   quick_filters: QUICK_FILTER_PATCH_SCHEMA.optional().describe("Patch pinned quick filter keys. Omitted keys are preserved; null removes a key."),
   sorts: z.array(z.unknown()).optional(),
-  configuration: z.unknown().optional(),
+  configuration: VIEW_CONFIGURATION_SCHEMA.optional().describe(
+    "Typed view configuration replacement (table/board/calendar/timeline/gallery/list/map/form/chart)."
+  ),
   clear: z
     .array(z.enum(["filter", "quick_filters", "sorts", "configuration"]))
     .optional()
