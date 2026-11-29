@@ -99,7 +99,10 @@ function validateManifestLogic(manifest: DashboardManifest) {
     }
   }
 
+  const viewIds = new Set<string>();
   for (const nv of manifest.native_views) {
+    if (viewIds.has(nv.id)) errors.push(`Duplicate native view id "${nv.id}".`);
+    viewIds.add(nv.id);
     if (nv.mode === "dashboard_widget" && !nv.dashboard_view_id) {
       errors.push(`Native view "${nv.id}" uses dashboard_widget mode without dashboard_view_id.`);
     }
@@ -419,14 +422,48 @@ register({
       }
     }
 
+    // Preserve actual planned execution order; grouping successes ahead of failures
+    // would misrepresent which mutation preceded a possibly uncertain failure.
+    const order = [
+      ...(manifest.banner_callout ? [{ step: "callout", id: "banner" }] : []),
+      ...(manifest.tabs?.length ? [{ step: "tabs", id: "tab_container" }] : []),
+      ...manifest.visuals.map((v) => ({ step: "html_visual", id: v.component_id })),
+      ...manifest.native_views.map((v) => ({ step: "native_view", id: v.id })),
+    ];
+    const effects = order.map(({ step, id }) => {
+      const done = completed.find((item) => item.step === step && item.id === id);
+      if (done) return { step, id, status: "completed" as const, result: done.result };
+      const problem = failed.find((item) => item.step === step && item.id === id);
+      return { step, id, status: "failed" as const, error: problem?.error ?? "Outcome unverified" };
+    });
+    if (failed.length > 0) {
+      return {
+        ok: false,
+        error: {
+          code: "dashboard_partial_failure",
+          message: `Dashboard ${manifest.dashboard_id} had ${completed.length} completed and ${failed.length} failed non-atomic steps; outcome requires reconciliation.`,
+          fix: "Inspect the target page and effect ledger. Reconcile each completed and failed step before any new apply; do not automatically retry the entire manifest.",
+          details: {
+            dashboard_id: manifest.dashboard_id,
+            target_page_id: manifest.target_page_id,
+            non_atomic: true,
+            reconciliation_required: true,
+            completed_count: completed.length,
+            failed_count: failed.length,
+            effects,
+            warnings: check.warnings,
+          },
+        },
+      };
+    }
     return {
       ok: true,
       data: {
         dashboard_id: manifest.dashboard_id,
         non_atomic: true,
-        partial_failure: failed.length > 0,
+        reconciliation_required: false,
         completed_count: completed.length,
-        failed_count: failed.length,
+        failed_count: 0,
         completed,
         failed,
         warnings: check.warnings,

@@ -110,6 +110,8 @@ export type OperationError = {
   message: string;
   path?: (string | number)[];
   fix?: string;
+  /** Structured, non-secret reconciliation data for partially applied operations. */
+  details?: Record<string, unknown>;
 };
 
 export type BatchItemResult<T = unknown> =

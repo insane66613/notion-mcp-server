@@ -79,6 +79,42 @@ const DISALLOWED_PATTERNS: ReadonlyArray<{ code: string; pattern: RegExp; messag
     severity: "error",
   },
   {
+    code: "active_embedded_content",
+    pattern: /<(?:iframe|object|embed|base|frame|frameset)\b/i,
+    message: "Nested browsing contexts, embedded active objects and base URL overrides are not allowed.",
+    severity: "error",
+  },
+  {
+    code: "inline_event_handler",
+    pattern: /<[^>]+\s+on[a-z]+\s*=/i,
+    message: "Inline HTML and SVG event-handler attributes are prohibited.",
+    severity: "error",
+  },
+  {
+    code: "dangerous_url_scheme",
+    pattern: /(?:javascript\s*:|vbscript\s*:|data\s*:\s*(?:text\/html|image\/svg\+xml))/i,
+    message: "Scriptable and executable URL schemes are prohibited.",
+    severity: "error",
+  },
+  {
+    code: "external_css_resource",
+    pattern: /(?:@import\b|url\s*\(\s*["']?\s*(?:https?:|\/\/))/i,
+    message: "External CSS imports and remote CSS URL resources are prohibited.",
+    severity: "error",
+  },
+  {
+    code: "external_media_resource",
+    pattern: /<(?:img|source|audio|video|image|use|link)\b[^>]*\b(?:src|href|srcset|xlink:href)\s*=\s*["']?\s*(?:https?:|\/\/)/i,
+    message: "Remote image, SVG, audio, video and link resources are prohibited.",
+    severity: "error",
+  },
+  {
+    code: "form_or_navigation",
+    pattern: /<(?:form|meta\s+[^>]*http-equiv\s*=\s*["']?refresh)\b|\b(?:window\.(?:top|parent|opener)|document\.cookie|localStorage|sessionStorage)\b/i,
+    message: "Form submission, refresh navigation, parent-frame access, cookies and browser storage are prohibited.",
+    severity: "error",
+  },
+  {
     code: "inline_document_write",
     pattern: /\bdocument\.write\s*\(/,
     message: "document.write() is discouraged inside sandboxed iframes; use DOM element APIs.",
