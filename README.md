@@ -220,7 +220,7 @@ The read/write split lets you approve reads once and keep writes behind a prompt
 
 | Area | Operations |
 | --- | --- |
-| **Pages** | `create_page`, `get_page`, `set_page_title`, `set_page_property`, `set_page_properties`, `archive_page` (alias: `trash_page`), `restore_page`, `search_pages`, `move_page`, `get_page_markdown`, `get_page_section`, `update_page_markdown` |
+| **Pages** | `create_page`, `get_page`, `set_page_title`, `set_page_property`, `set_page_properties`, `archive_page` (alias: `trash_page`), `restore_page`, `search_pages`, `move_page`, `get_page_markdown`, `get_page_section`, `update_page_markdown`, `update_page` |
 | **Blocks** | `append_blocks`, `get_block`, `get_block_children`, `query_meeting_notes`, `update_block`, `delete_block`, `batch_mixed_blocks` |
 | **Databases** | `create_database`, `query_database`, `update_database`, `delete_database` |
 | **Data sources** | `list_data_sources`, `get_data_source`, `update_data_source`, `delete_data_source`, `list_data_source_templates` |

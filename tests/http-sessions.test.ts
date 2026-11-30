@@ -9,6 +9,7 @@ vi.mock("../src/services/notion.js", () => ({ getClient: async () => notionStub 
 import { initOperations } from "../src/operations/index.js";
 import { startHttp, type HttpHandle } from "../src/server/http.js";
 import { parseHttpConfig } from "../src/config/http.js";
+import { startFetchableHttp } from "./fetchable-http.js";
 
 const ACCEPT = "application/json, text/event-stream";
 const INIT_BODY = JSON.stringify({
@@ -71,8 +72,8 @@ describe("legacy session limits", () => {
   let capped: HttpHandle;
 
   beforeAll(async () => {
-    idle = await startHttp(config, { idleMs: 150, sweepMs: 50, max: 100 });
-    capped = await startHttp(config, { idleMs: 60_000, sweepMs: 60_000, max: 2 });
+    idle = await startFetchableHttp(() => startHttp(config, { idleMs: 150, sweepMs: 50, max: 100 }));
+    capped = await startFetchableHttp(() => startHttp(config, { idleMs: 60_000, sweepMs: 60_000, max: 2 }));
   });
   afterAll(async () => {
     await idle.close();
