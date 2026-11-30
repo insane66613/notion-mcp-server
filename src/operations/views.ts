@@ -8,6 +8,7 @@ import { slimView, slimPage, truncatedRowWarnings } from "../utils/slim.js";
 import { mapWithConcurrency } from "../dispatch/concurrency.js";
 import { stableStringify } from "../utils/stable-json.js";
 import { WHERE_SCHEMA, compileWhere, type PropertyTypes } from "../schema/filter-dsl.js";
+import { VIEW_CONFIGURATION_SCHEMA, VIEW_TYPES } from "../schema/view-config.js";
 import {
   asSdk,
   type CreateViewBody,
@@ -24,19 +25,6 @@ const VERBOSE = z.boolean().optional();
 // keep the fan-out gentle (matches the dispatch batch default) to avoid bursting
 // past Notion's rate limit — a 429 here would surface as a hydration miss.
 const HYDRATE_CONCURRENCY = 3;
-
-const VIEW_TYPES = [
-  "table",
-  "board",
-  "list",
-  "calendar",
-  "timeline",
-  "gallery",
-  "form",
-  "chart",
-  "map",
-  "dashboard",
-] as const;
 
 // View types whose SDK config carries a required field — we require an explicit
 // `configuration` so the call fails locally with a fix instead of a raw API 400.
@@ -58,6 +46,29 @@ const DASHBOARD_PLACEMENT = z.discriminatedUnion("type", [
     row_index: z.number().int().min(0),
   }).strict(),
 ]);
+
+const VIEW_POSITION_SCHEMA = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("start") }).strict(),
+  z.object({ type: z.literal("end") }).strict(),
+  z.object({
+    type: z.literal("after_view"),
+    view_id: notionId("view").describe("Existing view ID to insert after."),
+  }).strict(),
+]).describe("Position of the new view among existing database views (start, end, or after_view).");
+
+const CREATE_DATABASE_TARGET_SCHEMA = z.object({
+  parent: z.object({
+    type: z.literal("page_id"),
+    page_id: notionId().describe("Host page ID where the linked database block will be inserted."),
+  }),
+  position: z.object({
+    type: z.literal("after_block"),
+    block_id: notionId("block").describe("Existing block ID on the page to insert after."),
+  }).optional(),
+  show_data_source_title: z.boolean().optional().describe(
+    "Whether the linked database displays the referenced data source title."
+  ),
+}).describe("Create a native linked database block on a page referencing data_source_id.");
 
 type ClientInstance = Awaited<ReturnType<typeof getClient>>;
 type OpError = { code: string; message: string; fix: string };
@@ -124,18 +135,17 @@ async function resolveViewTarget(
   return { data_source_id: sources[0].id, database_id };
 }
 
-// Quick-filter values are property conditions without their own property selector.
-// A PATCH can remove one pinned key using null; CREATE cannot.
+// Quick-filter values are `{}` (pin without pre-applied criteria) or a property condition
+// without its own property selector. A PATCH can remove one pinned key using null; CREATE cannot.
 const quickFiltersSchema = (allowSelectiveClear: boolean) =>
   z.record(z.string().min(1), z.unknown()).superRefine((input, ctx) => {
     for (const [property, condition] of Object.entries(input)) {
       if (allowSelectiveClear && condition === null) continue;
       if (!condition || typeof condition !== "object" || Array.isArray(condition) ||
-          Object.keys(condition).length === 0 ||
           ["property", "and", "or"].some((key) =>
             Object.prototype.hasOwnProperty.call(condition, key))) {
         ctx.addIssue({ code: "custom", path: [property],
-          message: "Quick filters require a nonempty property condition without property/and/or." });
+          message: "Quick filters require `{}` or a property condition object without property/and/or." });
       }
     }
   });
@@ -214,14 +224,14 @@ async function resolveViewFilterProperties(
   }
 }
 
-// Notion often returns property IDs, not property names, in saved view filters.
-// Data source property IDs may themselves be percent-encoded in API responses.
-// Canonicalize both filters against the same source schema before declaring an
-// exact match, otherwise a safe rerun can spuriously conflict with its own view.
-function canonicalViewFilter(
-  filter: unknown,
+// Notion often returns property IDs, not property names, in saved view filters,
+// sorts, and view configurations. Data source property IDs may themselves be
+// percent-encoded in API responses. Canonicalize property selectors against the
+// same source schema before declaring an exact match, otherwise a safe rerun can
+// spuriously conflict or miss configuration/sort drift.
+function buildPropertyAliasMap(
   properties: Record<string, { id?: string }> = {}
-): string {
+): Map<string, string> {
   const decodeId = (value: string): string => {
     try { return decodeURIComponent(value); } catch { return value; }
   };
@@ -232,19 +242,91 @@ function canonicalViewFilter(
     if (config.id) aliases.set(config.id, id);
     aliases.set(id, id);
   }
-  const normalize = (value: unknown): unknown => {
-    if (Array.isArray(value)) return value.map(normalize);
-    if (!value || typeof value !== "object") return value;
-    return Object.fromEntries(
-      Object.entries(value as Record<string, unknown>).map(([key, item]) => [
+  return aliases;
+}
+
+const VIEW_CONFIG_PROPERTY_KEYS = new Set([
+  "property",
+  "property_id",
+  "date_property_id",
+  "end_date_property_id",
+  "map_by",
+  "x_axis_property_id",
+  "y_axis_property_id",
+  "toggle_column_id",
+]);
+
+const RESPONSE_ONLY_CONFIG_KEYS = new Set([
+  "property_name",
+  "date_property_name",
+  "end_date_property_name",
+  "map_by_property_name",
+]);
+
+function normalizePropertySelectors(
+  value: unknown,
+  aliases: Map<string, string>,
+  keys: ReadonlySet<string>,
+  options?: { stripResponseOnly?: boolean; stripReferenceLineIds?: boolean }
+): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => normalizePropertySelectors(item, aliases, keys, options));
+  }
+  if (!value || typeof value !== "object") return value;
+  const entries: Array<[string, unknown]> = [];
+  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    if (options?.stripResponseOnly && RESPONSE_ONLY_CONFIG_KEYS.has(key)) continue;
+    if (key === "reference_lines" && Array.isArray(item) && options?.stripReferenceLineIds) {
+      entries.push([
         key,
-        key === "property" && typeof item === "string"
-          ? (aliases.get(item) ?? item)
-          : normalize(item),
-      ])
-    );
-  };
-  return stableStringify(normalize(filter ?? null));
+        item.map((line) => {
+          if (!line || typeof line !== "object" || Array.isArray(line)) return line;
+          const { id: _dropId, ...rest } = line as Record<string, unknown>;
+          void _dropId;
+          return rest;
+        }),
+      ]);
+      continue;
+    }
+    entries.push([
+      key,
+      keys.has(key) && typeof item === "string"
+        ? (aliases.get(item) ?? item)
+        : normalizePropertySelectors(item, aliases, keys, options),
+    ]);
+  }
+  return Object.fromEntries(entries);
+}
+
+function canonicalViewFilter(
+  filter: unknown,
+  properties: Record<string, { id?: string }> = {}
+): string {
+  const aliases = buildPropertyAliasMap(properties);
+  return stableStringify(normalizePropertySelectors(filter ?? null, aliases, new Set(["property"])));
+}
+
+function canonicalViewSorts(
+  sorts: unknown,
+  properties: Record<string, { id?: string }> = {}
+): string {
+  if (!Array.isArray(sorts) || sorts.length === 0) return stableStringify(null);
+  const aliases = buildPropertyAliasMap(properties);
+  return stableStringify(normalizePropertySelectors(sorts, aliases, new Set(["property"])));
+}
+
+function canonicalViewConfiguration(
+  configuration: unknown,
+  properties: Record<string, { id?: string }> = {},
+  stripReferenceLineIds = true
+): string {
+  const aliases = buildPropertyAliasMap(properties);
+  return stableStringify(
+    normalizePropertySelectors(configuration ?? null, aliases, VIEW_CONFIG_PROPERTY_KEYS, {
+      stripResponseOnly: true,
+      stripReferenceLineIds,
+    })
+  );
 }
 
 // Quick-filter property names, IDs and encoded IDs must compare identically.
@@ -416,9 +498,9 @@ register({
     const first = (await notion.views.queries.create(
       asSdk<CreateViewQueryBody>({ view_id, page_size: pageSize })
     )) as unknown as ViewQueryPage;
-    const queryId = first.id;
+    const queryId = first?.id;
     const validQueryId = typeof queryId === "string" && queryId.trim().length > 0;
-    const totalCount = first.total_count;
+    const totalCount = first?.total_count;
 
     // Notion creates a server-side view-query job even for the first page.
     // Release it for every exit path, including a failed follow-up page.
@@ -495,7 +577,16 @@ register({
         }
         refs.push({ id: r.id });
       }
+      const seenCursors = new Set<string>();
       while (refs.length < limit && page.has_more && page.next_cursor) {
+        // Bound provider calls independently of row count, even on empty pages.
+        if (seenCursors.has(page.next_cursor) || pagesWalked >= MAX_ITEM_LIMIT) {
+          incomplete = true;
+          incompleteReasons.add(seenCursors.has(page.next_cursor)
+            ? "repeated_cursor" : "page_walk_limit");
+          break;
+        }
+        seenCursors.add(page.next_cursor);
         page = (await notion.views.queries.results(
           asSdk<GetViewQueryResultsBody>({
             view_id,
@@ -617,7 +708,13 @@ const CreateViewParams = z.object({
     .optional()
     .describe("Single-source databases are auto-resolved; multi-source require data_source_id."),
   view_id: notionId("view").optional().describe(
-    "Target Dashboard view for a widget. Requires data_source_id; cannot combine with database_id."
+    "Target Dashboard view for a widget. Requires data_source_id; cannot combine with database_id or create_database."
+  ),
+  create_database: CREATE_DATABASE_TARGET_SCHEMA.optional().describe(
+    "Create a linked database block on a page referencing data_source_id; cannot combine with database_id or view_id."
+  ),
+  position: VIEW_POSITION_SCHEMA.optional().describe(
+    "View tab position inside an existing database (cannot combine with view_id or create_database)."
   ),
   placement: DASHBOARD_PLACEMENT.optional().describe(
     "Dashboard widget location: new_row (optional row_index) or existing_row (required row_index)."
@@ -630,10 +727,9 @@ const CreateViewParams = z.object({
   filter: z.unknown().optional().describe("Raw Notion view filter JSON. Mutually exclusive with `where`."),
   quick_filters: QUICK_FILTERS_SCHEMA.optional().describe("Pinned view filters by property name or ID. Each value is a property condition without a property key."),
   sorts: z.array(z.unknown()).optional(),
-  configuration: z
-    .unknown()
-    .optional()
-    .describe("Type-specific layout/grouping config (required for calendar/board/timeline/chart/map)."),
+  configuration: VIEW_CONFIGURATION_SCHEMA.optional().describe(
+    "Typed layout, grouping, or chart configuration matching `type` (required for calendar/board/timeline/chart/map)."
+  ),
   verbose: VERBOSE,
 });
 
@@ -662,7 +758,7 @@ register({
     }
   },
   handler: tryHandler(async ({
-    data_source_id, database_id, view_id, placement,
+    data_source_id, database_id, view_id, create_database, position, placement,
     name, type, where, filter, quick_filters, sorts, configuration, verbose,
   }) => {
     const run = async (): Promise<OperationResult<unknown>> => {
@@ -671,6 +767,27 @@ register({
         code: "missing_view_config",
         message: `A ${type} view requires \`configuration\`.`,
         fix: `Pass \`configuration\` with ${REQUIRES_CONFIG[type]}.`,
+      } };
+    }
+    if (create_database && (database_id || view_id || !data_source_id)) {
+      return { ok: false, error: {
+        code: "invalid_linked_database_target",
+        message: "create_database requires data_source_id and cannot combine with database_id or view_id.",
+        fix: "Pass { data_source_id, create_database: { parent: { type: 'page_id', page_id } }, name, type }.",
+      } };
+    }
+    if (position && (view_id || create_database)) {
+      return { ok: false, error: {
+        code: "invalid_view_position",
+        message: "Top-level view `position` only applies when adding a view to an existing database (not with view_id or create_database).",
+        fix: "Remove `position`, or use create_database.position ({ type: 'after_block', block_id }) for page placement of a linked database.",
+      } };
+    }
+    if (configuration !== undefined && configuration.type !== type) {
+      return { ok: false, error: {
+        code: "configuration_type_mismatch",
+        message: `View type is "${type}", but configuration.type is "${configuration.type}".`,
+        fix: `Set configuration.type to "${type}" or match the view type.`,
       } };
     }
     if (view_id && (database_id || !data_source_id || type === "dashboard")) {
@@ -692,7 +809,7 @@ register({
       const error = checkDashboardCapacity(dashboard, placement);
       if (error) return { ok: false, error };
     }
-    const resolved = view_id
+    const resolved = (view_id || create_database)
       ? { data_source_id }
       : await resolveViewTarget(notion, database_id, data_source_id);
     if (resolved.error) return { ok: false, error: resolved.error };
@@ -709,8 +826,12 @@ register({
     if (!compiled.ok) return { ok: false, error: compiled.error };
     const body = {
       data_source_id: resolved.data_source_id,
-      // Dashboard widgets are scoped to view_id; ordinary views keep their database_id.
-      ...(view_id ? { view_id } : { database_id: resolved.database_id }),
+      ...(create_database
+        ? { create_database }
+        : view_id
+          ? { view_id }
+          : { database_id: resolved.database_id }),
+      ...(position ? { position } : {}),
       ...(view_id && placement ? { placement } : {}),
       name,
       type,
@@ -770,6 +891,11 @@ register({
       code: "missing_view_config", message: `A ${type} widget needs configuration.`,
       fix: `Pass configuration with ${REQUIRES_CONFIG[type]}.`,
     } };
+    if (configuration !== undefined && configuration.type !== type) return { ok: false, error: {
+      code: "configuration_type_mismatch",
+      message: `Widget type is "${type}", but configuration.type is "${configuration.type}".`,
+      fix: `Set configuration.type to "${type}" or match the widget view type.`,
+    } };
     const conflict = viewFilterConflict(where, filter);
     if (conflict) return { ok: false, error: conflict };
     const notion = await getClient();
@@ -790,13 +916,13 @@ register({
     );
     const fullViews = existingViews as Array<{
       id: string; name?: string; type?: string; data_source_id?: string;
-      filter?: unknown; quick_filters?: unknown; dashboard_view_id?: string;
+      filter?: unknown; quick_filters?: unknown; sorts?: unknown; configuration?: unknown; dashboard_view_id?: string;
     }>;
     const sameName = fullViews.filter((item) => item.name === name);
     const conflictError: OpError = {
       code: "dashboard_widget_conflict",
-      message: `Widget "${name}" exists with different source, type, filter or quick filters (or is duplicated).`,
-      fix: "Inspect the existing widget and reconcile the intended source/filter before creating.",
+      message: `Widget "${name}" exists with different source, type, filter, quick filters, sorts or configuration (or is duplicated).`,
+      fix: "Inspect the existing widget and reconcile the intended source, filter, quick_filters, sorts or configuration before creating.",
     };
     // Reject objective source/type conflicts and duplicates *before* asking
     // for a schema. Never interpret a foreign source's filter with ours.
@@ -818,7 +944,8 @@ register({
 
     const needsPropertyMapping = sameName.length === 1 &&
       (filter != null || quick_filters != null ||
-       sameName[0].filter != null || sameName[0].quick_filters != null);
+       sameName[0].filter != null || sameName[0].quick_filters != null ||
+       sorts !== undefined || configuration !== undefined);
     const propertyResult = (where !== undefined || needsPropertyMapping)
       ? await resolveViewFilterProperties(notion, data_source_id)
       : { ok: true as const, properties: {} as ViewFilterProperties };
@@ -828,13 +955,27 @@ register({
     if (!compiled.ok) return { ok: false, error: compiled.error };
     const expectedFilter = canonicalViewFilter(compiled.filter, properties);
     const expectedQuickFilters = canonicalQuickFilters(quick_filters, properties);
+    const expectedSorts = sorts !== undefined ? canonicalViewSorts(sorts, properties) : undefined;
+    const expectedConfig = configuration !== undefined ? canonicalViewConfiguration(configuration, properties) : undefined;
+    const driftFields = (item: (typeof fullViews)[number]): string[] => {
+      const drifted: string[] = [];
+      if (canonicalViewFilter(item.filter, properties) !== expectedFilter) drifted.push("filter");
+      if (canonicalQuickFilters(item.quick_filters, properties) !== expectedQuickFilters) drifted.push("quick_filters");
+      if (expectedSorts !== undefined && canonicalViewSorts(item.sorts, properties) !== expectedSorts) drifted.push("sorts");
+      if (expectedConfig !== undefined && canonicalViewConfiguration(item.configuration, properties) !== expectedConfig) drifted.push("configuration");
+      return drifted;
+    };
     const matches = sameName.filter((item) =>
       item.type === type && item.data_source_id === data_source_id &&
-      canonicalViewFilter(item.filter, properties) === expectedFilter &&
-      canonicalQuickFilters(item.quick_filters, properties) === expectedQuickFilters
+      driftFields(item).length === 0
     );
-    if (sameName.length === 1 && matches.length === 0)
-      return { ok: false, error: conflictError };
+    if (sameName.length === 1 && matches.length === 0) {
+      const drifted = driftFields(sameName[0]);
+      return { ok: false, error: {
+        ...conflictError,
+        message: `Widget "${name}" exists with drifted ${drifted.join(", ")}.`,
+      } };
+    }
     if (matches.length === 1) {
       pendingDashboardWidgetIds.delete(pendingKey);
       return {
@@ -889,7 +1030,9 @@ const UpdateViewParams = z.object({
   filter: z.unknown().optional().describe("Replace the view filter (raw JSON). Mutually exclusive with `where`."),
   quick_filters: QUICK_FILTER_PATCH_SCHEMA.optional().describe("Patch pinned quick filter keys. Omitted keys are preserved; null removes a key."),
   sorts: z.array(z.unknown()).optional(),
-  configuration: z.unknown().optional(),
+  configuration: VIEW_CONFIGURATION_SCHEMA.optional().describe(
+    "Typed view configuration replacement (table/board/calendar/timeline/gallery/list/map/form/chart)."
+  ),
   clear: z
     .array(z.enum(["filter", "quick_filters", "sorts", "configuration"]))
     .optional()
@@ -953,5 +1096,92 @@ register({
     const result = await notion.views.delete({ view_id });
     const r = result as { id?: string; deleted?: boolean };
     return { ok: true, data: { id: r.id ?? view_id, deleted: r.deleted ?? true } };
+  }),
+});
+
+// ──────────────────────────────────────────────────────────────────────────
+// create_linked_database
+// ──────────────────────────────────────────────────────────────────────────
+
+const CreateLinkedDatabaseParams = z.object({
+  page_id: notionId().describe("Host page ID where the linked database block will be created."),
+  data_source_id: notionId().describe("Canonical data source ID that the linked database references."),
+  name: z.string().min(1).describe("Initial view tab name."),
+  type: z.enum(VIEW_TYPES).default("table"),
+  after_block_id: notionId("block").optional().describe("Optional existing block ID to insert after."),
+  show_data_source_title: z.boolean().optional(),
+  where: WHERE_SCHEMA.optional(),
+  filter: z.unknown().optional(),
+  quick_filters: QUICK_FILTERS_SCHEMA.optional(),
+  sorts: z.array(z.unknown()).optional(),
+  configuration: VIEW_CONFIGURATION_SCHEMA.optional(),
+  verbose: VERBOSE,
+});
+
+register({
+  name: "create_linked_database",
+  access: "write",
+  domain: "views",
+  description:
+    "Create a native linked database block on a page pointing to an existing canonical data_source_id.",
+  batchable: true,
+  schema: CreateLinkedDatabaseParams,
+  example: {
+    page_id: "<host-page-id>",
+    data_source_id: "<canonical-data-source-id>",
+    name: "Open Items",
+    type: "table",
+    show_data_source_title: false,
+  },
+  handler: tryHandler(async ({
+    page_id, data_source_id, name, type, after_block_id, show_data_source_title,
+    where, filter, quick_filters, sorts, configuration, verbose,
+  }) => {
+    if (REQUIRES_CONFIG[type] && configuration === undefined) {
+      return {
+        ok: false,
+        error: {
+          code: "missing_view_config",
+          message: `A ${type} linked database view requires \`configuration\`.`,
+          fix: `Pass \`configuration\` with ${REQUIRES_CONFIG[type]}.`,
+        },
+      };
+    }
+    if (configuration !== undefined && configuration.type !== type) {
+      return {
+        ok: false,
+        error: {
+          code: "configuration_type_mismatch",
+          message: `View type is "${type}", but configuration.type is "${configuration.type}".`,
+          fix: `Set configuration.type to "${type}".`,
+        },
+      };
+    }
+    const conflict = viewFilterConflict(where, filter);
+    if (conflict) return { ok: false, error: conflict };
+    const notion = await getClient();
+    const propertyResult = where !== undefined
+      ? await resolveViewFilterProperties(notion, data_source_id)
+      : { ok: true as const, properties: {} as ViewFilterProperties };
+    if (!propertyResult.ok) return { ok: false, error: propertyResult.error };
+    const compiled = compileViewFilter(where, filter, propertyResult.properties);
+    if (!compiled.ok) return { ok: false, error: compiled.error };
+    const view = await notion.views.create(
+      asSdk<CreateViewBody>({
+        data_source_id,
+        create_database: {
+          parent: { type: "page_id", page_id },
+          ...(after_block_id ? { position: { type: "after_block", block_id: after_block_id } } : {}),
+          ...(show_data_source_title !== undefined ? { show_data_source_title } : {}),
+        },
+        name,
+        type,
+        ...(compiled.filter !== undefined ? { filter: compiled.filter } : {}),
+        ...(quick_filters !== undefined ? { quick_filters } : {}),
+        ...(sorts !== undefined ? { sorts } : {}),
+        ...(configuration !== undefined ? { configuration } : {}),
+      })
+    );
+    return { ok: true, data: slimView(view, verbose ?? false) };
   }),
 });

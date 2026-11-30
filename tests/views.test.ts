@@ -5,7 +5,7 @@ const calls: Call[] = [];
 
 const notionStub = {
   pages: { retrieve: vi.fn() },
-  databases: { retrieve: vi.fn() },
+  databases: { retrieve: vi.fn(), create: vi.fn(), update: vi.fn() },
   dataSources: { retrieve: vi.fn() },
   views: {
     list: vi.fn(),
@@ -170,6 +170,45 @@ describe("query_view", () => {
     expect(notionStub.views.queries.delete).toHaveBeenCalledWith({
       view_id: "v-1", query_id: first.id,
     });
+  });
+
+  it("stops a repeated cursor even if empty pages never advance the row count", async () => {
+    notionStub.views.queries.create.mockResolvedValue({
+      id: "q-repeat", results: [], has_more: true, next_cursor: "c1",
+    });
+    notionStub.views.queries.results.mockResolvedValue({
+      id: "q-repeat", results: [], has_more: true, next_cursor: "c1",
+    });
+    const response = await dispatch("query_view", {
+      view_id: "v-1", hydrate: false, paginate: true,
+    });
+    expect(response).toMatchObject({ ok: true, data: {
+      results: [], truncated: true, incomplete: true,
+      incomplete_reasons: ["repeated_cursor"], pages_walked: 2,
+      continuation_available: false,
+    } });
+    expect(notionStub.views.queries.results).toHaveBeenCalledTimes(1);
+    expect(notionStub.views.queries.delete).toHaveBeenCalledTimes(1);
+  });
+
+  it("bounds a stream of distinct cursors with no rows", async () => {
+    notionStub.views.queries.create.mockResolvedValue({
+      id: "q-empty", results: [], has_more: true, next_cursor: "c0",
+    });
+    let sequence = 0;
+    notionStub.views.queries.results.mockImplementation(async () => ({
+      id: "q-empty", results: [], has_more: true, next_cursor: `c${++sequence}`,
+    }));
+    const response = await dispatch("query_view", {
+      view_id: "v-1", hydrate: false, paginate: true,
+    });
+    expect(response).toMatchObject({ ok: true, data: {
+      results: [], truncated: true, incomplete: true,
+      incomplete_reasons: ["page_walk_limit"], pages_walked: 1000,
+      continuation_available: false,
+    } });
+    expect(notionStub.views.queries.results).toHaveBeenCalledTimes(999);
+    expect(notionStub.views.queries.delete).toHaveBeenCalledTimes(1);
   });
 
   it("rejects malformed follow-up pages while still deleting the server-side query", async () => {
@@ -631,7 +670,7 @@ describe("create_view", () => {
 
   it("rejects invalid quick filters before any network call", async () => {
     for (const quick_filters of [
-      { Status: {} }, { Status: { property: "Status", status: { equals: "Done" } } },
+      { Status: { property: "Status", status: { equals: "Done" } } },
       { Status: { and: [{ status: { equals: "Done" } }] } },
       { Status: "Done" },
       { Status: null },
@@ -642,6 +681,21 @@ describe("create_view", () => {
       expect(res).toMatchObject({ ok: false });
     }
     expect(notionStub.views.create).not.toHaveBeenCalled();
+  });
+
+  it("allows empty {} quick filter objects (pin without pre-selected criteria)", async () => {
+    notionStub.views.create.mockResolvedValue({
+      object: "view", id: "v-qf-empty", name: "Pinned", type: "table",
+      quick_filters: { Status: {}, Assignee: {} },
+    });
+    const res = await dispatch("create_view", {
+      database_id: "db-1", data_source_id: "ds-1", name: "Pinned", type: "table",
+      quick_filters: { Status: {}, Assignee: {} },
+    });
+    expect(res).toMatchObject({ ok: true, data: { id: "v-qf-empty" } });
+    expect(notionStub.views.create).toHaveBeenCalledWith(
+      expect.objectContaining({ quick_filters: { Status: {}, Assignee: {} } })
+    );
   });
 
   it("rejects a calendar view without required configuration", async () => {
@@ -754,7 +808,7 @@ describe("update_view", () => {
   });
 
   it("rejects invalid quick filter conditions even during a patch", async () => {
-    for (const value of [[], {}, "Done", { property: "Status" }]) {
+    for (const value of [[], "Done", { property: "Status" }]) {
       const res = await dispatch("update_view", { view_id: "v-1", quick_filters: { Status: value } });
       expect(res).toMatchObject({ ok: false });
     }
@@ -850,5 +904,236 @@ describe("quick_filters parity across v3.6 view writes", () => {
       ok: false, error: { code: "quick_filter_conflict" },
     });
     expect(notionStub.views.update).not.toHaveBeenCalled();
+  });
+});
+
+// ────────────────────────────────────────────────────────────────────────
+// linked database creation & view positioning
+// ────────────────────────────────────────────────────────────────────────
+
+describe("linked databases, view positioning, and data source title visibility", () => {
+  it("creates a native linked database block via create_database without database_id", async () => {
+    notionStub.views.create.mockImplementation(async (args) => {
+      calls.push({ method: "views.create", args });
+      return { object: "view", id: "v-linked", name: "Linked Tasks", type: "table" };
+    });
+    const res = await dispatch("create_view", {
+      data_source_id: "ds-canonical",
+      name: "Linked Tasks",
+      type: "table",
+      create_database: {
+        parent: { type: "page_id", page_id: "p-dashboard" },
+        position: { type: "after_block", block_id: "blk-anchor" },
+        show_data_source_title: false,
+      },
+    });
+    expect(res).toMatchObject({ ok: true, data: { id: "v-linked", name: "Linked Tasks", type: "table" } });
+    expect(notionStub.databases.retrieve).not.toHaveBeenCalled();
+    expect(calls[0].args).toMatchObject({
+      data_source_id: "ds-canonical",
+      name: "Linked Tasks",
+      type: "table",
+      create_database: {
+        parent: { type: "page_id", page_id: "p-dashboard" },
+        position: { type: "after_block", block_id: "blk-anchor" },
+        show_data_source_title: false,
+      },
+    });
+    expect(calls[0].args).not.toHaveProperty("database_id");
+  });
+
+  it("supports view tab positioning (start, end, after_view) on existing databases", async () => {
+    notionStub.views.create.mockImplementation(async (args) => {
+      calls.push({ method: "views.create", args });
+      return { object: "view", id: "v-pos", name: "Positioned", type: "list" };
+    });
+    const res = await dispatch("create_view", {
+      database_id: "db-1",
+      data_source_id: "ds-1",
+      name: "Positioned",
+      type: "list",
+      position: { type: "after_view", view_id: "v-prev" },
+    });
+    expect(res).toMatchObject({ ok: true });
+    expect(calls[0].args).toMatchObject({
+      database_id: "db-1",
+      data_source_id: "ds-1",
+      position: { type: "after_view", view_id: "v-prev" },
+    });
+  });
+
+  it("rejects conflicting create_database + database_id and invalid position targets", async () => {
+    const conflict = await dispatch("create_view", {
+      data_source_id: "ds-1",
+      database_id: "db-1",
+      name: "Bad",
+      type: "table",
+      create_database: { parent: { type: "page_id", page_id: "p-1" } },
+    });
+    expect(conflict).toMatchObject({ ok: false, error: { code: "invalid_linked_database_target" } });
+
+    const badPos = await dispatch("create_view", {
+      data_source_id: "ds-1",
+      name: "Bad Pos",
+      type: "table",
+      create_database: { parent: { type: "page_id", page_id: "p-1" } },
+      position: { type: "start" },
+    });
+    expect(badPos).toMatchObject({ ok: false, error: { code: "invalid_view_position" } });
+    expect(notionStub.views.create).not.toHaveBeenCalled();
+  });
+
+  it("passes and slims show_data_source_title on create_database and update_database", async () => {
+    notionStub.databases.create.mockResolvedValue({
+      object: "database",
+      id: "db-new",
+      url: "https://notion.so/db-new",
+      title: [{ type: "text", plain_text: "Cases", annotations: {}, href: null }],
+      description: [],
+      parent: { type: "page_id", page_id: "p-1" },
+      show_data_source_title: false,
+      data_sources: [{ id: "ds-1", name: "Cases" }],
+    } as any);
+    const created = await dispatch("create_database", {
+      parent: { type: "page_id", page_id: "p-1" },
+      title: "Cases",
+      properties: { Name: { type: "title", title: {} } },
+      show_data_source_title: false,
+    });
+    expect(created).toMatchObject({ ok: true, data: { id: "db-new", show_data_source_title: false } });
+    expect(notionStub.databases.create).toHaveBeenCalledWith(
+      expect.objectContaining({ show_data_source_title: false })
+    );
+
+    notionStub.databases.update.mockResolvedValue({
+      object: "database",
+      id: "db-new",
+      url: "https://notion.so/db-new",
+      title: [{ type: "text", plain_text: "Cases", annotations: {}, href: null }],
+      description: [],
+      parent: { type: "page_id", page_id: "p-1" },
+      show_data_source_title: true,
+      data_sources: [{ id: "ds-1", name: "Cases" }],
+    } as any);
+    const updated = await dispatch("update_database", {
+      database_id: "db-new",
+      show_data_source_title: true,
+    });
+    expect(updated).toMatchObject({ ok: true, data: { id: "db-new", show_data_source_title: true } });
+    expect(notionStub.databases.update).toHaveBeenCalledWith(
+      expect.objectContaining({ database_id: "db-new", show_data_source_title: true })
+    );
+  });
+});
+
+// ────────────────────────────────────────────────────────────────────────
+// typed view and advanced chart configuration
+// ────────────────────────────────────────────────────────────────────────
+
+describe("typed view and advanced chart configuration", () => {
+  it("accepts rich chart configuration with stacked series, reference lines, axes, and donut/number configs", async () => {
+    notionStub.views.create.mockImplementation(async (args) => {
+      calls.push({ method: "views.create", args });
+      return { object: "view", id: "v-chart", name: "Filings Chart", type: "chart" };
+    });
+
+    const config = {
+      type: "chart" as const,
+      chart_type: "column" as const,
+      x_axis: {
+        type: "select" as const,
+        property_id: "prop_category",
+        sort: { type: "ascending" as const },
+        hide_empty_groups: true,
+      },
+      y_axis: { aggregator: "sum" as const, property_id: "prop_amount" },
+      stack_by: {
+        type: "status" as const,
+        property_id: "prop_status",
+        group_by: "group" as const,
+        sort: { type: "manual" as const },
+      },
+      group_style: "percent" as const,
+      cumulative: true,
+      axis_labels: "both" as const,
+      grid_lines: "horizontal" as const,
+      show_data_labels: true,
+      legend_position: "bottom" as const,
+      color_theme: "colorful" as const,
+      y_axis_min: 0,
+      y_axis_max: 100,
+      reference_lines: [
+        { value: 80, label: "Target Threshold", color: "green" as const, dash_style: "dash" as const },
+      ],
+    };
+
+    const res = await dispatch("create_view", {
+      database_id: "db-1",
+      data_source_id: "ds-1",
+      name: "Filings Chart",
+      type: "chart",
+      configuration: config,
+    });
+    expect(res).toMatchObject({ ok: true, data: { id: "v-chart", type: "chart" } });
+    expect(calls[0].args).toMatchObject({ configuration: config });
+  });
+
+  it("rejects mismatched configuration.type, invalid y_axis range, and number chart without value", async () => {
+    const mismatch = await dispatch("create_view", {
+      database_id: "db-1",
+      data_source_id: "ds-1",
+      name: "Bad",
+      type: "table",
+      configuration: { type: "board", group_by: { type: "select", property_id: "s", sort: { type: "manual" } } },
+    });
+    expect(mismatch).toMatchObject({ ok: false, error: { code: "configuration_type_mismatch" } });
+
+    const invertedRange = await dispatch("create_view", {
+      database_id: "db-1",
+      data_source_id: "ds-1",
+      name: "Inverted",
+      type: "chart",
+      configuration: {
+        type: "chart",
+        chart_type: "line",
+        smooth_line: true,
+        hide_line_fill_area: true,
+        y_axis_min: 50,
+        y_axis_max: 10,
+      },
+    });
+    expect(invertedRange).toMatchObject({ ok: false });
+
+    const missingNumberValue = await dispatch("create_view", {
+      database_id: "db-1",
+      data_source_id: "ds-1",
+      name: "KPI",
+      type: "chart",
+      configuration: { type: "chart", chart_type: "number" },
+    });
+    expect(missingNumberValue).toMatchObject({ ok: false });
+    expect(notionStub.views.create).not.toHaveBeenCalled();
+  });
+
+  it("validates typed configuration updates on update_view", async () => {
+    notionStub.views.update.mockImplementation(async (args) => {
+      calls.push({ method: "views.update", args });
+      return { object: "view", id: "v-donut", name: "Mix", type: "chart" };
+    });
+    const res = await dispatch("update_view", {
+      view_id: "v-donut",
+      configuration: {
+        type: "chart",
+        chart_type: "donut",
+        value: { aggregator: "count" },
+        donut_labels: "name_and_value",
+        color_theme: "blue",
+      },
+    });
+    expect(res).toMatchObject({ ok: true });
+    expect(calls[0].args).toMatchObject({
+      view_id: "v-donut",
+      configuration: { type: "chart", chart_type: "donut", donut_labels: "name_and_value" },
+    });
   });
 });

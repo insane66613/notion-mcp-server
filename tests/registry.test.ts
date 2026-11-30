@@ -6,9 +6,19 @@ beforeAll(async () => {
 });
 
 describe("operations registry", () => {
-  it("registers every name in the OperationName union (51 total, including Dashboard widget reconciliation)", () => {
+  it("registers every name in the OperationName union (85 total, upstream PRs + NotionNow visuals framework)", () => {
     const names = operationNames();
-    expect(names.length).toBe(51);
+    expect(names.length).toBe(85);
+    expect(names).toContain("get_page_section");
+    expect(names).toContain("update_page");
+    expect(names).toContain("get_database");
+    expect(names).toContain("create_linked_database");
+    expect(names).toContain("create_html_block");
+    expect(names).toContain("create_tab_container");
+    expect(names).toContain("render_visual_component");
+    expect(names).toContain("apply_dashboard_manifest");
+    expect(names).toContain("build_relation_graph");
+    expect(names).toContain("process_visual_refresh_event");
     expect(names).toContain("ensure_dashboard_widget");
     expect(names).toContain("trash_page");
     expect(names).toContain("get_self");
@@ -44,6 +54,7 @@ describe("operations registry", () => {
 
   it("includes the page markdown ops", () => {
     expect(getOperation("get_page_markdown")).toBeDefined();
+    expect(getOperation("get_page_section")).toMatchObject({ access: "read", batchable: false });
     expect(getOperation("update_page_markdown")).toBeDefined();
   });
 

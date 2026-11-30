@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - NotionNow Advanced Visuals
+
+### Added
+
+- **Upstream-compatible API parity (7 standalone PR branches on `awkoy/notion-mcp-server`):**
+  - Native linked database creation (`create_database` `linked_database`, `show_data_source_title`) and official `create_view` `position` placement (`after_view_id`, `start`).
+  - Interactive HTML embed attachment mode (`upload_file` `attach_to.attach_as: "embed"` for `text/html`).
+  - Native `tab` container (`PARAGRAPH_BLOCK_REQUEST_SCHEMA` with `icon` and `children`), `column_list`/`column` `width_ratio`, `equation`, `synced_block`, `embed` (`file_upload` or `https?`), and `callout` `children` schemas.
+  - All 5 official Notion icon types (`emoji`, `custom_emoji`, `icon`, `external`, `file_upload`), `create_page` `position`, and `update_page` (`properties`, `icon`, `cover`, `is_locked`, `template`, `erase_content`).
+  - Typed `VIEW_CONFIGURATION_SCHEMA` covering all 9 configurable native view types, including full `chart` configuration (`column`, `bar`, `line`, `donut`, `number`, 20 aggregators, `reference_lines`, axis bounds) and `configuration.type === type` enforcement on `create_view` and `ensure_dashboard_widget`.
+  - Complete `dual_property` / `single_property` relation and flexible name-only / ID-only `rollup` database schema parity.
+  - Normalized `ensure_dashboard_widget` configuration and sort drift reconciliation (canonicalizing property IDs/names, `[]` vs `null` sorts, response-only `*_property_name` fields, and server-assigned `reference_lines[].id` keys).
+- **Downstream NotionNow Advanced Visuals (`visuals` domain, 35 new operations total -> 85 registered):**
+  - Interactive HTML component lifecycle (`validate_html_block`, `create_html_block`, `get_html_block`, `list_html_blocks`, `update_html_block`, `ensure_html_block`, `refresh_html_block`) with CSP/exfil validation, light/dark CSS variable theming, freshness metadata, and SHA-256 versioning reusing `uploadFile`.
+  - 19 self-contained offline visual component renderers (`list_visual_components`, `get_visual_component`, `render_visual_component`).
+  - Native layout convenience operations (`create_tab_container`, `update_tab`, `create_column_layout`, `create_callout`, `create_toggle_section`, `create_synced_block`, `create_mermaid_diagram`, `create_equation`), `create_linked_database`, `get_database`, and `allow_async` support on `create_page`.
+  - Declarative dashboard manifest compiler (`validate_dashboard_manifest`, `plan_dashboard`, `apply_dashboard_manifest`, `inspect_dashboard`, `export_dashboard_layout`, `compare_dashboard_layout`, `reconcile_dashboard`).
+  - Paginated relational provenance inspection (`inspect_relations`, `build_relation_graph`) and HMAC-verified dependency refresh coordination (`register_visual_dependency`, `process_visual_refresh_event`, `get_visual_refresh_status`; HTTP webhook ingress disabled by default).
+- **Documentation & Benchmarks:** Added `docs/API_PARITY_MATRIX.md`, `docs/VISUAL_LIBRARIES_EVALUATION.md`, `docs/P2_EVALUATION.md`, and `docs/PERFORMANCE_BENCHMARKS.md`.
+
 ## [3.6.0] - 2026-11-25
 
 ### Added

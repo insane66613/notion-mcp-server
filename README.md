@@ -206,7 +206,7 @@ Docker, health checks and protocol versions: [docs/http-transport.md](./docs/htt
 
 ## Tools and operations
 
-Three tools, whichever of the 49 operations you end up calling: `notion_read` runs reads, `notion_write` runs writes, and `notion_describe` returns an operation's JSON Schema with a working example. Every id field also accepts a Notion URL, so paste what **Share → Copy link** gives you. Call examples, batch options and MCP resources: [docs/operations.md](./docs/operations.md).
+Three tools, whichever of the 85 registered operations (including aliases) you end up calling: `notion_read` runs reads, `notion_write` runs writes, and `notion_describe` returns an operation's JSON Schema with a working example. Every id field also accepts a Notion URL, so paste what **Share → Copy link** gives you. Call examples, batch options and MCP resources: [docs/operations.md](./docs/operations.md).
 
 ### Per-tool permissions
 
@@ -216,20 +216,25 @@ The read/write split lets you approve reads once and keep writes behind a prompt
 { "permissions": { "allow": ["mcp__notion__notion_read", "mcp__notion__notion_describe"] } }
 ```
 
-### Operations menu (49 ops, plus two aliases)
+### Operations menu (85 registered entries across 9 domains, including 2 aliases)
 
 | Area | Operations |
 | --- | --- |
-| **Pages** | `create_page`, `get_page`, `set_page_title`, `set_page_property`, `set_page_properties`, `archive_page` (alias: `trash_page`), `restore_page`, `search_pages`, `move_page`, `get_page_markdown`, `update_page_markdown` |
-| **Blocks** | `append_blocks`, `get_block`, `get_block_children`, `query_meeting_notes`, `update_block`, `delete_block`, `batch_mixed_blocks` |
-| **Databases** | `create_database`, `query_database`, `update_database`, `delete_database` |
-| **Data sources** | `list_data_sources`, `get_data_source`, `update_data_source`, `delete_data_source`, `list_data_source_templates` |
-| **Views** | `list_views`, `get_view`, `query_view`, `create_view`, `ensure_dashboard_widget`, `update_view`, `delete_view` |
+| **Pages** | `create_page`, `get_page`, `set_page_title`, `set_page_property`, `set_page_properties`, `update_page`, `archive_page` (alias: `trash_page`), `restore_page`, `search_pages`, `move_page`, `get_page_markdown`, `get_page_section`, `update_page_markdown` |
+| **Blocks** | `append_blocks`, `get_block`, `get_block_children`, `query_meeting_notes`, `update_block`, `delete_block`, `batch_mixed_blocks`, `create_tab_container`, `update_tab`, `create_column_layout`, `create_callout`, `create_toggle_section`, `create_synced_block`, `create_mermaid_diagram`, `create_equation` |
+| **Databases** | `create_database`, `get_database`, `query_database`, `update_database`, `delete_database` |
+| **Data sources** | `list_data_sources`, `get_data_source`, `update_data_source`, `delete_data_source`, `list_data_source_templates`, `inspect_relations`, `build_relation_graph` |
+| **Views** | `list_views`, `get_view`, `query_view`, `create_view`, `create_linked_database`, `ensure_dashboard_widget`, `update_view`, `delete_view` |
+| **Visuals & Dashboards** | `validate_html_block`, `create_html_block`, `get_html_block`, `list_html_blocks`, `update_html_block`, `ensure_html_block`, `refresh_html_block`, `list_visual_components`, `get_visual_component`, `render_visual_component`, `validate_dashboard_manifest`, `plan_dashboard`, `apply_dashboard_manifest`, `inspect_dashboard`, `export_dashboard_layout`, `compare_dashboard_layout`, `reconcile_dashboard`, `register_visual_dependency`, `process_visual_refresh_event`, `get_visual_refresh_status` |
 | **Comments** | `list_comments`, `add_page_comment`, `add_discussion_comment`, `get_comment`, `update_comment`, `delete_comment` |
 | **Users** | `list_users`, `get_user`, `get_bot_user` (alias: `get_self`) |
 | **Files** | `upload_file`, `upload_to_property`, `list_file_uploads`, `get_file_upload`, `get_file_url`, `get_image` |
 
-Widgets on a Dashboard view (`create_view` with `view_id`, and `ensure_dashboard_widget` for repeated automation): [docs/dashboard-widgets.md](./docs/dashboard-widgets.md). Markdown v2 and exact-match page edits through `content_updates`: [docs/markdown-v2-targeted-edits.md](./docs/markdown-v2-targeted-edits.md).
+**Visual refresh staging limitation:** `register_visual_dependency`, `process_visual_refresh_event`, and `get_visual_refresh_status` store dependency state and event receipts **only in process memory**. They do not provide restart-safe journaling, replay protection across processes, cross-account isolation or HTTP webhook ingress. Callers must set `verification_mode: "manual"` explicitly for an authorized operator assertion. `verification_mode: "signed"` requires a service-owned `NOTION_VISUAL_REFRESH_HMAC_SECRET` and a canonical JSON payload binding all asserted event identity fields; caller-provided signing secrets are prohibited. This is not native Notion webhook ingestion. Until durable event reconciliation and account-bound isolation are implemented and independently tested, **do not activate this refresh feature in production**.
+
+Additional architecture and benchmark documentation: [API Parity Matrix](./docs/API_PARITY_MATRIX.md), [Visual Libraries Evaluation](./docs/VISUAL_LIBRARIES_EVALUATION.md), [P2 Capabilities Evaluation](./docs/P2_EVALUATION.md), [Performance Benchmarks](./docs/PERFORMANCE_BENCHMARKS.md).
+
+Scoped read-only retrieval of one unique heading from a complete Notion page: [docs/scoped-markdown-read.md](./docs/scoped-markdown-read.md). Widgets on a Dashboard view (`create_view` with `view_id`, and `ensure_dashboard_widget` for repeated automation): [docs/dashboard-widgets.md](./docs/dashboard-widgets.md). Markdown v2 and exact-match page edits through `content_updates`: [docs/markdown-v2-targeted-edits.md](./docs/markdown-v2-targeted-edits.md).
 
 ## FAQ
 

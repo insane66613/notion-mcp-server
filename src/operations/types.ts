@@ -2,6 +2,7 @@ import type { ZodType } from "zod";
 
 export type OperationName =
   | "create_page"
+  | "update_page"
   | "set_page_title"
   | "set_page_property"
   | "set_page_properties"
@@ -11,6 +12,7 @@ export type OperationName =
   | "search_pages"
   | "get_page"
   | "get_page_markdown"
+  | "get_page_section"
   | "move_page"
   | "update_page_markdown"
   | "append_blocks"
@@ -20,7 +22,16 @@ export type OperationName =
   | "update_block"
   | "delete_block"
   | "batch_mixed_blocks"
+  | "create_tab_container"
+  | "update_tab"
+  | "create_column_layout"
+  | "create_callout"
+  | "create_toggle_section"
+  | "create_synced_block"
+  | "create_mermaid_diagram"
+  | "create_equation"
   | "create_database"
+  | "get_database"
   | "query_database"
   | "update_database"
   | "delete_database"
@@ -29,10 +40,13 @@ export type OperationName =
   | "update_data_source"
   | "delete_data_source"
   | "list_data_source_templates"
+  | "inspect_relations"
+  | "build_relation_graph"
   | "list_views"
   | "get_view"
   | "query_view"
   | "create_view"
+  | "create_linked_database"
   | "ensure_dashboard_widget"
   | "update_view"
   | "delete_view"
@@ -51,7 +65,27 @@ export type OperationName =
   | "list_file_uploads"
   | "get_file_upload"
   | "get_file_url"
-  | "get_image";
+  | "get_image"
+  | "validate_html_block"
+  | "create_html_block"
+  | "get_html_block"
+  | "list_html_blocks"
+  | "update_html_block"
+  | "ensure_html_block"
+  | "refresh_html_block"
+  | "list_visual_components"
+  | "get_visual_component"
+  | "render_visual_component"
+  | "validate_dashboard_manifest"
+  | "plan_dashboard"
+  | "apply_dashboard_manifest"
+  | "inspect_dashboard"
+  | "export_dashboard_layout"
+  | "compare_dashboard_layout"
+  | "reconcile_dashboard"
+  | "register_visual_dependency"
+  | "process_visual_refresh_event"
+  | "get_visual_refresh_status";
 
 export type OperationAccess = "read" | "write";
 
@@ -63,7 +97,9 @@ export type OperationDomain =
   | "comments"
   | "users"
   | "files"
-  | "views";
+  | "views"
+  | "visuals"
+  | "skills";
 
 export type OperationResult<T = unknown> =
   | { ok: true; data: T; warnings?: string[] }
@@ -74,6 +110,8 @@ export type OperationError = {
   message: string;
   path?: (string | number)[];
   fix?: string;
+  /** Structured, non-secret reconciliation data for partially applied operations. */
+  details?: Record<string, unknown>;
 };
 
 export type BatchItemResult<T = unknown> =
