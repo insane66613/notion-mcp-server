@@ -8,6 +8,7 @@ import { slimView, slimPage, truncatedRowWarnings } from "../utils/slim.js";
 import { mapWithConcurrency } from "../dispatch/concurrency.js";
 import { stableStringify } from "../utils/stable-json.js";
 import { WHERE_SCHEMA, compileWhere, type PropertyTypes } from "../schema/filter-dsl.js";
+import { VIEW_CONFIGURATION_SCHEMA, VIEW_TYPES } from "../schema/view-config.js";
 import {
   asSdk,
   type CreateViewBody,
@@ -24,19 +25,6 @@ const VERBOSE = z.boolean().optional();
 // keep the fan-out gentle (matches the dispatch batch default) to avoid bursting
 // past Notion's rate limit — a 429 here would surface as a hydration miss.
 const HYDRATE_CONCURRENCY = 3;
-
-const VIEW_TYPES = [
-  "table",
-  "board",
-  "list",
-  "calendar",
-  "timeline",
-  "gallery",
-  "form",
-  "chart",
-  "map",
-  "dashboard",
-] as const;
 
 // View types whose SDK config carries a required field — we require an explicit
 // `configuration` so the call fails locally with a fix instead of a raw API 400.
@@ -58,6 +46,29 @@ const DASHBOARD_PLACEMENT = z.discriminatedUnion("type", [
     row_index: z.number().int().min(0),
   }).strict(),
 ]);
+
+const VIEW_POSITION_SCHEMA = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("start") }).strict(),
+  z.object({ type: z.literal("end") }).strict(),
+  z.object({
+    type: z.literal("after_view"),
+    view_id: notionId("view").describe("Existing view ID to insert after."),
+  }).strict(),
+]).describe("Position of the new view among existing database views (start, end, or after_view).");
+
+const CREATE_DATABASE_TARGET_SCHEMA = z.object({
+  parent: z.object({
+    type: z.literal("page_id"),
+    page_id: notionId().describe("Host page ID where the linked database block will be inserted."),
+  }),
+  position: z.object({
+    type: z.literal("after_block"),
+    block_id: notionId("block").describe("Existing block ID on the page to insert after."),
+  }).optional(),
+  show_data_source_title: z.boolean().optional().describe(
+    "Whether the linked database displays the referenced data source title."
+  ),
+}).describe("Create a native linked database block on a page referencing data_source_id.");
 
 type ClientInstance = Awaited<ReturnType<typeof getClient>>;
 type OpError = { code: string; message: string; fix: string };
@@ -604,7 +615,13 @@ const CreateViewParams = z.object({
     .optional()
     .describe("Single-source databases are auto-resolved; multi-source require data_source_id."),
   view_id: notionId("view").optional().describe(
-    "Target Dashboard view for a widget. Requires data_source_id; cannot combine with database_id."
+    "Target Dashboard view for a widget. Requires data_source_id; cannot combine with database_id or create_database."
+  ),
+  create_database: CREATE_DATABASE_TARGET_SCHEMA.optional().describe(
+    "Create a linked database block on a page referencing data_source_id; cannot combine with database_id or view_id."
+  ),
+  position: VIEW_POSITION_SCHEMA.optional().describe(
+    "View tab position inside an existing database (cannot combine with view_id or create_database)."
   ),
   placement: DASHBOARD_PLACEMENT.optional().describe(
     "Dashboard widget location: new_row (optional row_index) or existing_row (required row_index)."
@@ -616,10 +633,9 @@ const CreateViewParams = z.object({
   ),
   filter: z.unknown().optional().describe("Raw Notion view filter JSON. Mutually exclusive with `where`."),
   sorts: z.array(z.unknown()).optional(),
-  configuration: z
-    .unknown()
-    .optional()
-    .describe("Type-specific layout/grouping config (required for calendar/board/timeline/chart/map)."),
+  configuration: VIEW_CONFIGURATION_SCHEMA.optional().describe(
+    "Typed layout, grouping, or chart configuration matching `type` (required for calendar/board/timeline/chart/map)."
+  ),
   verbose: VERBOSE,
 });
 
@@ -648,7 +664,7 @@ register({
     }
   },
   handler: tryHandler(async ({
-    data_source_id, database_id, view_id, placement,
+    data_source_id, database_id, view_id, create_database, position, placement,
     name, type, where, filter, sorts, configuration, verbose,
   }) => {
     const run = async (): Promise<OperationResult<unknown>> => {
@@ -657,6 +673,27 @@ register({
         code: "missing_view_config",
         message: `A ${type} view requires \`configuration\`.`,
         fix: `Pass \`configuration\` with ${REQUIRES_CONFIG[type]}.`,
+      } };
+    }
+    if (create_database && (database_id || view_id || !data_source_id)) {
+      return { ok: false, error: {
+        code: "invalid_linked_database_target",
+        message: "create_database requires data_source_id and cannot combine with database_id or view_id.",
+        fix: "Pass { data_source_id, create_database: { parent: { type: 'page_id', page_id } }, name, type }.",
+      } };
+    }
+    if (position && (view_id || create_database)) {
+      return { ok: false, error: {
+        code: "invalid_view_position",
+        message: "Top-level view `position` only applies when adding a view to an existing database (not with view_id or create_database).",
+        fix: "Remove `position`, or use create_database.position ({ type: 'after_block', block_id }) for page placement of a linked database.",
+      } };
+    }
+    if (configuration !== undefined && configuration.type !== type) {
+      return { ok: false, error: {
+        code: "configuration_type_mismatch",
+        message: `View type is "${type}", but configuration.type is "${configuration.type}".`,
+        fix: `Set configuration.type to "${type}" or match the view type.`,
       } };
     }
     if (view_id && (database_id || !data_source_id || type === "dashboard")) {
@@ -678,7 +715,7 @@ register({
       const error = checkDashboardCapacity(dashboard, placement);
       if (error) return { ok: false, error };
     }
-    const resolved = view_id
+    const resolved = (view_id || create_database)
       ? { data_source_id }
       : await resolveViewTarget(notion, database_id, data_source_id);
     if (resolved.error) return { ok: false, error: resolved.error };
@@ -695,8 +732,12 @@ register({
     if (!compiled.ok) return { ok: false, error: compiled.error };
     const body = {
       data_source_id: resolved.data_source_id,
-      // Dashboard widgets are scoped to view_id; ordinary views keep their database_id.
-      ...(view_id ? { view_id } : { database_id: resolved.database_id }),
+      ...(create_database
+        ? { create_database }
+        : view_id
+          ? { view_id }
+          : { database_id: resolved.database_id }),
+      ...(position ? { position } : {}),
       ...(view_id && placement ? { placement } : {}),
       name,
       type,
@@ -754,6 +795,11 @@ register({
     if (REQUIRES_CONFIG[type] && configuration === undefined) return { ok: false, error: {
       code: "missing_view_config", message: `A ${type} widget needs configuration.`,
       fix: `Pass configuration with ${REQUIRES_CONFIG[type]}.`,
+    } };
+    if (configuration !== undefined && configuration.type !== type) return { ok: false, error: {
+      code: "configuration_type_mismatch",
+      message: `Widget type is "${type}", but configuration.type is "${configuration.type}".`,
+      fix: `Set configuration.type to "${type}" or match the widget view type.`,
     } };
     const conflict = viewFilterConflict(where, filter);
     if (conflict) return { ok: false, error: conflict };
@@ -869,7 +915,9 @@ const UpdateViewParams = z.object({
   ),
   filter: z.unknown().optional().describe("Replace the view filter (raw JSON). Mutually exclusive with `where`."),
   sorts: z.array(z.unknown()).optional(),
-  configuration: z.unknown().optional(),
+  configuration: VIEW_CONFIGURATION_SCHEMA.optional().describe(
+    "Typed view configuration replacement (table/board/calendar/timeline/gallery/list/map/form/chart)."
+  ),
   clear: z
     .array(z.enum(["filter", "sorts", "configuration"]))
     .optional()
@@ -890,6 +938,13 @@ register({
     const compiled = compileViewFilter(where, filter);
     if (!compiled.ok) return { ok: false, error: compiled.error };
     const toClear = new Set(clear ?? []);
+    if (configuration !== undefined && toClear.has("configuration")) {
+      return { ok: false, error: {
+        code: "configuration_clear_conflict",
+        message: "Cannot replace and clear view configuration in the same request.",
+        fix: "Pass configuration to replace it, or clear:['configuration'] to remove it, not both.",
+      } };
+    }
     const body: Record<string, unknown> = { view_id };
     if (name !== undefined) body.name = name;
     if (compiled.filter !== undefined) body.filter = compiled.filter;
@@ -899,6 +954,37 @@ register({
     if (toClear.has("sorts")) body.sorts = null;
     if (toClear.has("configuration")) body.configuration = null;
     const notion = await getClient();
+    // A valid typed configuration is not necessarily valid for the target
+    // view. Fail closed before sending a mutation if the existing type cannot
+    // be retrieved or does not match. Clearing a configuration has no new
+    // type to validate, and should not require an extra read.
+    if (configuration !== undefined && !toClear.has("configuration")) {
+      let targetType: unknown;
+      try {
+        const existing = await notion.views.retrieve({ view_id });
+        targetType = (existing as { type?: unknown }).type;
+      } catch {
+        return { ok: false, error: {
+          code: "view_type_unverified",
+          message: "Could not verify the existing view type before replacing configuration.",
+          fix: "Check get_view for this view_id and retry only after the type is verified.",
+        } };
+      }
+      if (typeof targetType !== "string" || targetType.trim().length === 0) {
+        return { ok: false, error: {
+          code: "view_type_unverified",
+          message: "The retrieved view has no usable type for configuration replacement.",
+          fix: "Inspect get_view(verbose:true) before updating configuration.",
+        } };
+      }
+      if (targetType !== configuration.type) {
+        return { ok: false, error: {
+          code: "configuration_type_mismatch",
+          message: `Existing view type is "${targetType}", but configuration.type is "${configuration.type}".`,
+          fix: `Use a ${targetType} configuration, or select a view of type ${configuration.type}.`,
+        } };
+      }
+    }
     const view = await notion.views.update(asSdk<UpdateViewBody>(body));
     return { ok: true, data: slimView(view, verbose ?? false) };
   }),

@@ -98,6 +98,50 @@ Every id field (`page_id`, `block_id`, `database_id`, `view_id`, …) also accep
   }
 }
 
+// create a native linked database block on a page pointing to an existing data source
+{
+  "operation": "create_view",
+  "payload": {
+    "data_source_id": "<data-source-id>",
+    "name": "Linked Tasks",
+    "type": "table",
+    "create_database": {
+      "parent": { "type": "page_id", "page_id": "<page-id>" },
+      "position": { "type": "after_block", "block_id": "<block-id>" },
+      "show_data_source_title": false
+    }
+  }
+}
+
+// position a new view tab inside an existing database
+{
+  "operation": "create_view",
+  "payload": {
+    "database_id": "<database-id>",
+    "name": "Priority Queue",
+    "type": "list",
+    "position": { "type": "after_view", "view_id": "<existing-view-id>" }
+  }
+}
+
+// typed chart view configuration on create_view
+{
+  "operation": "create_view",
+  "payload": {
+    "database_id": "<database-id>",
+    "name": "Status Mix Chart",
+    "type": "chart",
+    "configuration": {
+      "type": "chart",
+      "chart_type": "donut",
+      "x_axis": { "type": "status", "property_id": "<status-prop-id>", "group_by": "option", "sort": { "type": "ascending" } },
+      "value": { "aggregator": "count" },
+      "donut_labels": "name_and_value",
+      "color_theme": "colorful"
+    }
+  }
+}
+
 // upload a file and place it on a page in one call
 {
   "operation": "upload_file",
