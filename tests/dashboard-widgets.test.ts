@@ -344,6 +344,47 @@ describe("ensure_dashboard_widget", () => {
     expect(stub.views.create).toHaveBeenCalledWith(expect.objectContaining({ quick_filters }));
   });
 
+  it("creates a new raw-filter widget without a property lookup or altering pinned filters", async () => {
+    // Raw API filters are passed through; schema mapping is required only for typed where
+    // and for comparing an existing widget's encoded property IDs.
+    const filter = { property: "Status", status: { equals: "Open" } };
+    const quick_filters = { Status: { status: { equals: "Open" } } };
+    stub.views.retrieve.mockResolvedValue(dashboard([]));
+    stub.views.create.mockResolvedValue({
+      id: "raw-filter-created", name: "New Raw Widget", type: "table",
+      dashboard_view_id: "dash-1", filter, quick_filters,
+    });
+    const result = await dispatch("ensure_dashboard_widget", {
+      ...request, name: "New Raw Widget", filter, quick_filters,
+    });
+    expect(result).toMatchObject({ ok: true, data: { action: "created" } });
+    expect(stub.views.create).toHaveBeenCalledTimes(1);
+    expect(stub.views.create).toHaveBeenCalledWith(expect.objectContaining({
+      filter, quick_filters,
+    }));
+    expect(stub.dataSources.retrieve).not.toHaveBeenCalled();
+  });
+
+  it("rejects duplicate same-name widgets before property lookup or create", async () => {
+    stub.views.retrieve.mockImplementation(async ({ view_id }) =>
+      view_id === "dash-1"
+        ? { ...dashboard(), configuration: {
+            rows: [{ widgets: [{ view_id: "d-1" }, { view_id: "d-2" }] }],
+          } }
+        : { id: view_id, name: "Ambiguous Widget", type: "table",
+            data_source_id: "source-1" }
+    );
+    const result = await dispatch("ensure_dashboard_widget", {
+      ...request, name: "Ambiguous Widget",
+      filter: { property: "Status", status: { equals: "Open" } },
+    });
+    expect(result).toMatchObject({
+      ok: false, error: { code: "dashboard_widget_conflict" },
+    });
+    expect(stub.views.create).not.toHaveBeenCalled();
+    expect(stub.dataSources.retrieve).not.toHaveBeenCalled();
+  });
+
   it("reuses status widgets for equivalent hinted and unhinted where", async () => {
     stub.dataSources.retrieve.mockResolvedValue({
       id: "source-1",

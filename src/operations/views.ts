@@ -834,6 +834,10 @@ register({
     // issue a schema request or another create; preserve the uncertainty HOLD.
     if (pendingError && sameName.length === 0) return { ok: false, error: pendingError };
 
+    // New widgets pass raw filter/quick_filters through unchanged. Only typed
+    // where requires a schema on create; existing widgets need a schema to
+    // compare human-readable property names with the saved property IDs.
+    // Duplicate names and source/type mismatches already fail above.
     const needsPropertyMapping = sameName.length === 1 &&
       (filter != null || quick_filters != null ||
        sameName[0].filter != null || sameName[0].quick_filters != null);

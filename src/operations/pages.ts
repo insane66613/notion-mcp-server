@@ -1,9 +1,11 @@
 import { z } from "zod";
+import { compileScopedMarkdownContext, ScopedMarkdownError } from "../utils/scoped-markdown.js";
 import { isFullPage } from "../utils/notion-sdk-runtime.js";
 import type { PageObjectResponse } from "@notionhq/client";
 import { getClient } from "../services/notion.js";
 import { clearWrite } from "../services/call-context.js";
 import { register } from "./registry.js";
+import { destructiveGroupBlocked } from "./access.js";
 import { tryHandler } from "../utils/handler.js";
 import { toErrorEnvelope } from "../utils/error.js";
 import {
@@ -149,6 +151,17 @@ const CreatePageParams = z
       .describe("Create the page from a Notion template. The API forbids `markdown`/`children` alongside a template; only data_source_id parents support templates."),
     icon: ICON_SCHEMA.nullable().optional(),
     cover: FILE_SCHEMA.nullable().optional(),
+    position: z
+      .discriminatedUnion("type", [
+        z.object({ type: z.literal("page_start") }).strict(),
+        z.object({ type: z.literal("page_end") }).strict(),
+        z.object({
+          type: z.literal("after_block"),
+          after_block: z.object({ id: notionId("block") }),
+        }).strict(),
+      ])
+      .optional()
+      .describe("Insertion position under a page_id parent: page_start, page_end, or after_block."),
     notifications: NOTIFICATIONS,
     filter_properties: FILTER_PROPERTIES,
     verbose: VERBOSE,
@@ -213,6 +226,55 @@ register({
         },
       };
     }
+    if (params.position !== undefined && parent.type !== "page_id") {
+      return {
+        ok: false,
+        error: {
+          code: "position_parent_invalid",
+          message: "Page position is only supported under a page_id parent.",
+          fix: "Omit position for database/data-source rows or use a page_id parent.",
+        },
+      };
+    }
+    if (params.position?.type === "after_block") {
+      // Validate a direct sibling before any page creation. The Notion API
+      // remains authoritative at write time if the sibling changes afterward.
+      let sibling: {
+        parent?: { type?: string; page_id?: string };
+        archived?: boolean;
+        in_trash?: boolean;
+      };
+      try {
+        const notion = await getClient();
+        sibling = await notion.blocks.retrieve({
+          block_id: params.position.after_block.id,
+        }) as typeof sibling;
+      } catch {
+        return {
+          ok: false,
+          error: {
+            code: "position_target_unverifiable",
+            message: "The after_block position target could not be verified.",
+            fix: "Confirm the sibling block exists and this connection can read it; no page was created.",
+          },
+        };
+      }
+      const normalized = (id: string) => id.replace(/-/g, "").toLowerCase();
+      const targetParentId = parent.type === "page_id" ? parent.page_id : "";
+      if (sibling.archived === true || sibling.in_trash === true ||
+          sibling.parent?.type !== "page_id" || !sibling.parent.page_id ||
+          !targetParentId ||
+          normalized(sibling.parent.page_id) !== normalized(targetParentId)) {
+        return {
+          ok: false,
+          error: {
+            code: "position_target_invalid",
+            message: "The after_block target must be an active direct child of the selected parent page.",
+            fix: "Choose an existing sibling in the target page or use page_start/page_end; no page was created.",
+          },
+        };
+      }
+    }
     const raw: Record<string, unknown> = { ...(params.properties ?? {}) };
     if (params.title && !raw.title) {
       raw.title = {
@@ -276,6 +338,7 @@ register({
       ...(params.template ? { template: params.template } : {}),
       ...(params.icon !== undefined ? { icon: params.icon } : {}),
       ...(params.cover !== undefined ? { cover: params.cover } : {}),
+      ...(params.position !== undefined ? { position: params.position } : {}),
       ...(params.notifications ? { notifications: params.notifications } : {}),
       ...filterPropertiesQuery(params.filter_properties, !params.verbose),
     };
@@ -520,6 +583,102 @@ register({
       })
     );
     return withWarnings({ ok: true, data: slimPage(response, verbose ?? false) }, prepared.warnings);
+  }),
+});
+
+// ──────────────────────────────────────────────────────────────────────────
+// update_page
+// ──────────────────────────────────────────────────────────────────────────
+
+const UpdatePageParams = z.preprocess(
+  wrapTitleShorthandInProperties,
+  z.object({
+    page_id: notionId(),
+    properties: z
+      .record(z.string(), PROPERTY_VALUE_SCHEMA)
+      .optional()
+      .describe("Optional property updates (same shorthand/typed format as set_page_properties)."),
+    icon: ICON_SCHEMA.nullable().optional().describe("Set or clear (null) page icon (emoji, custom_emoji, native icon, external, or file_upload)."),
+    cover: FILE_SCHEMA.nullable().optional().describe("Set or clear (null) page cover image (external or file_upload)."),
+    is_locked: z.boolean().optional().describe("Lock or unlock the page in Notion UI."),
+    template: z
+      .object({
+        type: z.enum(["default", "template_id"]),
+        template_id: notionId().optional(),
+        timezone: z.string().optional(),
+      })
+      .optional()
+      .describe("Apply a data source template onto this page."),
+    erase_content: z
+      .boolean()
+      .optional()
+      .describe("Danger: erase all block content inside the page before applying updates or template."),
+    notifications: NOTIFICATIONS,
+    filter_properties: FILTER_PROPERTIES,
+    verbose: VERBOSE,
+  })
+  .refine((v) => !(v.template?.type === "template_id" && !v.template.template_id), {
+    message: "template.template_id is required when template.type is 'template_id'.",
+  })
+  .refine((v) => !(v.template?.type === "default" && v.template.template_id !== undefined), {
+    message: "template.template_id cannot be supplied when template.type is 'default'.",
+  })
+);
+
+register({
+  name: "update_page",
+  access: "write",
+  domain: "pages",
+  description:
+    "Update page presentation and properties (icon, cover, is_locked, template, erase_content, and properties). Prefer this for icons/covers/locking; set erase_content:true only to wipe existing page content.",
+  batchable: true,
+  schema: UpdatePageParams,
+  destructiveWhen: (item) =>
+    item.erase_content === true
+      ? "It sets erase_content=true, wiping all block content on the target page."
+      : null,
+  example: {
+    page_id: "<page-id>",
+    icon: { type: "icon", icon: { name: "gavel", color: "blue" } },
+    is_locked: false,
+  },
+  handler: tryHandler(async ({
+    page_id, properties, icon, cover, is_locked, template, erase_content,
+    notifications, filter_properties, verbose,
+  }) => {
+    if (erase_content === true && destructiveGroupBlocked()) {
+      return {
+        ok: false,
+        error: {
+          code: "operation_not_allowed",
+          message: `erase_content: true wipes all block content on ${page_id}, and NOTION_BLOCKED_OPERATIONS blocks destructive operations on this server.`,
+          fix: "Omit erase_content (or set it false), or allow destructive operations.",
+        },
+      };
+    }
+    let preparedProperties: Record<string, unknown> | undefined;
+    let warnings: string[] = [];
+    if (properties !== undefined) {
+      const prepared = await prepareProperties(properties, () => rowSchemaForPage(page_id));
+      if (!prepared.ok) return prepared;
+      preparedProperties = prepared.properties;
+      warnings = prepared.warnings;
+    }
+    const notion = await getClient();
+    const response = await notion.pages.update(
+      asSdk<UpdatePageBody>({
+        page_id,
+        ...(preparedProperties !== undefined ? { properties: preparedProperties } : {}),
+        ...(icon !== undefined ? { icon } : {}),
+        ...(cover !== undefined ? { cover } : {}),
+        ...(is_locked !== undefined ? { is_locked } : {}),
+        ...(template !== undefined ? { template } : {}),
+        ...(erase_content !== undefined ? { erase_content } : {}),
+        ...(notifications ? { notifications } : {}),
+        ...filterPropertiesQuery(filter_properties, !verbose),
+      })
+    );
+    return withWarnings({ ok: true, data: slimPage(response, verbose ?? false) }, warnings);
   }),
 });
 
@@ -1007,6 +1166,71 @@ register({
         (item) => `${item.code}: ${item.message}`
       )]
     );
+  }),
+});
+
+// ──────────────────────────────────────────────────────────────────────────
+// get_page_section (read-only, scoped Markdown without native provenance)
+// ──────────────────────────────────────────────────────────────────────────
+
+const GetPageSectionParams = z.object({
+  page_id: notionId(),
+  heading: z.string().trim().min(1).max(180)
+    .describe("Exact visible heading text. Ambiguous repeated headings are rejected."),
+  heading_level: z.number().int().min(1).max(6).optional()
+    .describe("Optional level to disambiguate same-named headings."),
+  markdown_version: z.enum(["v1", "v2"]).optional()
+    .describe("Use the same Markdown version for both source reads; default remains v1."),
+  max_chars: z.number().int().min(1).max(100_000).optional()
+    .describe("Maximum section characters; larger sections require a narrower heading."),
+});
+
+register({
+  name: "get_page_section",
+  access: "read",
+  domain: "pages",
+  description:
+    "Read just one uniquely named Markdown heading section from a complete Notion page. Two full-page reads must agree. Reduces returned context, NOT Notion API work; cannot establish native block revisions, attachment-byte identity or independent permission proof.",
+  batchable: false,
+  schema: GetPageSectionParams,
+  example: { page_id: "<page-id>", heading: "Decisions", max_chars: 20000 },
+  handler: tryHandler(async ({ page_id, heading, heading_level, markdown_version, max_chars }) => {
+    const notion = await getClient();
+    try {
+      const data = await compileScopedMarkdownContext({
+        pageId: page_id,
+        headingText: heading,
+        headingLevel: heading_level,
+        maxChars: max_chars,
+        readMarkdown: async (id) => {
+          const response = await notion.pages.retrieveMarkdown({
+            page_id: id,
+            ...(markdown_version ? { markdown_version } : {}),
+          });
+          // Missing metadata cannot establish completeness. Do not manufacture
+          // a verified snapshot from an indeterminate upstream response.
+          if (!response || typeof response.markdown !== "string" ||
+              typeof response.truncated !== "boolean" ||
+              !Array.isArray(response.unknown_block_ids) ||
+              (response.warnings !== undefined && !Array.isArray(response.warnings))) {
+            throw new ScopedMarkdownError("incomplete_page",
+              "Notion did not return explicit Markdown completeness metadata.");
+          }
+          return {
+            markdown: response.markdown,
+            truncated: response.truncated,
+            unknown_block_ids: response.unknown_block_ids,
+            ...(response.warnings !== undefined ? { content_warnings: response.warnings } : {}),
+          };
+        },
+      });
+      return { ok: true, data };
+    } catch (error) {
+      if (error instanceof ScopedMarkdownError) {
+        return { ok: false, error: { code: error.code, message: error.message } };
+      }
+      throw error;
+    }
   }),
 });
 
