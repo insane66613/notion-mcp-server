@@ -472,6 +472,57 @@ describe("linked databases, view positioning, and data source title visibility",
     expect(calls[0].args).not.toHaveProperty("database_id");
   });
 
+  it("preserves typed chart configuration while creating a positioned linked database", async () => {
+    notionStub.views.create.mockImplementation(async (args) => {
+      calls.push({ method: "views.create", args });
+      return { object: "view", id: "v-linked-chart", name: "Metrics", type: "chart" };
+    });
+    const configuration = {
+      type: "chart" as const,
+      chart_type: "donut" as const,
+      x_axis: {
+        type: "status" as const,
+        property_id: "prop-status",
+        group_by: "option" as const,
+        sort: { type: "ascending" as const },
+      },
+      value: { aggregator: "count" as const },
+      donut_labels: "name_and_value" as const,
+      color_theme: "colorful" as const,
+    };
+    const linked = {
+      parent: { type: "page_id", page_id: "p-dashboard" },
+      position: { type: "after_block", block_id: "blk-anchor" },
+      show_data_source_title: false,
+    };
+    const result = await dispatch("create_view", {
+      data_source_id: "ds-metrics",
+      name: "Metrics",
+      type: "chart",
+      configuration,
+      create_database: linked,
+    });
+    expect(result).toMatchObject({ ok: true, data: { id: "v-linked-chart", type: "chart" } });
+    expect(notionStub.views.create).toHaveBeenCalledTimes(1);
+    expect(calls[0].args).toMatchObject({
+      data_source_id: "ds-metrics", name: "Metrics", type: "chart",
+      create_database: linked, configuration,
+    });
+    expect(calls[0].args).not.toHaveProperty("database_id");
+
+    const mismatch = await dispatch("create_view", {
+      data_source_id: "ds-metrics",
+      name: "Bad Metrics",
+      type: "chart",
+      create_database: linked,
+      configuration: { type: "board", group_by: { type: "select", property_id: "p", sort: { type: "manual" } } },
+    });
+    expect(mismatch).toMatchObject({
+      ok: false, error: { code: "configuration_type_mismatch" },
+    });
+    expect(notionStub.views.create).toHaveBeenCalledTimes(1);
+  });
+
   it("supports view tab positioning (start, end, after_view) on existing databases", async () => {
     notionStub.views.create.mockImplementation(async (args) => {
       calls.push({ method: "views.create", args });
@@ -553,5 +604,116 @@ describe("linked databases, view positioning, and data source title visibility",
     expect(notionStub.databases.update).toHaveBeenCalledWith(
       expect.objectContaining({ database_id: "db-new", show_data_source_title: true })
     );
+  });
+});
+
+// typed view and advanced chart configuration
+// ────────────────────────────────────────────────────────────────────────
+
+describe("typed view and advanced chart configuration", () => {
+  it("accepts rich chart configuration with stacked series, reference lines, axes, and donut/number configs", async () => {
+    notionStub.views.create.mockImplementation(async (args) => {
+      calls.push({ method: "views.create", args });
+      return { object: "view", id: "v-chart", name: "Filings Chart", type: "chart" };
+    });
+
+    const config = {
+      type: "chart" as const,
+      chart_type: "column" as const,
+      x_axis: {
+        type: "select" as const,
+        property_id: "prop_category",
+        sort: { type: "ascending" as const },
+        hide_empty_groups: true,
+      },
+      y_axis: { aggregator: "sum" as const, property_id: "prop_amount" },
+      stack_by: {
+        type: "status" as const,
+        property_id: "prop_status",
+        group_by: "group" as const,
+        sort: { type: "manual" as const },
+      },
+      group_style: "percent" as const,
+      cumulative: true,
+      axis_labels: "both" as const,
+      grid_lines: "horizontal" as const,
+      show_data_labels: true,
+      legend_position: "bottom" as const,
+      color_theme: "colorful" as const,
+      y_axis_min: 0,
+      y_axis_max: 100,
+      reference_lines: [
+        { value: 80, label: "Target Threshold", color: "green" as const, dash_style: "dash" as const },
+      ],
+    };
+
+    const res = await dispatch("create_view", {
+      database_id: "db-1",
+      data_source_id: "ds-1",
+      name: "Filings Chart",
+      type: "chart",
+      configuration: config,
+    });
+    expect(res).toMatchObject({ ok: true, data: { id: "v-chart", type: "chart" } });
+    expect(calls[0].args).toMatchObject({ configuration: config });
+  });
+
+  it("rejects mismatched configuration.type, invalid y_axis range, and number chart without value", async () => {
+    const mismatch = await dispatch("create_view", {
+      database_id: "db-1",
+      data_source_id: "ds-1",
+      name: "Bad",
+      type: "table",
+      configuration: { type: "board", group_by: { type: "select", property_id: "s", sort: { type: "manual" } } },
+    });
+    expect(mismatch).toMatchObject({ ok: false, error: { code: "configuration_type_mismatch" } });
+
+    const invertedRange = await dispatch("create_view", {
+      database_id: "db-1",
+      data_source_id: "ds-1",
+      name: "Inverted",
+      type: "chart",
+      configuration: {
+        type: "chart",
+        chart_type: "line",
+        smooth_line: true,
+        hide_line_fill_area: true,
+        y_axis_min: 50,
+        y_axis_max: 10,
+      },
+    });
+    expect(invertedRange).toMatchObject({ ok: false });
+
+    const missingNumberValue = await dispatch("create_view", {
+      database_id: "db-1",
+      data_source_id: "ds-1",
+      name: "KPI",
+      type: "chart",
+      configuration: { type: "chart", chart_type: "number" },
+    });
+    expect(missingNumberValue).toMatchObject({ ok: false });
+    expect(notionStub.views.create).not.toHaveBeenCalled();
+  });
+
+  it("validates typed configuration updates on update_view", async () => {
+    notionStub.views.update.mockImplementation(async (args) => {
+      calls.push({ method: "views.update", args });
+      return { object: "view", id: "v-donut", name: "Mix", type: "chart" };
+    });
+    const res = await dispatch("update_view", {
+      view_id: "v-donut",
+      configuration: {
+        type: "chart",
+        chart_type: "donut",
+        value: { aggregator: "count" },
+        donut_labels: "name_and_value",
+        color_theme: "blue",
+      },
+    });
+    expect(res).toMatchObject({ ok: true });
+    expect(calls[0].args).toMatchObject({
+      view_id: "v-donut",
+      configuration: { type: "chart", chart_type: "donut", donut_labels: "name_and_value" },
+    });
   });
 });
