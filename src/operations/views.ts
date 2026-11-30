@@ -498,9 +498,9 @@ register({
     const first = (await notion.views.queries.create(
       asSdk<CreateViewQueryBody>({ view_id, page_size: pageSize })
     )) as unknown as ViewQueryPage;
-    const queryId = first.id;
+    const queryId = first?.id;
     const validQueryId = typeof queryId === "string" && queryId.trim().length > 0;
-    const totalCount = first.total_count;
+    const totalCount = first?.total_count;
 
     // Notion creates a server-side view-query job even for the first page.
     // Release it for every exit path, including a failed follow-up page.
@@ -577,7 +577,16 @@ register({
         }
         refs.push({ id: r.id });
       }
+      const seenCursors = new Set<string>();
       while (refs.length < limit && page.has_more && page.next_cursor) {
+        // Bound provider calls independently of row count, even on empty pages.
+        if (seenCursors.has(page.next_cursor) || pagesWalked >= MAX_ITEM_LIMIT) {
+          incomplete = true;
+          incompleteReasons.add(seenCursors.has(page.next_cursor)
+            ? "repeated_cursor" : "page_walk_limit");
+          break;
+        }
+        seenCursors.add(page.next_cursor);
         page = (await notion.views.queries.results(
           asSdk<GetViewQueryResultsBody>({
             view_id,

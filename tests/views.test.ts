@@ -172,6 +172,45 @@ describe("query_view", () => {
     });
   });
 
+  it("stops a repeated cursor even if empty pages never advance the row count", async () => {
+    notionStub.views.queries.create.mockResolvedValue({
+      id: "q-repeat", results: [], has_more: true, next_cursor: "c1",
+    });
+    notionStub.views.queries.results.mockResolvedValue({
+      id: "q-repeat", results: [], has_more: true, next_cursor: "c1",
+    });
+    const response = await dispatch("query_view", {
+      view_id: "v-1", hydrate: false, paginate: true,
+    });
+    expect(response).toMatchObject({ ok: true, data: {
+      results: [], truncated: true, incomplete: true,
+      incomplete_reasons: ["repeated_cursor"], pages_walked: 2,
+      continuation_available: false,
+    } });
+    expect(notionStub.views.queries.results).toHaveBeenCalledTimes(1);
+    expect(notionStub.views.queries.delete).toHaveBeenCalledTimes(1);
+  });
+
+  it("bounds a stream of distinct cursors with no rows", async () => {
+    notionStub.views.queries.create.mockResolvedValue({
+      id: "q-empty", results: [], has_more: true, next_cursor: "c0",
+    });
+    let sequence = 0;
+    notionStub.views.queries.results.mockImplementation(async () => ({
+      id: "q-empty", results: [], has_more: true, next_cursor: `c${++sequence}`,
+    }));
+    const response = await dispatch("query_view", {
+      view_id: "v-1", hydrate: false, paginate: true,
+    });
+    expect(response).toMatchObject({ ok: true, data: {
+      results: [], truncated: true, incomplete: true,
+      incomplete_reasons: ["page_walk_limit"], pages_walked: 1000,
+      continuation_available: false,
+    } });
+    expect(notionStub.views.queries.results).toHaveBeenCalledTimes(999);
+    expect(notionStub.views.queries.delete).toHaveBeenCalledTimes(1);
+  });
+
   it("rejects malformed follow-up pages while still deleting the server-side query", async () => {
     notionStub.views.queries.create.mockResolvedValue({
       id: "q-later-missing", results: [{ id: "p-1" }],
