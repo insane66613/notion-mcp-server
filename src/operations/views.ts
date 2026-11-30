@@ -495,12 +495,30 @@ register({
         }
         refs.push({ id: r.id });
       }
-      while (refs.length < limit && page.has_more && page.next_cursor) {
+      const seenCursors = new Set<string>();
+      while (refs.length < limit && page.has_more) {
+        const cursor = page.next_cursor;
+        if (typeof cursor !== "string" || cursor.trim().length === 0) {
+          // The upstream response advertises more rows but no usable cursor.
+          // It must not look like ordinary caller-limited truncation.
+          incomplete = true;
+          incompleteReasons.add("missing_cursor");
+          break;
+        }
+        // A provider can return empty pages with endlessly repeated or
+        // distinct cursors. Bound calls independently of collected row count.
+        if (seenCursors.has(cursor) || pagesWalked >= MAX_ITEM_LIMIT) {
+          incomplete = true;
+          incompleteReasons.add(seenCursors.has(cursor)
+            ? "repeated_cursor" : "page_walk_limit");
+          break;
+        }
+        seenCursors.add(cursor);
         page = (await notion.views.queries.results(
           asSdk<GetViewQueryResultsBody>({
             view_id,
             query_id: queryId,
-            start_cursor: page.next_cursor,
+            start_cursor: cursor,
             page_size: Math.min(pageSize, limit - refs.length),
           })
         )) as unknown as ViewQueryPage;

@@ -137,6 +137,79 @@ describe("list_views", () => {
 // ────────────────────────────────────────────────────────────────────────
 
 describe("query_view", () => {
+  it.each(["initial", "later"])(
+    "marks %s missing or whitespace cursor as incomplete",
+    async (stage) => {
+      notionStub.views.queries.create.mockResolvedValue({
+        id: "q-cursor-missing",
+        results: [{ id: "p-1" }], has_more: true,
+        next_cursor: stage === "later" ? "c1" : null,
+      });
+      if (stage === "later") {
+        let pages = 0;
+        notionStub.views.queries.results.mockImplementation(async () => {
+          if (++pages > 3) throw new Error("unbounded whitespace cursor");
+          return {
+            id: "q-cursor-missing",
+            results: [{ id: "p-2" }], has_more: true,
+            next_cursor: "   ",
+          };
+        });
+      }
+      const response = await dispatch("query_view", {
+        view_id: "v-1", hydrate: false, paginate: true,
+      });
+      expect(response).toMatchObject({ ok: true, data: {
+        truncated: true, incomplete: true,
+        incomplete_reasons: ["missing_cursor"],
+        continuation_available: false,
+      } });
+      expect(notionStub.views.queries.results).toHaveBeenCalledTimes(stage === "later" ? 1 : 0);
+      expect(notionStub.views.queries.delete).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it("quarantines a repeated cursor on a zero-row query job", async () => {
+    notionStub.views.queries.create.mockResolvedValue({
+      id: "q-cycle", results: [], has_more: true, next_cursor: "c1",
+    });
+    let pages = 0;
+    notionStub.views.queries.results.mockImplementation(async () => {
+      if (++pages > 3) throw new Error("unbounded repeated cursor");
+      return { id: "q-cycle", results: [], has_more: true, next_cursor: "c1" };
+    });
+    const response = await dispatch("query_view", {
+      view_id: "v-1", hydrate: false, paginate: true,
+    });
+    expect(response).toMatchObject({ ok: true, data: {
+      results: [], truncated: true, incomplete: true,
+      incomplete_reasons: ["repeated_cursor"], pages_walked: 2,
+      continuation_available: false,
+    } });
+    expect(notionStub.views.queries.results).toHaveBeenCalledTimes(1);
+    expect(notionStub.views.queries.delete).toHaveBeenCalledTimes(1);
+  });
+
+  it("bounds distinct-cursor empty responses at 1000 pages", async () => {
+    notionStub.views.queries.create.mockResolvedValue({
+      id: "q-unique", results: [], has_more: true, next_cursor: "c0",
+    });
+    let count = 0;
+    notionStub.views.queries.results.mockImplementation(async () => ({
+      id: "q-unique", results: [], has_more: true, next_cursor: `c${++count}`,
+    }));
+    const result = await dispatch("query_view", {
+      view_id: "v-1", paginate: true, hydrate: false,
+    });
+    expect(result).toMatchObject({ ok: true, data: {
+      truncated: true, incomplete: true,
+      incomplete_reasons: ["page_walk_limit"],
+      pages_walked: 1000, continuation_available: false,
+    } });
+    expect(notionStub.views.queries.results).toHaveBeenCalledTimes(999);
+    expect(notionStub.views.queries.delete).toHaveBeenCalledTimes(1);
+  });
+
   it.each([
     { label: "missing", id: undefined },
     { label: "empty", id: "" },
