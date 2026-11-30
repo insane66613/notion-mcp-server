@@ -14,6 +14,7 @@ vi.mock("../src/services/notion.js", () => ({ getClient: async () => notionStub 
 import { initOperations } from "../src/operations/index.js";
 import { startHttp, type HttpHandle } from "../src/server/http.js";
 import { parseHttpConfig } from "../src/config/http.js";
+import { startFetchableHttp } from "./fetchable-http.js";
 import { Client } from "@modelcontextprotocol/client";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 
@@ -39,17 +40,17 @@ let auth: HttpHandle;
 
 beforeAll(async () => {
   await initOperations();
-  noAuth = await startHttp(
+  noAuth = await startFetchableHttp(() => startHttp(
     parseHttpConfig({ MCP_TRANSPORT: "http", PORT: "0", HOST: "127.0.0.1" })
-  );
-  auth = await startHttp(
+  ));
+  auth = await startFetchableHttp(() => startHttp(
     parseHttpConfig({
       MCP_TRANSPORT: "http",
       PORT: "0",
       HOST: "127.0.0.1",
       MCP_AUTH_TOKEN: "sekret",
     })
-  );
+  ));
 });
 afterAll(async () => {
   await noAuth.close();

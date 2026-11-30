@@ -98,6 +98,84 @@ Every id field (`page_id`, `block_id`, `database_id`, `view_id`, …) also accep
   }
 }
 
+// create a native linked database block on a page pointing to an existing data source
+{
+  "operation": "create_view",
+  "payload": {
+    "data_source_id": "<data-source-id>",
+    "name": "Linked Tasks",
+    "type": "table",
+    "create_database": {
+      "parent": { "type": "page_id", "page_id": "<page-id>" },
+      "position": { "type": "after_block", "block_id": "<block-id>" },
+      "show_data_source_title": false
+    }
+  }
+}
+
+// position a new view tab inside an existing database
+{
+  "operation": "create_view",
+  "payload": {
+    "database_id": "<database-id>",
+    "name": "Priority Queue",
+    "type": "list",
+    "position": { "type": "after_view", "view_id": "<existing-view-id>" }
+  }
+}
+
+// typed chart view configuration on create_view
+{
+  "operation": "create_view",
+  "payload": {
+    "database_id": "<database-id>",
+    "name": "Status Mix Chart",
+    "type": "chart",
+    "configuration": {
+      "type": "chart",
+      "chart_type": "donut",
+      "x_axis": { "type": "status", "property_id": "<status-prop-id>", "group_by": "option", "sort": { "type": "ascending" } },
+      "value": { "aggregator": "count" },
+      "donut_labels": "name_and_value",
+      "color_theme": "colorful"
+    }
+  }
+}
+
+// native tab container & asymmetric columns with append_blocks
+{
+  "operation": "append_blocks",
+  "payload": {
+    "block_id": "<page-id>",
+    "children": [
+      {
+        "type": "tab",
+        "tab": {
+          "children": [
+            {
+              "type": "paragraph",
+              "paragraph": {
+                "rich_text": [{ "type": "text", "text": { "content": "Overview" } }],
+                "children": [
+                  {
+                    "type": "column_list",
+                    "column_list": {
+                      "children": [
+                        { "type": "column", "column": { "width_ratio": 0.35, "children": [{ "type": "equation", "equation": { "expression": "a^2 + b^2 = c^2" } }] } },
+                        { "type": "column", "column": { "width_ratio": 0.65, "children": [{ "type": "synced_block", "synced_block": { "synced_from": null, "children": [] } }] } }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    ]
+  }
+}
+
 // update page presentation (native Notion icon, cover, lock) or properties via update_page
 {
   "operation": "update_page",
@@ -109,12 +187,48 @@ Every id field (`page_id`, `block_id`, `database_id`, `view_id`, …) also accep
   }
 }
 
+// reciprocal dual_property relation + name-only rollup on update_data_source
+{
+  "operation": "update_data_source",
+  "payload": {
+    "data_source_id": "<data-source-id>",
+    "properties": {
+      "Related Cases": {
+        "type": "relation",
+        "relation": {
+          "data_source_id": "<target-data-source-id>",
+          "type": "dual_property",
+          "dual_property": { "synced_property_name": "Linked Records" }
+        }
+      },
+      "Case Count": {
+        "type": "rollup",
+        "rollup": {
+          "relation_property_name": "Related Cases",
+          "rollup_property_name": "Title",
+          "function": "count"
+        }
+      }
+    }
+  }
+}
+
 // upload a file and place it on a page in one call
 {
   "operation": "upload_file",
   "payload": {
     "source": { "type": "path", "path": "~/Desktop/chart.png" },
     "attach_to": { "block_id": "<page-or-block-id>", "caption": "Q3 revenue" }
+  }
+}
+
+// upload a self-contained HTML component as an interactive embed block
+{
+  "operation": "upload_file",
+  "payload": {
+    "source": { "type": "path", "path": "~/Desktop/timeline-widget.html" },
+    "content_type": "text/html",
+    "attach_to": { "block_id": "<page-or-block-id>", "attach_as": "embed", "caption": "Interactive timeline" }
   }
 }
 
