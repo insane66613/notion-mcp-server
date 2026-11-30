@@ -1,9 +1,11 @@
 import { z } from "zod";
+import { compileScopedMarkdownContext, ScopedMarkdownError } from "../utils/scoped-markdown.js";
 import { isFullPage } from "../utils/notion-sdk-runtime.js";
 import type { PageObjectResponse } from "@notionhq/client";
 import { getClient } from "../services/notion.js";
 import { clearWrite } from "../services/call-context.js";
 import { register } from "./registry.js";
+import { destructiveGroupBlocked } from "./access.js";
 import { tryHandler } from "../utils/handler.js";
 import { toErrorEnvelope } from "../utils/error.js";
 import {
@@ -136,7 +138,8 @@ const CreatePageParams = z
       .describe(
         "Row properties by name. Under a data_source_id parent plain values are enough: { Status: 'Done', Due: '2026-01-01', Tags: ['a', 'b'], Done: true }."
       ),
-    markdown: z.string().optional().describe("Page body as markdown (GFM: headings, lists, - [ ] checkboxes, tables, code). Parsed server-side."),
+    markdown: z.string().optional().describe("Page body as markdown. When markdown_version is omitted, converted locally to blocks (legacy behavior); when specified, sent to Notion for native Markdown parsing."),
+    markdown_version: z.enum(["v1", "v2"]).optional().describe("With markdown only: opt into native Notion Markdown v2 or explicitly use v1 without local GFM conversion."),
     children: z.array(BLOCK_INPUT_SCHEMA).optional().describe("Structured Notion blocks. Mutually exclusive with markdown."),
     template: z
       .object({
@@ -148,14 +151,28 @@ const CreatePageParams = z
       .describe("Create the page from a Notion template. The API forbids `markdown`/`children` alongside a template; only data_source_id parents support templates."),
     icon: ICON_SCHEMA.nullable().optional(),
     cover: FILE_SCHEMA.nullable().optional(),
+    position: z
+      .discriminatedUnion("type", [
+        z.object({ type: z.literal("page_start") }).strict(),
+        z.object({ type: z.literal("page_end") }).strict(),
+        z.object({
+          type: z.literal("after_block"),
+          after_block: z.object({ id: notionId("block") }),
+        }).strict(),
+      ])
+      .optional()
+      .describe("Insertion position under a page_id parent: page_start, page_end, or after_block."),
     notifications: NOTIFICATIONS,
     filter_properties: FILTER_PROPERTIES,
     verbose: VERBOSE,
   })
-  .refine((v) => !(v.markdown && v.children), {
+  .refine((v) => !(v.markdown !== undefined && v.children !== undefined), {
     message: "Pass either `markdown` or `children`, not both.",
   })
-  .refine((v) => !(v.template && (v.markdown || v.children)), {
+  .refine((v) => !(v.markdown_version && v.markdown === undefined), {
+    message: "markdown_version requires a markdown body.",
+  })
+  .refine((v) => !(v.template !== undefined && (v.markdown !== undefined || v.children !== undefined)), {
     message: "Pass either a `template` or body content (`markdown`/`children`), not both — the Notion API rejects children alongside a template.",
   })
   .refine((v) => !(v.template?.type === "template_id" && !v.template.template_id), {
@@ -209,6 +226,16 @@ register({
         },
       };
     }
+    if (params.position !== undefined && parent.type !== "page_id") {
+      return {
+        ok: false,
+        error: {
+          code: "position_parent_invalid",
+          message: "Page position is only supported under a page_id parent.",
+          fix: "Omit position for database/data-source rows or use a page_id parent.",
+        },
+      };
+    }
     const raw: Record<string, unknown> = { ...(params.properties ?? {}) };
     if (params.title && !raw.title) {
       raw.title = {
@@ -240,10 +267,12 @@ register({
     });
     if (!prepared.ok) return prepared;
     const { properties, warnings } = prepared;
-    // A template and explicit body content are mutually exclusive (API rule).
-    const children = params.template
+    // With an explicit markdown_version, use Notion's native Markdown API
+    // rather than round-tripping Notion-flavored v2 through a local GFM parser.
+    // Omitted markdown_version preserves the existing block conversion behavior.
+    const children = params.template || params.markdown_version !== undefined
       ? undefined
-      : params.markdown
+      : params.markdown !== undefined
         ? parseMarkdownToBlocks(params.markdown)
         : params.children;
 
@@ -264,9 +293,13 @@ register({
       parent: rowParent,
       properties,
       ...(inline.length ? { children: inline } : {}),
+      ...(params.markdown_version !== undefined
+        ? { markdown: params.markdown!, markdown_version: params.markdown_version }
+        : {}),
       ...(params.template ? { template: params.template } : {}),
       ...(params.icon !== undefined ? { icon: params.icon } : {}),
       ...(params.cover !== undefined ? { cover: params.cover } : {}),
+      ...(params.position !== undefined ? { position: params.position } : {}),
       ...(params.notifications ? { notifications: params.notifications } : {}),
       ...filterPropertiesQuery(params.filter_properties, !params.verbose),
     };
@@ -511,6 +544,102 @@ register({
       })
     );
     return withWarnings({ ok: true, data: slimPage(response, verbose ?? false) }, prepared.warnings);
+  }),
+});
+
+// ──────────────────────────────────────────────────────────────────────────
+// update_page
+// ──────────────────────────────────────────────────────────────────────────
+
+const UpdatePageParams = z.preprocess(
+  wrapTitleShorthandInProperties,
+  z.object({
+    page_id: notionId(),
+    properties: z
+      .record(z.string(), PROPERTY_VALUE_SCHEMA)
+      .optional()
+      .describe("Optional property updates (same shorthand/typed format as set_page_properties)."),
+    icon: ICON_SCHEMA.nullable().optional().describe("Set or clear (null) page icon (emoji, custom_emoji, native icon, external, or file_upload)."),
+    cover: FILE_SCHEMA.nullable().optional().describe("Set or clear (null) page cover image (external or file_upload)."),
+    is_locked: z.boolean().optional().describe("Lock or unlock the page in Notion UI."),
+    template: z
+      .object({
+        type: z.enum(["default", "template_id"]),
+        template_id: notionId().optional(),
+        timezone: z.string().optional(),
+      })
+      .optional()
+      .describe("Apply a data source template onto this page."),
+    erase_content: z
+      .boolean()
+      .optional()
+      .describe("Danger: erase all block content inside the page before applying updates or template."),
+    notifications: NOTIFICATIONS,
+    filter_properties: FILTER_PROPERTIES,
+    verbose: VERBOSE,
+  })
+  .refine((v) => !(v.template?.type === "template_id" && !v.template.template_id), {
+    message: "template.template_id is required when template.type is 'template_id'.",
+  })
+  .refine((v) => !(v.template?.type === "default" && v.template.template_id !== undefined), {
+    message: "template.template_id cannot be supplied when template.type is 'default'.",
+  })
+);
+
+register({
+  name: "update_page",
+  access: "write",
+  domain: "pages",
+  description:
+    "Update page presentation and properties (icon, cover, is_locked, template, erase_content, and properties). Prefer this for icons/covers/locking; set erase_content:true only to wipe existing page content.",
+  batchable: true,
+  schema: UpdatePageParams,
+  destructiveWhen: (item) =>
+    item.erase_content === true
+      ? "It sets erase_content=true, wiping all block content on the target page."
+      : null,
+  example: {
+    page_id: "<page-id>",
+    icon: { type: "icon", icon: { name: "gavel", color: "blue" } },
+    is_locked: false,
+  },
+  handler: tryHandler(async ({
+    page_id, properties, icon, cover, is_locked, template, erase_content,
+    notifications, filter_properties, verbose,
+  }) => {
+    if (erase_content === true && destructiveGroupBlocked()) {
+      return {
+        ok: false,
+        error: {
+          code: "operation_not_allowed",
+          message: `erase_content: true wipes all block content on ${page_id}, and NOTION_BLOCKED_OPERATIONS blocks destructive operations on this server.`,
+          fix: "Omit erase_content (or set it false), or allow destructive operations.",
+        },
+      };
+    }
+    let preparedProperties: Record<string, unknown> | undefined;
+    let warnings: string[] = [];
+    if (properties !== undefined) {
+      const prepared = await prepareProperties(properties, () => rowSchemaForPage(page_id));
+      if (!prepared.ok) return prepared;
+      preparedProperties = prepared.properties;
+      warnings = prepared.warnings;
+    }
+    const notion = await getClient();
+    const response = await notion.pages.update(
+      asSdk<UpdatePageBody>({
+        page_id,
+        ...(preparedProperties !== undefined ? { properties: preparedProperties } : {}),
+        ...(icon !== undefined ? { icon } : {}),
+        ...(cover !== undefined ? { cover } : {}),
+        ...(is_locked !== undefined ? { is_locked } : {}),
+        ...(template !== undefined ? { template } : {}),
+        ...(erase_content !== undefined ? { erase_content } : {}),
+        ...(notifications ? { notifications } : {}),
+        ...filterPropertiesQuery(filter_properties, !verbose),
+      })
+    );
+    return withWarnings({ ok: true, data: slimPage(response, verbose ?? false) }, warnings);
   }),
 });
 
@@ -1002,6 +1131,71 @@ register({
 });
 
 // ──────────────────────────────────────────────────────────────────────────
+// get_page_section (read-only, scoped Markdown without native provenance)
+// ──────────────────────────────────────────────────────────────────────────
+
+const GetPageSectionParams = z.object({
+  page_id: notionId(),
+  heading: z.string().trim().min(1).max(180)
+    .describe("Exact visible heading text. Ambiguous repeated headings are rejected."),
+  heading_level: z.number().int().min(1).max(6).optional()
+    .describe("Optional level to disambiguate same-named headings."),
+  markdown_version: z.enum(["v1", "v2"]).optional()
+    .describe("Use the same Markdown version for both source reads; default remains v1."),
+  max_chars: z.number().int().min(1).max(100_000).optional()
+    .describe("Maximum section characters; larger sections require a narrower heading."),
+});
+
+register({
+  name: "get_page_section",
+  access: "read",
+  domain: "pages",
+  description:
+    "Read just one uniquely named Markdown heading section from a complete Notion page. Two full-page reads must agree. Reduces returned context, NOT Notion API work; cannot establish native block revisions, attachment-byte identity or independent permission proof.",
+  batchable: false,
+  schema: GetPageSectionParams,
+  example: { page_id: "<page-id>", heading: "Decisions", max_chars: 20000 },
+  handler: tryHandler(async ({ page_id, heading, heading_level, markdown_version, max_chars }) => {
+    const notion = await getClient();
+    try {
+      const data = await compileScopedMarkdownContext({
+        pageId: page_id,
+        headingText: heading,
+        headingLevel: heading_level,
+        maxChars: max_chars,
+        readMarkdown: async (id) => {
+          const response = await notion.pages.retrieveMarkdown({
+            page_id: id,
+            ...(markdown_version ? { markdown_version } : {}),
+          });
+          // Missing metadata cannot establish completeness. Do not manufacture
+          // a verified snapshot from an indeterminate upstream response.
+          if (!response || typeof response.markdown !== "string" ||
+              typeof response.truncated !== "boolean" ||
+              !Array.isArray(response.unknown_block_ids) ||
+              (response.warnings !== undefined && !Array.isArray(response.warnings))) {
+            throw new ScopedMarkdownError("incomplete_page",
+              "Notion did not return explicit Markdown completeness metadata.");
+          }
+          return {
+            markdown: response.markdown,
+            truncated: response.truncated,
+            unknown_block_ids: response.unknown_block_ids,
+            ...(response.warnings !== undefined ? { content_warnings: response.warnings } : {}),
+          };
+        },
+      });
+      return { ok: true, data };
+    } catch (error) {
+      if (error instanceof ScopedMarkdownError) {
+        return { ok: false, error: { code: error.code, message: error.message } };
+      }
+      throw error;
+    }
+  }),
+});
+
+// ──────────────────────────────────────────────────────────────────────────
 // update_page_markdown
 // ──────────────────────────────────────────────────────────────────────────
 
@@ -1018,9 +1212,19 @@ const UpdatePageMarkdownParams = z.object({
     "Targeted search-and-replace edits. Mutually exclusive with markdown and insert_content."
   ),
   insert_content: z.object({
-    position: z.enum(["start", "end"]).optional(),
+    position: z.union([
+      z.enum(["start", "end"]),
+      z.discriminatedUnion("type", [
+        z.object({ type: z.literal("start") }),
+        z.object({ type: z.literal("end") }),
+        z.object({ type: z.literal("after_content"), anchor: z.string().min(1) }),
+        z.object({ type: z.literal("before_content"), anchor: z.string().min(1) }),
+      ]),
+    ]).optional().describe(
+      'Use "start"/"end" or { type: "after_content" | "before_content", anchor: "## Exact heading" }. Anchored positions require markdown_version: "v2".'
+    ),
     after: z.string().min(1).optional().describe(
-      'Notion ellipsis-based content selection, e.g. "start text...end text", not a block UUID.'
+      'Deprecated ellipsis-based selector; prefer position: { type: "after_content", anchor } with v2.'
     ),
   }).refine((v) => !(v.after && v.position), {
     message: "Choose either insert_content.after or insert_content.position, never both.",
@@ -1040,6 +1244,13 @@ const UpdatePageMarkdownParams = z.object({
     ctx.addIssue({ code: "custom",
       message: "Either markdown or content_updates is required." });
   }
+  const position = v.insert_content?.position;
+  if (position && typeof position === "object" &&
+      (position.type === "after_content" || position.type === "before_content") &&
+      v.markdown_version !== "v2") {
+    ctx.addIssue({ code: "custom", path: ["markdown_version"],
+      message: 'Anchored insert_content positions require markdown_version: "v2".' });
+  }
 });
 
 register({
@@ -1047,7 +1258,7 @@ register({
   access: "write",
   domain: "pages",
   description:
-    "Targeted update_content search-and-replace (preferred), or legacy Markdown replace/insert. Return parser warnings and async task receipts. Replacing whole pages risks deleting inaccessible or truncated blocks; prefer content_updates.",
+    "Targeted update_content search-and-replace (preferred), Markdown replace or insert, including v2 after_content/before_content anchored placement. Return parser warnings and async task receipts. Replacing whole pages risks deleting inaccessible or truncated blocks; prefer content_updates.",
   batchable: true,
   schema: UpdatePageMarkdownParams,
   example: {
@@ -1081,7 +1292,9 @@ register({
               ...(insert_content.after !== undefined
                 ? { after: insert_content.after }
                 : insert_content.position !== undefined
-                  ? { position: { type: insert_content.position } }
+                  ? { position: typeof insert_content.position === "string"
+                      ? { type: insert_content.position }
+                      : insert_content.position }
                   : {}),
             },
           }

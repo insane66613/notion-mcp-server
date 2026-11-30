@@ -509,6 +509,12 @@ const AttachToSchema = z
     caption: z.string().optional().describe("Caption for the new block, as plain text."),
     after: notionId("block").optional().describe("Append immediately after this block ID (legacy ordering)."),
     position: z.enum(["start", "end"]).optional().describe("Append at start or end. Preferred over `after`."),
+    attach_as: z
+      .enum(["auto", "file", "embed"])
+      .optional()
+      .describe(
+        "Override block attachment type. Pass 'embed' on a text/html upload to create an interactive HTML iframe embed block instead of a file attachment."
+      ),
   })
   .refine((v) => !(v.after && v.position), {
     message: "Pass at most one of `after` or `position`.",
@@ -600,6 +606,22 @@ async function uploadFile({
     };
   }
 
+  // Check explicit embed compatibility before reading bytes or uploading.
+  const normalizedEffectiveType = effectiveType.split(";")[0].trim().toLowerCase();
+  const hasHtmlExtension = /\.(html?)$/i.test(effectiveFilename);
+  const isHtmlUpload = hasHtmlExtension &&
+    (normalizedEffectiveType === "text/html" || isOctetStream(normalizedEffectiveType));
+  if (attach_to?.attach_as === "embed" && !isHtmlUpload) {
+    return {
+      ok: false,
+      error: {
+        code: "unsupported_embed_type",
+        message: `attach_as='embed' requires an .html/.htm filename and compatible HTML MIME, received "${effectiveFilename}" ("${effectiveType}").`,
+        fix: "Use a .html or .htm filename with content_type 'text/html', or remove attach_as:'embed'.",
+      },
+    };
+  }
+
   // An explicit "single" is held to Notion's single-part limit; otherwise
   // the mode follows the size and only the server's own cap applies.
   const maxBytes = positiveIntEnv("NOTION_UPLOAD_MAX_BYTES", DEFAULT_MAX_UPLOAD_BYTES);
@@ -633,9 +655,32 @@ async function uploadFile({
     if (!attach_to) return { ok: true, data };
     // For octet-stream, the type Notion resolved from the extension is the
     // one the block has to match.
-    const kind = blockTypeFor(
-      isOctetStream(effectiveType) && uploaded.content_type ? uploaded.content_type : effectiveType
-    );
+    const resolvedType =
+      isOctetStream(effectiveType) && uploaded.content_type ? uploaded.content_type : effectiveType;
+    if (attach_to.attach_as === "embed") {
+      const notionType = typeof uploaded.content_type === "string"
+        ? uploaded.content_type.split(";")[0].trim().toLowerCase()
+        : undefined;
+      // Notion can resolve the type from the extension, but the caller's
+      // declared text/html is not independent proof of the uploaded MIME.
+      // Never attach active HTML unless Notion confirms text/html.
+      if (notionType !== "text/html") {
+        return {
+          ok: false,
+          error: {
+            code: "embed_content_type_unverified",
+            message: `Uploaded as file_upload_id ${uploaded.id}, but Notion returned ${notionType ?? "no content_type"} rather than verified text/html for an interactive embed.`,
+            fix: "The upload succeeded; do not re-upload. Inspect the existing file_upload_id and its MIME before attaching it. Use a file block for non-HTML content.",
+          },
+        };
+      }
+    }
+    const kind =
+      attach_to.attach_as === "embed"
+        ? "embed"
+        : attach_to.attach_as === "file"
+          ? "file"
+          : blockTypeFor(resolvedType);
     const block = {
       object: "block",
       type: kind,

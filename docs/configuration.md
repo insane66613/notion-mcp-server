@@ -29,7 +29,7 @@ Operation access: 23/51 enabled (allow=read; block=(none))
 
 | Family | Read | Write |
 | --- | --- | --- |
-| `pages` | `search_pages` `get_page` `get_page_markdown` | `create_page` `set_page_title` `set_page_property` `set_page_properties` `update_page_markdown` `move_page` `restore_page` `archive_page`† `trash_page`† |
+| `pages` | `search_pages` `get_page` `get_page_markdown` `get_page_section` | `create_page` `set_page_title` `set_page_property` `set_page_properties` `update_page_markdown` `update_page` `move_page` `restore_page` `archive_page`† `trash_page`† |
 | `blocks` | `get_block` `get_block_children` `query_meeting_notes` | `append_blocks` `update_block` `delete_block`† `batch_mixed_blocks`† |
 | `databases` | `query_database` | `create_database` `update_database` `delete_database`† |
 | `data_sources` | `list_data_sources` `get_data_source` `list_data_source_templates` | `update_data_source` `delete_data_source`† |
@@ -118,6 +118,31 @@ Both resolvers re-read the object through the Notion API, so a ref stays valid a
 ## Proxy
 
 `HTTPS_PROXY` / `HTTP_PROXY` (lowercase also accepted) route all outbound traffic through an HTTP(S) proxy: Notion API calls, the downloads in `get_image`, and `upload_file`'s `url` source. For the `url` source the private-address check runs on the server's own DNS answer, since the proxy opens the connection. So the server must be able to resolve names itself; on a network where only the proxy can, set `NOTION_UPLOAD_ALLOW_PRIVATE_URLS=true` to skip the check, or URL uploads fail with `fetch_failed`.
+
+## Bitwarden Secrets Manager (optional)
+
+The server reads `NOTION_TOKEN` from its environment. [Bitwarden Secrets Manager](https://bitwarden.com/help/secrets-manager-cli/) can inject it at startup without a vault SDK or a secret in the MCP client configuration. Create a dedicated project containing only `NOTION_TOKEN` and grant its machine account access to that project only. Supply `BWS_ACCESS_TOKEN` through a trusted launcher, never in command arguments, source files, client JSON or logs.
+
+Install and verify `bws` and the server, then launch the fixed command with your project UUID:
+
+```sh
+bws run --project-id YOUR_PROJECT_UUID --no-inherit-env -- 'notion-mcp-server --require-token'
+```
+
+On Windows, `bws run` uses Windows PowerShell 5.1 by default; add `--shell pwsh` for PowerShell 7. An MCP client can use:
+
+```json
+{
+  "command": "bws",
+  "args": ["run", "--project-id", "YOUR_PROJECT_UUID", "--no-inherit-env", "--", "notion-mcp-server --require-token"]
+}
+```
+
+`--no-inherit-env` prevents fallback to a stale inherited `NOTION_TOKEN`; independently, `bws run` removes `BWS_ACCESS_TOKEN` from the child's environment. BWS injects all secrets in its project, so exclude duplicate secret names, executable-control variables such as PATH or NODE_OPTIONS, and unrelated secrets. Disable secret-dumping logs and trust the launcher and executable.
+
+This example starts stdio and does **not** automatically preserve parent-environment restrictions such as `NOTION_READ_ONLY`, operation allow/block lists or upload-root limits. Carry those settings into the trusted launch configuration before replacing a restricted launcher. Do not use this example to expose HTTP.
+
+If BWS retrieval fails, stop; never fall back to launching outside BWS. `--require-token` rejects missing or blank `NOTION_TOKEN` before starting a transport and rejects extra CLI arguments, but does not verify token validity. Rotate the secret in Bitwarden and restart to pick up its value. Existing launches without `--require-token` are unchanged.
 
 ## Logs
 
