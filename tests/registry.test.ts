@@ -6,9 +6,11 @@ beforeAll(async () => {
 });
 
 describe("operations registry", () => {
-  it("registers every name in the OperationName union (52 total, including the scoped page reader)", () => {
+  it("registers all 53 operations, including scoped Markdown and page presentation", () => {
     const names = operationNames();
-    expect(names.length).toBe(52);
+    expect(names.length).toBe(53);
+    expect(names).toContain("get_page_section");
+    expect(names).toContain("update_page");
     expect(names).toContain("ensure_dashboard_widget");
     expect(names).toContain("trash_page");
     expect(names).toContain("get_self");
