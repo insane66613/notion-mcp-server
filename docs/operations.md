@@ -1,6 +1,6 @@
 # Tools, calls and resources
 
-The [README](../README.md#tools-and-operations) lists the 49 operations. This page shows what a call looks like on the wire, which is mostly useful when you're debugging an agent or writing your own client. Models learn all of this from the tool schemas, so you don't need to teach it to them.
+The [README](../README.md#tools-and-operations) lists the 50 operations. This page shows what a call looks like on the wire, which is mostly useful when you're debugging an agent or writing your own client. Models learn all of this from the tool schemas, so you don't need to teach it to them.
 
 ## Three tools
 
@@ -24,6 +24,7 @@ Every id field (`page_id`, `block_id`, `database_id`, `view_id`, …) also accep
 // notion_read
 { "operation": "search_pages", "payload": { "query": "Q3 plan" } }
 { "operation": "get_page_markdown", "payload": { "page_id": "https://www.notion.so/Q3-plan-1f3c…" } }
+{ "operation": "get_page_section", "payload": { "page_id": "<page-id>", "heading": "Decisions", "max_chars": 20000 } }
 {
   "operation": "query_meeting_notes",
   "payload": {
@@ -97,12 +98,137 @@ Every id field (`page_id`, `block_id`, `database_id`, `view_id`, …) also accep
   }
 }
 
+// create a native linked database block on a page pointing to an existing data source
+{
+  "operation": "create_view",
+  "payload": {
+    "data_source_id": "<data-source-id>",
+    "name": "Linked Tasks",
+    "type": "table",
+    "create_database": {
+      "parent": { "type": "page_id", "page_id": "<page-id>" },
+      "position": { "type": "after_block", "block_id": "<block-id>" },
+      "show_data_source_title": false
+    }
+  }
+}
+
+// position a new view tab inside an existing database
+{
+  "operation": "create_view",
+  "payload": {
+    "database_id": "<database-id>",
+    "name": "Priority Queue",
+    "type": "list",
+    "position": { "type": "after_view", "view_id": "<existing-view-id>" }
+  }
+}
+
+// typed chart view configuration on create_view
+{
+  "operation": "create_view",
+  "payload": {
+    "database_id": "<database-id>",
+    "name": "Status Mix Chart",
+    "type": "chart",
+    "configuration": {
+      "type": "chart",
+      "chart_type": "donut",
+      "x_axis": { "type": "status", "property_id": "<status-prop-id>", "group_by": "option", "sort": { "type": "ascending" } },
+      "value": { "aggregator": "count" },
+      "donut_labels": "name_and_value",
+      "color_theme": "colorful"
+    }
+  }
+}
+
+// native tab container & asymmetric columns with append_blocks
+{
+  "operation": "append_blocks",
+  "payload": {
+    "block_id": "<page-id>",
+    "children": [
+      {
+        "type": "tab",
+        "tab": {
+          "children": [
+            {
+              "type": "paragraph",
+              "paragraph": {
+                "rich_text": [{ "type": "text", "text": { "content": "Overview" } }],
+                "children": [
+                  {
+                    "type": "column_list",
+                    "column_list": {
+                      "children": [
+                        { "type": "column", "column": { "width_ratio": 0.35, "children": [{ "type": "equation", "equation": { "expression": "a^2 + b^2 = c^2" } }] } },
+                        { "type": "column", "column": { "width_ratio": 0.65, "children": [{ "type": "synced_block", "synced_block": { "synced_from": null, "children": [] } }] } }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    ]
+  }
+}
+
+// update page presentation (native Notion icon, cover, lock) or properties via update_page
+{
+  "operation": "update_page",
+  "payload": {
+    "page_id": "<page-id>",
+    "icon": { "type": "icon", "icon": { "name": "gavel", "color": "blue" } },
+    "cover": { "type": "external", "external": { "url": "https://example.com/cover.png" } },
+    "is_locked": false
+  }
+}
+
+// reciprocal dual_property relation + name-only rollup on update_data_source
+{
+  "operation": "update_data_source",
+  "payload": {
+    "data_source_id": "<data-source-id>",
+    "properties": {
+      "Related Cases": {
+        "type": "relation",
+        "relation": {
+          "data_source_id": "<target-data-source-id>",
+          "type": "dual_property",
+          "dual_property": { "synced_property_name": "Linked Records" }
+        }
+      },
+      "Case Count": {
+        "type": "rollup",
+        "rollup": {
+          "relation_property_name": "Related Cases",
+          "rollup_property_name": "Title",
+          "function": "count"
+        }
+      }
+    }
+  }
+}
+
 // upload a file and place it on a page in one call
 {
   "operation": "upload_file",
   "payload": {
     "source": { "type": "path", "path": "~/Desktop/chart.png" },
     "attach_to": { "block_id": "<page-or-block-id>", "caption": "Q3 revenue" }
+  }
+}
+
+// upload a self-contained HTML component as an interactive embed block
+{
+  "operation": "upload_file",
+  "payload": {
+    "source": { "type": "path", "path": "~/Desktop/timeline-widget.html" },
+    "content_type": "text/html",
+    "attach_to": { "block_id": "<page-or-block-id>", "attach_as": "embed", "caption": "Interactive timeline" }
   }
 }
 
@@ -172,6 +298,7 @@ A successful result can carry `warnings`. Each entry names a field that was igno
 
 Notion cuts some reads short. The server passes on what it knows and warns before a write that would lose the missing part.
 
+- **`get_page_section`** selects a uniquely named top-level Markdown heading and its descendants, reads the complete page twice, rejects changed/truncated/unknown/warned source, and returns only the section (plus hashes). It reduces content returned to the model, **not** upstream Notion API work; it does not independently verify native block revisions or attachments. See [scoped-markdown-read.md](./scoped-markdown-read.md).
 - **`get_page_markdown`** returns `truncated` and `unknown_block_ids` next to `markdown`. Notion truncates pages over about 20,000 blocks, and blocks the integration can't load (not shared with it, for example) appear as `<unknown>` tags with their ids in `unknown_block_ids`. When either says the page is incomplete, a warning says not to replace the page with `update_page_markdown`, which would delete the missing blocks; edit with `insert_content`, `append_blocks` or `update_block` instead.
 - **`get_page` with `include_properties: true`** returns every value of a relation or people property. A page object holds at most 25, so for a longer list the server reads the property itself through Notion's property endpoint, up to 1,000 values. A list longer than that is named in `truncated_properties`, with a warning not to write it back with `set_page_property`, which replaces the whole list. So is a list Notion refuses to read in full: it keeps the 25 values from the page object, and the warning gives Notion's error. With `verbose: true` the raw page comes back as Notion sent it, with a warning naming the cut properties.
 - **`query_database` and `query_view`** rows keep the 25 values a query returns. Reading the rest would take an extra call for each cut property in each row, so the server names the properties that may hold more in each row's `truncated_properties` and adds one warning (people carries no `has_more`, so a people list of exactly 25 counts); read the row with `get_page` before writing such a property back.
