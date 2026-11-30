@@ -2,6 +2,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 
 const notionStub = {
   dataSources: { retrieve: vi.fn() },
+  blocks: { retrieve: vi.fn() },
   pages: {
     create: vi.fn(),
     retrieve: vi.fn(),
@@ -141,5 +142,116 @@ describe("create_page position parent validation", () => {
       error: { code: "position_parent_invalid" },
     });
     expect(notionStub.pages.create).not.toHaveBeenCalled();
+  });
+});
+
+describe("cross-feature native Markdown and page presentation", () => {
+  it("forwards versioned Markdown with icon and page position, never duplicating it as children", async () => {
+    notionStub.pages.create.mockResolvedValue({
+      object: "page",
+      id: "p-cross-feature",
+      url: "https://notion.so/p-cross-feature",
+      parent: { type: "page_id", page_id: "p-root" },
+      properties: {},
+    } as any);
+
+    const result = await dispatch("create_page", {
+      parent: { type: "page_id", page_id: "p-root" },
+      title: "Combined native page",
+      markdown_version: "v2",
+      markdown: "## Summary\\n\\nNative text",
+      icon: { type: "icon", icon: { name: "gavel", color: "blue" } },
+      position: { type: "page_start" },
+    });
+
+    expect(result).toMatchObject({ ok: true });
+    expect(notionStub.pages.create).toHaveBeenCalledTimes(1);
+    const request = notionStub.pages.create.mock.calls[0]?.[0];
+    expect(request).toMatchObject({
+      markdown_version: "v2",
+      markdown: "## Summary\\n\\nNative text",
+      icon: { type: "icon", icon: { name: "gavel", color: "blue" } },
+      position: { type: "page_start" },
+    });
+    expect(request).not.toHaveProperty("children");
+  });
+});
+
+describe("after_block position target ownership", () => {
+  const parent = { type: "page_id" as const, page_id: "p-root" };
+  const position = (id: string) => ({ type: "after_block" as const, after_block: { id } });
+
+  it("rejects a sibling belonging to a different parent before create", async () => {
+    notionStub.blocks.retrieve.mockResolvedValue({
+      id: "b-foreign", object: "block", type: "paragraph",
+      parent: { type: "page_id", page_id: "p-other" }, archived: false,
+    });
+    const res = await dispatch("create_page", {
+      parent, title: "Should not create", position: position("b-foreign"),
+    });
+    expect(res).toMatchObject({ ok: false, error: { code: "position_target_invalid" } });
+    expect(notionStub.blocks.retrieve).toHaveBeenCalledWith({ block_id: "b-foreign" });
+    expect(notionStub.pages.create).not.toHaveBeenCalled();
+  });
+
+  it("rejects an archived sibling even when it belongs to the target parent", async () => {
+    notionStub.blocks.retrieve.mockResolvedValue({
+      id: "b-archived", object: "block",
+      parent: { type: "page_id", page_id: "p-root" }, archived: true,
+    });
+    const res = await dispatch("create_page", {
+      parent, title: "Should not create", position: position("b-archived"),
+    });
+    expect(res).toMatchObject({ ok: false, error: { code: "position_target_invalid" } });
+    expect(notionStub.pages.create).not.toHaveBeenCalled();
+  });
+
+  it("rejects an indeterminate block parent rather than assuming membership", async () => {
+    notionStub.blocks.retrieve.mockResolvedValue({ id: "b-indeterminate", object: "block" });
+    const res = await dispatch("create_page", {
+      parent, title: "Should not create", position: position("b-indeterminate"),
+    });
+    expect(res).toMatchObject({ ok: false, error: { code: "position_target_invalid" } });
+    expect(notionStub.pages.create).not.toHaveBeenCalled();
+  });
+
+  it("fails closed when Notion cannot read the requested sibling", async () => {
+    notionStub.blocks.retrieve.mockRejectedValueOnce(new Error("object_not_found"));
+    const res = await dispatch("create_page", {
+      parent, title: "Not created", position: position("b-missing"),
+    });
+    expect(res).toMatchObject({ ok: false, error: { code: "position_target_unverifiable" } });
+    expect(notionStub.pages.create).not.toHaveBeenCalled();
+  });
+
+  it("rejects a trashed sibling under the correct parent", async () => {
+    notionStub.blocks.retrieve.mockResolvedValue({
+      id: "b-trashed", object: "block",
+      parent: { type: "page_id", page_id: "p-root" }, in_trash: true,
+    });
+    const res = await dispatch("create_page", {
+      parent, title: "Not created", position: position("b-trashed"),
+    });
+    expect(res).toMatchObject({ ok: false, error: { code: "position_target_invalid" } });
+    expect(notionStub.pages.create).not.toHaveBeenCalled();
+  });
+
+  it("forwards after_block only after verifying its direct parent", async () => {
+    notionStub.blocks.retrieve.mockResolvedValue({
+      id: "b-eligible", object: "block",
+      parent: { type: "page_id", page_id: "p-root" }, archived: false, in_trash: false,
+    });
+    notionStub.pages.create.mockResolvedValue({
+      id: "p-child", object: "page", parent, properties: {},
+    });
+    const res = await dispatch("create_page", {
+      parent, title: "Validated sibling", position: position("b-eligible"),
+    });
+    expect(res).toMatchObject({ ok: true });
+    expect(notionStub.blocks.retrieve).toHaveBeenCalledWith({ block_id: "b-eligible" });
+    expect(notionStub.pages.create).toHaveBeenCalledTimes(1);
+    expect(notionStub.pages.create).toHaveBeenCalledWith(expect.objectContaining({
+      position: { type: "after_block", after_block: { id: "b-eligible" } },
+    }));
   });
 });

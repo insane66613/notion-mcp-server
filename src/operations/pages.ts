@@ -236,6 +236,45 @@ register({
         },
       };
     }
+    if (params.position?.type === "after_block") {
+      // Validate a direct sibling before any page creation. The Notion API
+      // remains authoritative at write time if the sibling changes afterward.
+      let sibling: {
+        parent?: { type?: string; page_id?: string };
+        archived?: boolean;
+        in_trash?: boolean;
+      };
+      try {
+        const notion = await getClient();
+        sibling = await notion.blocks.retrieve({
+          block_id: params.position.after_block.id,
+        }) as typeof sibling;
+      } catch {
+        return {
+          ok: false,
+          error: {
+            code: "position_target_unverifiable",
+            message: "The after_block position target could not be verified.",
+            fix: "Confirm the sibling block exists and this connection can read it; no page was created.",
+          },
+        };
+      }
+      const normalized = (id: string) => id.replace(/-/g, "").toLowerCase();
+      const targetParentId = parent.type === "page_id" ? parent.page_id : "";
+      if (sibling.archived === true || sibling.in_trash === true ||
+          sibling.parent?.type !== "page_id" || !sibling.parent.page_id ||
+          !targetParentId ||
+          normalized(sibling.parent.page_id) !== normalized(targetParentId)) {
+        return {
+          ok: false,
+          error: {
+            code: "position_target_invalid",
+            message: "The after_block target must be an active direct child of the selected parent page.",
+            fix: "Choose an existing sibling in the target page or use page_start/page_end; no page was created.",
+          },
+        };
+      }
+    }
     const raw: Record<string, unknown> = { ...(params.properties ?? {}) };
     if (params.title && !raw.title) {
       raw.title = {
