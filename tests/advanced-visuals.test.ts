@@ -39,6 +39,7 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
+  vi.unstubAllEnvs();
   vi.clearAllMocks();
   resetVisualRefreshState();
   notionStub.fileUploads.create.mockResolvedValue({ id: "fu-html-1", upload_url: "https://u" });
@@ -429,14 +430,72 @@ describe("P1 visual component registry, dashboard compiler, relations, and visua
     });
   });
 
-  it("verifies HMAC webhook signatures, deduplicates events, guards bot loops, and coalesces bursts", async () => {
+  it("rejects implicit or falsely signed refresh events and exposes process-only state", async () => {
+    const baseEvent = {
+      event_id: "unsigned-1",
+      event_type: "page.content_updated",
+      source_id: "ds-events",
+    };
+    expect((await dispatch("process_visual_refresh_event", baseEvent)).ok).toBe(false);
+    expect((await dispatch("process_visual_refresh_event", {
+      ...baseEvent,
+      verification_mode: "signed",
+    })).ok).toBe(false);
+    const unconfiguredSigning = await dispatch("process_visual_refresh_event", {
+      ...baseEvent,
+      verification_mode: "signed",
+      raw_payload: JSON.stringify({ ...baseEvent, actor_type: "user" }),
+      signature: "sha256=" + "0".repeat(64),
+    });
+    expect(unconfiguredSigning).toMatchObject({
+      ok: false, error: { code: "visual_refresh_signing_not_configured" },
+    });
+    expect((await dispatch("process_visual_refresh_event", {
+      ...baseEvent,
+      verification_mode: "signed",
+      raw_payload: JSON.stringify({ ...baseEvent, actor_type: "user" }),
+      signature: "sha256=" + "0".repeat(64),
+      verification_secret: "caller-owned",
+    })).ok).toBe(false);
+    expect((await dispatch("process_visual_refresh_event", {
+      ...baseEvent,
+      verification_mode: "manual",
+      signature: "sha256=invalid",
+    })).ok).toBe(false);
+
+    const manual = await dispatch("process_visual_refresh_event", {
+      ...baseEvent,
+      verification_mode: "manual",
+    });
+    expect(manual).toMatchObject({
+      ok: true,
+      data: { verification_mode: "manual", outcome: "no_dependents" },
+    });
+    const status = await dispatch("get_visual_refresh_status", {});
+    expect(status).toMatchObject({
+      ok: true, data: {
+        webhook_http_ingress_enabled: false,
+        state_scope: "process_local",
+        restart_persistent: false,
+      },
+    });
+  });
+
+  it("verifies server-owned HMAC signatures, deduplicates events, guards bot loops, and coalesces bursts", async () => {
+    vi.stubEnv("NOTION_VISUAL_REFRESH_HMAC_SECRET", "sec-1");
     await dispatch("register_visual_dependency", {
       source_id: "ds-events",
       component_id: "paternity-chronology",
       coalesce_window_ms: 5000,
     });
 
-    const payload = JSON.stringify({ event_id: "e-1" });
+    const payload = JSON.stringify({
+      event_id: "e-1",
+      event_type: "page.content_updated",
+      source_id: "ds-events",
+      actor_type: "user",
+      now_ms: 10000,
+    });
     const sig = `sha256=${createHmac("sha256", "sec-1").update(payload, "utf8").digest("hex")}`;
     const first = await dispatch("process_visual_refresh_event", {
       event_id: "e-1",
@@ -444,7 +503,7 @@ describe("P1 visual component registry, dashboard compiler, relations, and visua
       source_id: "ds-events",
       raw_payload: payload,
       signature: sig,
-      verification_secret: "sec-1",
+      verification_mode: "signed",
       now_ms: 10000,
     });
     expect(first).toMatchObject({ ok: true, data: { outcome: "marked_stale" } });
@@ -453,13 +512,28 @@ describe("P1 visual component registry, dashboard compiler, relations, and visua
       event_id: "e-1",
       event_type: "page.content_updated",
       source_id: "ds-events",
+      verification_mode: "signed",
+      raw_payload: payload,
+      signature: sig,
+      now_ms: 10000,
     });
     expect(dedup).toMatchObject({ ok: true, data: { outcome: "deduplicated" } });
+
+    const conflictingMode = await dispatch("process_visual_refresh_event", {
+      event_id: "e-1",
+      event_type: "page.content_updated",
+      source_id: "ds-events",
+      verification_mode: "manual",
+    });
+    expect(conflictingMode).toMatchObject({
+      ok: false, error: { code: "visual_event_id_conflict" },
+    });
 
     const coal = await dispatch("process_visual_refresh_event", {
       event_id: "e-2",
       event_type: "page.content_updated",
       source_id: "ds-events",
+      verification_mode: "manual",
       now_ms: 11000,
     });
     expect(coal).toMatchObject({ ok: true, data: { outcome: "coalesced" } });
@@ -469,9 +543,22 @@ describe("P1 visual component registry, dashboard compiler, relations, and visua
       event_type: "page.content_updated",
       source_id: "ds-events",
       actor_type: "bot",
+      verification_mode: "manual",
       origin_component_id: "paternity-chronology",
     });
     expect(botLoop).toMatchObject({ ok: true, data: { outcome: "ignored_bot_loop" } });
+
+    const mismatchedClaim = await dispatch("process_visual_refresh_event", {
+      event_id: "e-different",
+      event_type: "page.content_updated",
+      source_id: "ds-events",
+      verification_mode: "signed",
+      raw_payload: payload,
+      signature: sig,
+    });
+    expect(mismatchedClaim).toMatchObject({
+      ok: false, error: { code: "signed_event_identity_mismatch" },
+    });
 
     const badSig = await dispatch("process_visual_refresh_event", {
       event_id: "e-4",
@@ -479,7 +566,7 @@ describe("P1 visual component registry, dashboard compiler, relations, and visua
       source_id: "ds-events",
       raw_payload: payload,
       signature: "sha256=0000000000000000000000000000000000000000000000000000000000000000",
-      verification_secret: "sec-1",
+      verification_mode: "signed",
     });
     expect(badSig).toMatchObject({ ok: false, error: { code: "invalid_webhook_signature" } });
   });

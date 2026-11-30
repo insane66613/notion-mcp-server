@@ -22,6 +22,7 @@ export interface RefreshReceipt {
   event_id: string;
   source_id: string;
   event_type: string;
+  verification_mode: "manual" | "signed";
   received_at: string;
   outcome: "marked_stale" | "deduplicated" | "ignored_bot_loop" | "coalesced" | "no_dependents";
   affected_components: string[];
@@ -54,7 +55,7 @@ register({
   access: "write",
   domain: "visuals",
   description:
-    "Register a visual component's dependency on a canonical Notion data_source_id or page_id so refresh events track staleness and coalesce updates (webhook HTTP ingress remains disabled by default).",
+    "Register a process-local visual dependency for explicit refresh notifications. State and receipts are lost on restart; webhook HTTP ingress is disabled.",
   batchable: false,
   schema: z.object({
     source_id: notionId().describe("Canonical data_source_id or page_id observed."),
@@ -90,33 +91,90 @@ register({
   access: "write",
   domain: "visuals",
   description:
-    "Verify, deduplicate, loop-guard, and coalesce a Notion data-change event against registered visual component dependencies with durable receipts. Does not enable public webhook ingress.",
+    "Process an explicitly declared manual or service-secret-signed event, with process-local deduplication and staleness state. No durable receipt, public webhook ingress, or restart recovery is provided.",
   batchable: false,
   schema: z.object({
     event_id: z.string().min(1),
     event_type: z.string().min(1),
     source_id: notionId(),
     actor_type: z.enum(["user", "bot", "system"]).default("user"),
+    verification_mode: z.enum(["manual", "signed"]).describe(
+      "Explicit trust mode: manual is an authorized operator assertion; signed requires a service-owned HMAC key."
+    ),
     origin_component_id: z.string().optional(),
-    raw_payload: z.string().optional(),
-    signature: z.string().optional(),
-    verification_secret: z.string().optional(),
-    now_ms: z.number().optional(),
+    raw_payload: z.string().min(1).max(65_536).optional(),
+    signature: z.string().min(1).max(128).optional(),
+    verification_secret: z.never().optional().describe("Caller-supplied verification secrets are forbidden."),
+    now_ms: z.number().finite().optional(),
+  }).superRefine((input, ctx) => {
+    if (input.verification_mode === "signed") {
+      if (!input.raw_payload) ctx.addIssue({
+        code: "custom", path: ["raw_payload"], message: "Signed mode requires raw_payload.",
+      });
+      if (!input.signature) ctx.addIssue({
+        code: "custom", path: ["signature"], message: "Signed mode requires signature.",
+      });
+    } else if (input.raw_payload !== undefined || input.signature !== undefined) {
+      ctx.addIssue({
+        code: "custom", path: ["verification_mode"],
+        message: "Manual mode cannot claim signed payload or signature verification.",
+      });
+    }
   }),
   example: {
     event_id: "evt-123",
     event_type: "page.content_updated",
     source_id: "<data-source-id>",
+    verification_mode: "manual",
   },
   handler: tryHandler(async (input) => {
-    if (input.verification_secret) {
-      if (!verifyWebhookSignature(input.raw_payload ?? "", input.signature, input.verification_secret)) {
+    if (input.verification_mode === "signed") {
+      // Never accept a caller-selected key: that would authenticate nothing.
+      const serverSecret = process.env.NOTION_VISUAL_REFRESH_HMAC_SECRET;
+      if (!serverSecret?.trim()) {
+        return {
+          ok: false,
+          error: {
+            code: "visual_refresh_signing_not_configured",
+            message: "Signed refresh event processing requires a service-owned HMAC secret.",
+            fix: "Configure the dedicated signing secret in the authorized isolated service runner.",
+          },
+        };
+      }
+      if (!verifyWebhookSignature(input.raw_payload!, input.signature, serverSecret)) {
         return {
           ok: false,
           error: {
             code: "invalid_webhook_signature",
-            message: "HMAC-SHA256 webhook signature verification failed.",
-            fix: "Ensure raw_payload matches X-Notion-Signature computed with verification_secret.",
+            message: "HMAC-SHA256 event signature verification failed.",
+            fix: "Verify the canonical event payload and service-owned signing key.",
+          },
+        };
+      }
+      // A signature on arbitrary bytes must not authorize different asserted
+      // event metadata. This is a canonical internal envelope, NOT native
+      // Notion webhook ingestion.
+      let signedEvent: Record<string, unknown> | null = null;
+      try {
+        const decoded: unknown = JSON.parse(input.raw_payload!);
+        if (decoded !== null && typeof decoded === "object" && !Array.isArray(decoded))
+          signedEvent = decoded as Record<string, unknown>;
+      } catch {
+        // Return the same bounded identity error without leaking the payload.
+      }
+      if (!signedEvent ||
+          signedEvent.event_id !== input.event_id ||
+          signedEvent.source_id !== input.source_id ||
+          signedEvent.event_type !== input.event_type ||
+          signedEvent.actor_type !== input.actor_type ||
+          signedEvent.origin_component_id !== input.origin_component_id ||
+          signedEvent.now_ms !== input.now_ms) {
+        return {
+          ok: false,
+          error: {
+            code: "signed_event_identity_mismatch",
+            message: "Signed payload must match the asserted canonical event identity.",
+            fix: "Sign the JSON envelope with matching event_id, source_id, event_type, actor_type, origin_component_id and now_ms."
           },
         };
       }
@@ -124,6 +182,18 @@ register({
 
     const prior = eventReceipts.get(input.event_id);
     if (prior) {
+      if (prior.source_id !== input.source_id ||
+          prior.event_type !== input.event_type ||
+          prior.verification_mode !== input.verification_mode) {
+        return {
+          ok: false,
+          error: {
+            code: "visual_event_id_conflict",
+            message: "This process already observed that event ID with a different identity or trust mode.",
+            fix: "Use a unique canonical event ID and reconcile the prior source before retrying.",
+          },
+        };
+      }
       return { ok: true, data: { ...prior, outcome: "deduplicated" as const } };
     }
 
@@ -133,6 +203,7 @@ register({
         event_id: input.event_id,
         source_id: input.source_id,
         event_type: input.event_type,
+        verification_mode: input.verification_mode,
         received_at: new Date().toISOString(),
         outcome: "ignored_bot_loop",
         affected_components: [],
@@ -146,6 +217,7 @@ register({
         event_id: input.event_id,
         source_id: input.source_id,
         event_type: input.event_type,
+        verification_mode: input.verification_mode,
         received_at: new Date().toISOString(),
         outcome: "no_dependents",
         affected_components: [],
@@ -162,6 +234,7 @@ register({
         event_id: input.event_id,
         source_id: input.source_id,
         event_type: input.event_type,
+        verification_mode: input.verification_mode,
         received_at: new Date().toISOString(),
         outcome: "coalesced",
         affected_components: matched.map((m) => m.component_id),
@@ -179,6 +252,7 @@ register({
       event_id: input.event_id,
       source_id: input.source_id,
       event_type: input.event_type,
+      verification_mode: input.verification_mode,
       received_at: new Date().toISOString(),
       outcome: "marked_stale",
       affected_components: matched.map((m) => m.component_id),
@@ -192,7 +266,7 @@ register({
   name: "get_visual_refresh_status",
   access: "read",
   domain: "visuals",
-  description: "Return registered visual dependencies, stale indicators, and recent refresh event receipts (webhook ingress stays disabled by default).",
+  description: "Return process-local visual dependencies and recent non-durable event receipts; all state is lost on process restart and webhook ingress remains disabled.",
   batchable: false,
   schema: z.object({
     source_id: notionId().optional(),
@@ -210,6 +284,8 @@ register({
       ok: true,
       data: {
         webhook_http_ingress_enabled: false,
+        state_scope: "process_local",
+        restart_persistent: false,
         dependency_count: deps.length,
         stale_count: deps.filter((d) => d.status === "stale").length,
         dependencies: deps,
