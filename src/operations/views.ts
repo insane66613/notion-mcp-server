@@ -437,6 +437,10 @@ const DEFAULT_PAGE_SIZE = 100;
 const MAX_PAGE_SIZE = 100;
 const DEFAULT_ITEM_LIMIT = 1000;
 const MAX_ITEM_LIMIT = 1000;
+// A row quota must never permit 1000 empty provider requests.
+// Exhaustion is explicitly reported as incomplete, never as a complete query.
+const MAX_PAGE_WALK = 64;
+const MAX_NO_PROGRESS_PAGES = 4;
 
 const QueryViewParams = z.object({
   view_id: notionId("view").describe("View ID. Executes the view's stored filters/sorts server-side."),
@@ -492,16 +496,20 @@ register({
     const doHydrate = hydrate !== false;
 
     const hydrateIds = async (refs: Array<{ id: string }>) => {
-      if (!doHydrate) return refs.map((r) => ({ id: r.id }));
-      return mapWithConcurrency(refs, HYDRATE_CONCURRENCY, async (ref) => {
+      if (!doHydrate) return { rows: refs.map((r) => ({ id: r.id })), hydrationFailedCount: 0 };
+      let hydrationFailedCount = 0;
+      const rows = await mapWithConcurrency(refs, HYDRATE_CONCURRENCY, async (ref) => {
         try {
           const page = await notion.pages.retrieve({ page_id: ref.id });
           return slimPage(page, verbose ?? false, true);
         } catch {
-          // A row deleted between query and hydrate — surface the id, keep going.
+          // Any hydration failure makes the result incomplete; preserve the ID
+          // without exposing provider errors or assuming the row was deleted.
+          hydrationFailedCount += 1;
           return { id: ref.id, _hydration_failed: true };
         }
       });
+      return { rows, hydrationFailedCount };
     };
 
     const first = (await notion.views.queries.create(
@@ -546,10 +554,12 @@ register({
       const malformedFirst = validatePage(first, true);
       if (malformedFirst) return malformedFirst;
       if (!paginate) {
-        const rows = await hydrateIds(first.results);
+        const { rows, hydrationFailedCount } = await hydrateIds(first.results);
         // This is a one-shot read: the query job is deleted in finally.
         // Never expose a continuation cursor that has already been invalidated.
-        const incomplete = first.request_status?.type === "incomplete";
+        const upstreamIncomplete = first.request_status?.type === "incomplete";
+        const upstreamReason = upstreamIncomplete ? first.request_status?.incomplete_reason : undefined;
+        const incomplete = upstreamIncomplete || hydrationFailedCount > 0;
         const truncated = incomplete || Boolean(first.has_more) ||
           (totalCount !== undefined && totalCount > rows.length);
         return {
@@ -561,8 +571,12 @@ register({
             continuation_available: false,
             truncated,
             ...(incomplete ? { incomplete: true } : {}),
-            ...(incomplete && first.request_status?.incomplete_reason
-              ? { incomplete_reason: first.request_status.incomplete_reason } : {}),
+            ...(upstreamReason ? { incomplete_reason: upstreamReason } : {}),
+            ...(hydrationFailedCount > 0 ? {
+              incomplete_reason: upstreamReason || "hydration_failed",
+              incomplete_reasons: [...new Set([...(upstreamReason ? [upstreamReason] : []), "hydration_failed"])],
+              hydration_failed_count: hydrationFailedCount,
+            } : {}),
           },
           ...truncatedRowWarnings(rows),
         };
@@ -573,6 +587,7 @@ register({
       const refs: Array<{ id: string }> = [];
       let page: ViewQueryPage = first;
       let pagesWalked = 1;
+      let consecutiveEmptyPages = first.results.length === 0 ? 1 : 0;
       let incomplete = first.request_status?.type === "incomplete";
       const incompleteReasons = new Set<string>();
       if (incomplete && first.request_status?.incomplete_reason)
@@ -596,9 +611,14 @@ register({
           incompleteReasons.add("missing_cursor");
           break;
         }
-        // An empty or repeated page need not advance the row count. Bound
-        // the number of provider calls independently of returned rows.
-        if (seenCursors.has(cursor) || pagesWalked >= MAX_ITEM_LIMIT) {
+        // A long run of empty pages signals no progress even with fresh cursors.
+        // Keep this distinct from the ordinary 1000-row caller limit.
+        if (consecutiveEmptyPages >= MAX_NO_PROGRESS_PAGES) {
+          incomplete = true;
+          incompleteReasons.add("no_progress");
+          break;
+        }
+        if (seenCursors.has(cursor) || pagesWalked >= MAX_PAGE_WALK) {
           incomplete = true;
           incompleteReasons.add(seenCursors.has(cursor)
             ? "repeated_cursor" : "page_walk_limit");
@@ -616,6 +636,7 @@ register({
         pagesWalked += 1;
         const malformedPage = validatePage(page);
         if (malformedPage) return malformedPage;
+        consecutiveEmptyPages = page.results.length === 0 ? consecutiveEmptyPages + 1 : 0;
         if (page.request_status?.type === "incomplete") {
           incomplete = true;
           if (page.request_status.incomplete_reason)
@@ -629,7 +650,11 @@ register({
           refs.push({ id: r.id });
         }
       }
-      const rows = await hydrateIds(refs);
+      const { rows, hydrationFailedCount } = await hydrateIds(refs);
+      if (hydrationFailedCount > 0) {
+        incomplete = true;
+        incompleteReasons.add("hydration_failed");
+      }
       const truncated =
         incomplete ||
         cutWithinPage ||
@@ -645,6 +670,7 @@ register({
           continuation_available: false,
           ...(incomplete ? { incomplete: true } : {}),
           ...(incompleteReasons.size ? { incomplete_reasons: [...incompleteReasons] } : {}),
+          ...(hydrationFailedCount > 0 ? { hydration_failed_count: hydrationFailedCount } : {}),
         },
         ...truncatedRowWarnings(rows),
       };
