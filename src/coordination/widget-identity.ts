@@ -11,6 +11,12 @@ const DOMAIN = "notionawkoy:dashboard-widget:create-intent:v1\0";
 const FIELDS = new Set(["view_id", "data_source_id", "name", "type", "filter",
   "sorts", "quick_filters", "configuration", "placement"]);
 
+// Bound both traversal work and serialized bytes before allocating a digest input.
+const MAX_INTENT_NODES = 12_000;
+const MAX_CONTAINER_ENTRIES = 2_048;
+const MAX_STRING_JSON_BYTES = 32 * 1024;
+const MAX_INTENT_JSON_BYTES = 256 * 1024;
+
 function invalid(): never { throw new Error("invalid dashboard widget identity or intent"); }
 
 function uuid(value: unknown): string {
@@ -25,8 +31,10 @@ function record(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || types.isProxy(value) || Array.isArray(value)) invalid();
   const proto = Object.getPrototypeOf(value);
   if (proto !== Object.prototype && proto !== null) invalid();
+  const keys = Reflect.ownKeys(value);
+  if (keys.length > MAX_CONTAINER_ENTRIES) invalid();
   const result: Record<string, unknown> = Object.create(null);
-  for (const key of Reflect.ownKeys(value)) {
+  for (const key of keys) {
     if (typeof key !== "string") invalid();
     const descriptor = Object.getOwnPropertyDescriptor(value, key);
     if (!descriptor?.enumerable || !("value" in descriptor)) invalid();
@@ -35,34 +43,56 @@ function record(value: unknown): Record<string, unknown> {
   return result;
 }
 
-// Emit keys directly in lexical order (JSON.stringify of a sorted object would
-// reorder integer-like keys). Reject values JSON would omit or coerce.
-function canonical(value: unknown, ancestors = new Set<object>(), depth = 0): string {
-  if (depth > 100) invalid();
+// Emit keys directly in lexical order rather than trusting JSON object
+// enumeration. Meter each component before building the canonical digest input.
+type CanonicalBudget = { nodes: number; bytes: number };
+function charge(encoded: string, budget: CanonicalBudget): string {
+  const bytes = Buffer.byteLength(encoded, "utf8");
+  if (bytes > MAX_STRING_JSON_BYTES || budget.bytes + bytes > MAX_INTENT_JSON_BYTES)
+    invalid();
+  budget.bytes += bytes;
+  return encoded;
+}
+function canonical(value: unknown, budget: CanonicalBudget = { nodes: 0, bytes: 0 },
+  ancestors = new Set<object>(), depth = 0): string {
+  if (depth > 100 || ++budget.nodes > MAX_INTENT_NODES) invalid();
   if (value === null || typeof value === "boolean" || typeof value === "string")
-    return JSON.stringify(value);
+    return charge(JSON.stringify(value), budget);
   if (typeof value === "number") {
     if (!Number.isFinite(value) || Object.is(value, -0) ||
         (Number.isInteger(value) && !Number.isSafeInteger(value))) invalid();
-    return JSON.stringify(value);
+    return charge(JSON.stringify(value), budget);
   }
   if (typeof value !== "object" || types.isProxy(value) || ancestors.has(value)) invalid();
   ancestors.add(value);
   try {
     if (Array.isArray(value)) {
-      if (Object.getPrototypeOf(value) !== Array.prototype ||
+      if (value.length > MAX_CONTAINER_ENTRIES ||
+          Object.getPrototypeOf(value) !== Array.prototype ||
           Reflect.ownKeys(value).length !== value.length + 1) invalid();
       const parts: string[] = [];
+      charge("[", budget);
       for (let i = 0; i < value.length; i++) {
+        if (i > 0) charge(",", budget);
         const d = Object.getOwnPropertyDescriptor(value, String(i));
         if (!d?.enumerable || !("value" in d)) invalid();
-        parts.push(canonical(d.value, ancestors, depth + 1));
+        parts.push(canonical(d.value, budget, ancestors, depth + 1));
       }
+      charge("]", budget);
       return "[" + parts.join(",") + "]";
     }
     const entries = record(value);
-    return "{" + Object.keys(entries).sort().map(key =>
-      JSON.stringify(key) + ":" + canonical(entries[key], ancestors, depth + 1)).join(",") + "}";
+    const keys = Object.keys(entries).sort();
+    const parts: string[] = [];
+    charge("{", budget);
+    for (const [index, key] of keys.entries()) {
+      if (index > 0) charge(",", budget);
+      const encodedKey = charge(JSON.stringify(key), budget);
+      charge(":", budget);
+      parts.push(encodedKey + ":" + canonical(entries[key], budget, ancestors, depth + 1));
+    }
+    charge("}", budget);
+    return "{" + parts.join(",") + "}";
   } finally { ancestors.delete(value); }
 }
 
@@ -87,7 +117,7 @@ export function fingerprintWidgetIntent(input: unknown): WidgetIntentIdentity {
   if (typeof intent.type !== "string" || !intent.type || intent.type === "dashboard") invalid();
   const sha256 = createHash("sha256").update(DOMAIN, "utf8").update(canonical(intent), "utf8").digest("hex");
   return Object.freeze({
-    key: Object.freeze({ dashboardId, widgetName: name }),
+    key: Object.freeze({ dashboardId, widgetName: logical }),
     fingerprint: Object.freeze({ version: VERSION, sha256 }),
   });
 }

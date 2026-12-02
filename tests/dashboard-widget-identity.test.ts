@@ -20,7 +20,7 @@ describe("canonical widget creation intent", () => {
   it("uses domain-separated v1 SHA256 and a ledger-compatible key", () => {
     const result = fingerprintWidgetIntent(base);
     const expected = '{"data_source_id":"' + compact(source) + '","name":"Open Tasks","type":"table","view_id":"' + compact(dashboard) + '"}';
-    expect(result).toEqual({ key: { dashboardId: compact(dashboard), widgetName: base.name },
+    expect(result).toEqual({ key: { dashboardId: compact(dashboard), widgetName: "open tasks" },
       fingerprint: { version: 1, sha256: createHash("sha256")
         .update("notionawkoy:dashboard-widget:create-intent:v1\0").update(expected).digest("hex") } });
     expect(Object.isFrozen(result.key)).toBe(true);
@@ -29,6 +29,37 @@ describe("canonical widget creation intent", () => {
   it("normalizes only the two UUID identity fields", () => {
     expect(fp({ ...base, view_id: compact(dashboard).toUpperCase(), data_source_id: source.toUpperCase() })).toEqual(fp(base));
   });
+  it("collides normalized logical keys while retaining exact-intent fingerprints", () => {
+    const first = fingerprintWidgetIntent({ ...base, name: "Open Tasks" });
+    const second = fingerprintWidgetIntent({ ...base, name: " OPEN\u00a0Tasks " });
+    expect(second.key).toEqual(first.key);
+    expect(second.key.widgetName).toBe("open tasks");
+    expect(second.fingerprint).not.toEqual(first.fingerprint);
+  });
+  it("accepts the per-string JSON-byte boundary and rejects one byte beyond", () => {
+    expect(() => fp({ ...base, configuration: { value: "x".repeat(32 * 1024 - 2) } })).not.toThrow();
+    expect(() => fp({ ...base, configuration: { value: "x".repeat(32 * 1024 - 1) } })).toThrow();
+  });
+  it("bounds container element count before expanding large arrays or objects", () => {
+    expect(() => fp({ ...base, configuration: Array(2048).fill(null) })).not.toThrow();
+    expect(() => fp({ ...base, configuration: Array(2049).fill(null) })).toThrow();
+    const safe = Object.fromEntries(Array.from({ length: 2048 }, (_, i) => ["k" + i, null]));
+    expect(() => fp({ ...base, configuration: safe })).not.toThrow();
+    const excess = { ...safe, overflow: 1 };
+    expect(() => fp({ ...base, configuration: excess })).toThrow();
+  });
+  it("bounds cumulative serialized bytes, including broad but individually valid strings", () => {
+    const part = "x".repeat(31_000);
+    expect(() => fp({ ...base, configuration: Array(8).fill(part) })).not.toThrow();
+    expect(() => fp({ ...base, configuration: Array(9).fill(part) })).toThrow();
+  });
+  it("bounds total value nodes even when each container remains under the element limit", () => {
+    const within = Array.from({ length: 5 }, () => Array(2000).fill(null));
+    const beyond = Array.from({ length: 7 }, () => Array(2000).fill(null));
+    expect(() => fp({ ...base, configuration: within })).not.toThrow();
+    expect(() => fp({ ...base, configuration: beyond })).toThrow();
+  });
+
   it("recursively ignores benign insertion order", () => {
     expect(fp({ ...full, configuration: { properties: [{ visible: true, property_id: "status" }], type: "table" },
       filter: { status: { equals: "Open" }, property: "status" } })).toEqual(fp(full));
