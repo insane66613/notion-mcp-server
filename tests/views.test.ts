@@ -267,7 +267,7 @@ describe("query_view", () => {
     expect(notionStub.views.queries.delete).toHaveBeenCalledTimes(1);
   });
 
-  it("bounds distinct-cursor empty responses at 1000 pages", async () => {
+  it("bounds distinct-cursor empty responses after four no-progress pages", async () => {
     notionStub.views.queries.create.mockResolvedValue({
       id: "q-unique", results: [], has_more: true, next_cursor: "c0",
     });
@@ -280,10 +280,10 @@ describe("query_view", () => {
     });
     expect(result).toMatchObject({ ok: true, data: {
       truncated: true, incomplete: true,
-      incomplete_reasons: ["page_walk_limit"],
-      pages_walked: 1000, continuation_available: false,
+      incomplete_reasons: ["no_progress"],
+      pages_walked: 4, continuation_available: false,
     } });
-    expect(notionStub.views.queries.results).toHaveBeenCalledTimes(999);
+    expect(notionStub.views.queries.results).toHaveBeenCalledTimes(3);
     expect(notionStub.views.queries.delete).toHaveBeenCalledTimes(1);
   });
 
@@ -367,7 +367,7 @@ describe("query_view", () => {
     expect(notionStub.views.queries.delete).toHaveBeenCalledTimes(1);
   });
 
-  it("bounds a stream of distinct cursors with no rows", async () => {
+  it("quarantines an empty stream after four provider pages", async () => {
     notionStub.views.queries.create.mockResolvedValue({
       id: "q-empty", results: [], has_more: true, next_cursor: "c0",
     });
@@ -380,10 +380,94 @@ describe("query_view", () => {
     });
     expect(response).toMatchObject({ ok: true, data: {
       results: [], truncated: true, incomplete: true,
-      incomplete_reasons: ["page_walk_limit"], pages_walked: 1000,
+      incomplete_reasons: ["no_progress"], pages_walked: 4,
       continuation_available: false,
     } });
-    expect(notionStub.views.queries.results).toHaveBeenCalledTimes(999);
+    expect(notionStub.views.queries.results).toHaveBeenCalledTimes(3);
+    expect(notionStub.views.queries.delete).toHaveBeenCalledTimes(1);
+  });
+
+  it("caps advancing one-row pages independently of the row quota", async () => {
+    notionStub.views.queries.create.mockResolvedValue({
+      id: "q-page-cap", results: [{ id: "r0" }],
+      has_more: true, next_cursor: "c1",
+    });
+    let next = 1;
+    notionStub.views.queries.results.mockImplementation(async () => {
+      const n = next++;
+      return {
+        id: "q-page-cap", results: [{ id: `r${n}` }],
+        has_more: true, next_cursor: `c${n + 1}`,
+      };
+    });
+    const res = await dispatch("query_view", {
+      view_id: "v-1", paginate: true, page_size: 1,
+      page_limit: 1000, hydrate: false,
+    });
+    expect(res).toMatchObject({ ok: true, data: {
+      truncated: true, incomplete: true,
+      incomplete_reasons: ["page_walk_limit"],
+      pages_walked: 64, continuation_available: false,
+    } });
+    expect((res as { data: { results: unknown[] } }).data.results).toHaveLength(64);
+    expect(notionStub.views.queries.results).toHaveBeenCalledTimes(63);
+    expect(notionStub.views.queries.delete).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves complete 1000-row pagination over 20 populated pages", async () => {
+    notionStub.views.queries.create.mockResolvedValue({
+      id: "q-rows", total_count: 1000,
+      results: Array.from({ length: 50 }, (_, n) => ({ id: `r${n}` })),
+      has_more: true, next_cursor: "c1",
+    });
+    let pageNumber = 1;
+    notionStub.views.queries.results.mockImplementation(async () => {
+      const n = pageNumber++;
+      return {
+        id: "q-rows",
+        results: Array.from({ length: 50 }, (_, i) => ({ id: `r${n * 50 + i}` })),
+        has_more: n < 19, next_cursor: n < 19 ? `c${n + 1}` : null,
+      };
+    });
+    const result = await dispatch("query_view", {
+      view_id: "v-1", paginate: true, page_size: 50,
+      page_limit: 1000, hydrate: false,
+    });
+    expect(result).toMatchObject({ ok: true, data: {
+      truncated: false, pages_walked: 20,
+      continuation_available: false, total_count: 1000,
+    } });
+    expect((result as { data: { results: unknown[] } }).data.results).toHaveLength(1000);
+    expect((result as { data: object }).data).not.toHaveProperty("incomplete");
+    expect(notionStub.views.queries.results).toHaveBeenCalledTimes(19);
+    expect(notionStub.views.queries.delete).toHaveBeenCalledTimes(1);
+  });
+
+  it("allows intermittent empty pages without a false no-progress hold", async () => {
+    notionStub.views.queries.create.mockResolvedValue({
+      id: "q-intermittent", results: [], has_more: true, next_cursor: "c1",
+    });
+    const batches = [
+      { results: [], has_more: true },
+      { results: [{ id: "r1" }], has_more: true },
+      { results: [], has_more: true },
+      { results: [], has_more: true },
+      { results: [{ id: "r2" }], has_more: false },
+    ];
+    let index = 0;
+    notionStub.views.queries.results.mockImplementation(async () => {
+      const n = index++;
+      return { id: "q-intermittent", ...batches[n], next_cursor: `c${n + 2}` };
+    });
+    const res = await dispatch("query_view", {
+      view_id: "v-1", paginate: true, hydrate: false,
+    });
+    expect(res).toMatchObject({ ok: true, data: {
+      results: [{ id: "r1" }, { id: "r2" }],
+      truncated: false, pages_walked: 6,
+    } });
+    expect((res as { data: object }).data).not.toHaveProperty("incomplete");
+    expect(notionStub.views.queries.results).toHaveBeenCalledTimes(5);
     expect(notionStub.views.queries.delete).toHaveBeenCalledTimes(1);
   });
 

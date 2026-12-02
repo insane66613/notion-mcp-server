@@ -437,6 +437,10 @@ const DEFAULT_PAGE_SIZE = 100;
 const MAX_PAGE_SIZE = 100;
 const DEFAULT_ITEM_LIMIT = 1000;
 const MAX_ITEM_LIMIT = 1000;
+// A row quota must never permit 1000 empty provider requests.
+// Exhaustion is explicitly reported as incomplete, never as a complete query.
+const MAX_PAGE_WALK = 64;
+const MAX_NO_PROGRESS_PAGES = 4;
 
 const QueryViewParams = z.object({
   view_id: notionId("view").describe("View ID. Executes the view's stored filters/sorts server-side."),
@@ -583,6 +587,7 @@ register({
       const refs: Array<{ id: string }> = [];
       let page: ViewQueryPage = first;
       let pagesWalked = 1;
+      let consecutiveEmptyPages = first.results.length === 0 ? 1 : 0;
       let incomplete = first.request_status?.type === "incomplete";
       const incompleteReasons = new Set<string>();
       if (incomplete && first.request_status?.incomplete_reason)
@@ -606,9 +611,14 @@ register({
           incompleteReasons.add("missing_cursor");
           break;
         }
-        // An empty or repeated page need not advance the row count. Bound
-        // the number of provider calls independently of returned rows.
-        if (seenCursors.has(cursor) || pagesWalked >= MAX_ITEM_LIMIT) {
+        // A long run of empty pages signals no progress even with fresh cursors.
+        // Keep this distinct from the ordinary 1000-row caller limit.
+        if (consecutiveEmptyPages >= MAX_NO_PROGRESS_PAGES) {
+          incomplete = true;
+          incompleteReasons.add("no_progress");
+          break;
+        }
+        if (seenCursors.has(cursor) || pagesWalked >= MAX_PAGE_WALK) {
           incomplete = true;
           incompleteReasons.add(seenCursors.has(cursor)
             ? "repeated_cursor" : "page_walk_limit");
@@ -626,6 +636,7 @@ register({
         pagesWalked += 1;
         const malformedPage = validatePage(page);
         if (malformedPage) return malformedPage;
+        consecutiveEmptyPages = page.results.length === 0 ? consecutiveEmptyPages + 1 : 0;
         if (page.request_status?.type === "incomplete") {
           incomplete = true;
           if (page.request_status.incomplete_reason)
