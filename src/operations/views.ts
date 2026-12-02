@@ -410,7 +410,9 @@ register({
     const validatePage = (page: ViewQueryPage, isFirst = false): OperationResult<unknown> | null => {
       if ((isFirst && !validQueryId) ||
           !Array.isArray(page?.results) || typeof page.has_more !== "boolean" ||
-          page.results.some((row) => !row || typeof row.id !== "string" || !row.id)) {
+          page.results.some((row) => !row || typeof row.id !== "string" || row.id.trim().length === 0) ||
+          (page.total_count !== undefined &&
+            (!Number.isSafeInteger(page.total_count) || page.total_count < 0))) {
         return { ok: false, error: {
           code: "view_query_response_incomplete",
           message: "Notion returned a view-query page without valid results or has_more metadata.",
@@ -424,11 +426,15 @@ register({
       const malformedFirst = validatePage(first, true);
       if (malformedFirst) return malformedFirst;
       if (!paginate) {
-        const rows = await hydrateIds(first.results);
+        // Providers can exceed the requested page size. Never hydrate or return
+        // excess rows, and do not misrepresent the bounded result as complete.
+        const cappedRefs = first.results.slice(0, pageSize);
+        const providerOversupplied = first.results.length > pageSize;
+        const rows = await hydrateIds(cappedRefs);
         // This is a one-shot read: the query job is deleted in finally.
         // Never expose a continuation cursor that has already been invalidated.
         const incomplete = first.request_status?.type === "incomplete";
-        const truncated = incomplete || Boolean(first.has_more) ||
+        const truncated = incomplete || Boolean(first.has_more) || providerOversupplied ||
           (totalCount !== undefined && totalCount > rows.length);
         return {
           ok: true,
