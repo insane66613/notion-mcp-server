@@ -137,6 +137,83 @@ describe("list_views", () => {
 // ────────────────────────────────────────────────────────────────────────
 
 describe("query_view", () => {
+  describe.each([false, true])("hydration completeness (paginate=%s)", (paginate) => {
+    const cases = [
+      { label: "401 authentication failure", status: 401, code: "unauthorized", mixed: false },
+      { label: "403 authorization failure", status: 403, code: "restricted_resource", mixed: false },
+      { label: "429 rate limit", status: 429, code: "rate_limited", mixed: false },
+      { label: "mixed success and deleted row", status: 404, code: "object_not_found", mixed: true },
+      { label: "all rows succeed", status: 0, code: "", mixed: false },
+    ];
+
+    it.each(cases)("$label", async ({ status, code, mixed }) => {
+      const refs = [{ id: "p-1" }, { id: "p-2" }];
+      notionStub.views.queries.create.mockResolvedValue({
+        id: "q-hydration", total_count: 2,
+        results: paginate ? refs.slice(0, 1) : refs,
+        has_more: paginate, next_cursor: paginate ? "c1" : null,
+      });
+      notionStub.views.queries.results.mockResolvedValue({
+        id: "q-hydration", results: refs.slice(1), has_more: false, next_cursor: null,
+      });
+      const sensitive = "synthetic-sensitive-provider-detail";
+      notionStub.pages.retrieve.mockImplementation(async ({ page_id }) => {
+        if (status && (!mixed || page_id === "p-2")) {
+          throw Object.assign(new Error(sensitive), { status, code });
+        }
+        return {
+          object: "page", id: page_id,
+          properties: { Name: { type: "title", title: [{ plain_text: `T-${page_id}` }] } },
+          url: `https://n/${page_id}`, parent: { type: "database_id", database_id: "db" },
+        };
+      });
+      const res = (await dispatch("query_view", {
+        view_id: "v-1", paginate,
+      })) as { ok: boolean; data: any };
+      expect(res.ok).toBe(true);
+      expect(res.data.total_count).toBe(2);
+      expect(res.data.results.map((row: { id: string }) => row.id)).toEqual(["p-1", "p-2"]);
+      expect(res.data.continuation_available).toBe(false);
+      expect(notionStub.pages.retrieve).toHaveBeenCalledTimes(2);
+      expect(notionStub.views.queries.results).toHaveBeenCalledTimes(paginate ? 1 : 0);
+      expect(notionStub.views.queries.delete).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(res)).not.toContain(sensitive);
+      if (status) {
+        expect(res.data).toMatchObject({
+          incomplete: true, truncated: true, hydration_failed_count: mixed ? 1 : 2,
+          ...(paginate ? { incomplete_reasons: ["hydration_failed"] }
+            : { incomplete_reason: "hydration_failed", incomplete_reasons: ["hydration_failed"] }),
+        });
+        expect(res.data.results[1]).toEqual({ id: "p-2", _hydration_failed: true });
+        if (mixed) expect(res.data.results[0]).toMatchObject({ id: "p-1", title: "T-p-1" });
+        else expect(res.data.results[0]).toEqual({ id: "p-1", _hydration_failed: true });
+      } else {
+        expect(res.data.truncated).toBe(false);
+        expect(res.data).not.toHaveProperty("incomplete");
+        expect(res.data).not.toHaveProperty("incomplete_reason");
+        expect(res.data).not.toHaveProperty("incomplete_reasons");
+        expect(res.data).not.toHaveProperty("hydration_failed_count");
+        expect(res.data.results[0]).toMatchObject({ id: "p-1", title: "T-p-1" });
+        expect(res.data.results[1]).toMatchObject({ id: "p-2", title: "T-p-2" });
+      }
+    });
+
+    it("preserves upstream incompleteness alongside hydration failure", async () => {
+      notionStub.views.queries.create.mockResolvedValue({
+        id: "q-hydration-upstream", results: [{ id: "p-1" }], has_more: false,
+        request_status: { type: "incomplete", incomplete_reason: "provider_timeout" },
+      });
+      notionStub.pages.retrieve.mockRejectedValue(new Error("synthetic failure"));
+      const res = await dispatch("query_view", { view_id: "v-1", paginate });
+      expect(res).toMatchObject({ ok: true, data: {
+        results: [{ id: "p-1", _hydration_failed: true }],
+        incomplete: true, truncated: true, hydration_failed_count: 1,
+        incomplete_reasons: ["provider_timeout", "hydration_failed"],
+        ...(!paginate ? { incomplete_reason: "provider_timeout" } : {}),
+      } });
+    });
+  });
+
   it.each(["initial", "later"])(
     "marks %s missing or whitespace cursor as incomplete",
     async (stage) => {
