@@ -11,7 +11,7 @@ vi.mock("node-fetch", () => ({ default: fetchStub }));
 
 import { initOperations } from "../src/operations/index.js";
 import { dispatch } from "../src/dispatch/index.js";
-import { getClient } from "../src/services/notion.js";
+import { getClient, withSingleAttemptNotionWrite } from "../src/services/notion.js";
 import { withCallContext } from "../src/services/call-context.js";
 import { rateLimiter } from "../src/dispatch/rate-limit.js";
 
@@ -196,6 +196,17 @@ describe("dispatch over the real SDK — retries", () => {
   });
 
   describe("writes", () => {
+    it("single-attempt transport suppresses HTTP 429 replay for a write", async () => {
+      const http = script(notionError(429, "rate_limited", { headers: NOW }), ok());
+      const notion = await getClient();
+      await expect(withCallContext("write", () =>
+        withSingleAttemptNotionWrite(() => notion.blocks.delete({ block_id: BLOCK }))
+      )).rejects.toThrow();
+      // Ordinary write retries may be safe for other operations, but a
+      // CALL_STARTED guarded CREATE cannot be retransmitted automatically.
+      expect(http.methods).toEqual(["DELETE"]);
+    });
+
     it.each([
       [500, "internal_server_error"],
       [503, "service_unavailable"],
