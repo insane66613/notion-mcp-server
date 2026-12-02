@@ -414,6 +414,32 @@ describe("query_view", () => {
     expect(notionStub.views.queries.delete).toHaveBeenCalledTimes(1);
   });
 
+  it("accepts exactly 64 terminal populated pages without false truncation", async () => {
+    notionStub.views.queries.create.mockResolvedValue({
+      id: "q-64-complete", results: [{ id: "r0" }],
+      has_more: true, next_cursor: "c1",
+    });
+    let next = 1;
+    notionStub.views.queries.results.mockImplementation(async () => {
+      const n = next++;
+      return {
+        id: "q-64-complete", results: [{ id: `r${n}` }],
+        has_more: n < 63, next_cursor: n < 63 ? `c${n + 1}` : null,
+      };
+    });
+    const res = await dispatch("query_view", {
+      view_id: "v-1", paginate: true, page_size: 1,
+      page_limit: 1000, hydrate: false,
+    });
+    expect(res).toMatchObject({ ok: true, data: {
+      truncated: false, pages_walked: 64, continuation_available: false,
+    } });
+    expect((res as { data: { results: unknown[] } }).data.results).toHaveLength(64);
+    expect((res as { data: object }).data).not.toHaveProperty("incomplete");
+    expect(notionStub.views.queries.results).toHaveBeenCalledTimes(63);
+    expect(notionStub.views.queries.delete).toHaveBeenCalledTimes(1);
+  });
+
   it("preserves complete 1000-row pagination over 20 populated pages", async () => {
     notionStub.views.queries.create.mockResolvedValue({
       id: "q-rows", total_count: 1000,
