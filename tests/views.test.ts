@@ -257,6 +257,46 @@ describe("query_view", () => {
     });
   });
 
+  it.each([-1, 1.5, "3", NaN])(
+    "rejects invalid total_count metadata (%j) without treating rows as complete",
+    async (invalid) => {
+      notionStub.views.queries.create.mockResolvedValue({
+        id: "q-invalid-count", results: [{ id: "p-1" }],
+        has_more: false, total_count: invalid,
+      });
+      const res = await dispatch("query_view", { view_id: "v-1", hydrate: false });
+      expect(res).toMatchObject({ ok: false, error: { code: "view_query_response_incomplete" } });
+      expect(notionStub.views.queries.delete).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it("rejects whitespace-only row IDs before hydration", async () => {
+    notionStub.views.queries.create.mockResolvedValue({
+      id: "q-blank-row", results: [{ id: "  " }], has_more: false,
+    });
+    const res = await dispatch("query_view", { view_id: "v-1" });
+    expect(res).toMatchObject({ ok: false, error: { code: "view_query_response_incomplete" } });
+    expect(notionStub.pages.retrieve).not.toHaveBeenCalled();
+    expect(notionStub.views.queries.delete).toHaveBeenCalledTimes(1);
+  });
+
+  it("caps oversupplied one-shot results without hydrating excess rows", async () => {
+    notionStub.views.queries.create.mockResolvedValue({
+      id: "q-oversupply", results: [{ id: "p-1" }, { id: "p-2" }, { id: "p-3" }],
+      has_more: false,
+    });
+    const res = (await dispatch("query_view", {
+      view_id: "v-1", page_size: 2, hydrate: false,
+    })) as { ok: boolean; data: any };
+    expect(res.ok).toBe(true);
+    expect(res.data).toMatchObject({
+      results: [{ id: "p-1" }, { id: "p-2" }],
+      truncated: true, continuation_available: false,
+    });
+    expect(notionStub.pages.retrieve).not.toHaveBeenCalled();
+    expect(notionStub.views.queries.delete).toHaveBeenCalledTimes(1);
+  });
+
   it("creates a query and hydrates first-page ids to rows", async () => {
     notionStub.views.queries.create.mockImplementation(async (args) => {
       calls.push({ method: "views.queries.create", args });
