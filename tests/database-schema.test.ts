@@ -53,6 +53,20 @@ describe("relation database property schema", () => {
     }).relation).toEqual({ data_source_id: "ds-target", single_property: {} });
   });
 
+  it("rejects reciprocal dual_property when its directionality type is absent", () => {
+    for (const dual_property of [{}, { synced_property_name: "Backlinks" }]) {
+      const result = RELATION_DB_PROPERTY_SCHEMA.safeParse({
+        type: "relation",
+        relation: { data_source_id: "ds-target", dual_property },
+      });
+      expect(result.success).toBe(false);
+    }
+    // Keep the existing one-way omission contract unchanged.
+    expect(RELATION_DB_PROPERTY_SCHEMA.parse({
+      type: "relation", relation: { data_source_id: "ds-target" }
+    }).relation).toEqual({ data_source_id: "ds-target", single_property: {} });
+  });
+
   it("accepts dual_property reciprocal relations and rejects conflicting markers", () => {
     const dual = {
       type: "relation" as const,

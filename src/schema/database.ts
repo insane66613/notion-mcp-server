@@ -193,6 +193,13 @@ const RELATION_CONFIG_INNER = z
         message: "Pass either single_property or dual_property, not both.",
       });
     }
+    if (rel.dual_property !== undefined && rel.type !== "dual_property") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["type"],
+        message: "dual_property requires explicit type='dual_property'.",
+      });
+    }
     if (rel.type === "single_property" && rel.dual_property !== undefined) {
       ctx.addIssue({
         code: "custom",
