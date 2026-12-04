@@ -301,21 +301,24 @@ export const BLOCK_INPUT_SCHEMA = z
       equation: EQUATION_BLOCK_REQUEST_SCHEMA,
     };
     const schema = typed[block.type];
-    if (!schema) return;
-    // A cyclic or excessively deep native tree must fail before z.lazy
-    // recursively parses it. Ordinary existing block types are unchanged.
-    const stack: Array<{ value: unknown; depth: number }> = [
+    // Protect new recursive paragraphs/callouts and typed native containers.
+    // Preserve legacy list-item overflow: the writer chunks those children.
+    if (!schema && block.type !== "paragraph" && block.type !== "callout") return;
+    // The guard runs before any typed z.lazy parsing.
+    const stack: Array<{ value: unknown; depth: number; leave?: boolean }> = [
       { value: block, depth: 0 },
     ];
-    const seen = new WeakSet<object>();
+    const ancestors = new WeakSet<object>();
     while (stack.length) {
-      const { value, depth } = stack.pop()!;
+      const { value, depth, leave } = stack.pop()!;
       if (!value || typeof value !== "object") continue;
-      if (seen.has(value)) {
+      if (leave) { ancestors.delete(value); continue; }
+      if (ancestors.has(value)) {
         ctx.addIssue({ code: "custom", message: "Cyclic native block children are unsupported." });
         return;
       }
-      seen.add(value);
+      ancestors.add(value);
+      stack.push({ value, depth, leave: true });
       if (depth > 12) {
         ctx.addIssue({ code: "custom", message: "Native block nesting exceeds the 12-level validation bound." });
         return;
@@ -332,6 +335,7 @@ export const BLOCK_INPUT_SCHEMA = z
       }
       for (const child of children) stack.push({ value: child, depth: depth + 1 });
     }
+    if (!schema) return;
     // The current writer cannot defer a required tab/column-list child when
     // it has grandchildren with deeper children: it would send an empty
     // native container on the first request. Refuse before any API mutation.

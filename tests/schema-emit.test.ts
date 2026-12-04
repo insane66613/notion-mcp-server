@@ -197,6 +197,41 @@ describe("active block input validation", () => {
     ]) expect(BLOCK_INPUT_SCHEMA.safeParse(block).success).toBe(true);
   });
 
+  it("enforces depth limits on recursive paragraph and callout roots", () => {
+    for (const type of ["paragraph", "callout"] as const) {
+      const chain = (count: number) => {
+        let block: any = { type, [type]: { rich_text: [] } };
+        for (let n = 0; n < count; n++)
+          block = { type, [type]: { rich_text: [], children: [block] } };
+        return block;
+      };
+      expect(BLOCK_INPUT_SCHEMA.safeParse(chain(12)).success).toBe(true);
+      expect(BLOCK_INPUT_SCHEMA.safeParse(chain(13)).success).toBe(false);
+    }
+  });
+
+  it("rejects programmatic cycles without confusing repeated siblings with cycles", () => {
+    for (const type of ["paragraph", "callout"] as const) {
+      const node: any = { type, [type]: { rich_text: [], children: [] } };
+      node[type].children.push(node);
+      expect(BLOCK_INPUT_SCHEMA.safeParse(node).success).toBe(false);
+      const nested: any = { type, [type]: { rich_text: [], children: [] } };
+      nested[type].children.push(node);
+      expect(BLOCK_INPUT_SCHEMA.safeParse(nested).success).toBe(false);
+      const shared = { type: "paragraph", paragraph: { rich_text: [] } };
+      expect(BLOCK_INPUT_SCHEMA.safeParse({
+        type, [type]: { rich_text: [], children: [shared, shared] }
+      }).success).toBe(true);
+    }
+  });
+
+  it("keeps legacy list-item overflow available for chunked writes", () => {
+    const legacy = { type: "bulleted_list_item",
+      bulleted_list_item: { rich_text: [], children: Array.from({ length: 150 }, () =>
+        ({ type: "paragraph", paragraph: { rich_text: [] } })) } };
+    expect(BLOCK_INPUT_SCHEMA.safeParse(legacy).success).toBe(true);
+  });
+
   it("permits file_upload icons on callout blocks", () => {
     const parsed = TEXT_BLOCK_REQUEST_SCHEMA.safeParse({
       type: "callout",
