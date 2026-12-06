@@ -215,9 +215,113 @@ function registerOperationTool(server: McpServer, access: OperationAccess): void
   );
 }
 
+
+const ConnectorAttachment = z.strictObject({
+  download_url: z.string(),
+  file_id: z.string().min(1),
+  mime_type: z.string().optional(),
+  file_name: z.string().optional(),
+});
+
+export function trustedConnectorAttachmentUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    const host = url.hostname.toLowerCase();
+    return url.protocol === "https:" && !url.username && !url.password && !url.port &&
+      (host === "oaiusercontent.com" || host.endsWith(".oaiusercontent.com") ||
+       host === "chatgpt.com" || host.endsWith(".chatgpt.com") ||
+       /^oaisdmntpr[a-z0-9]{2,14}\.blob\.core\.windows\.net$/.test(host));
+  } catch {
+    return false;
+  }
+}
+
+export function redactConnectorResult(result: CallToolResult | InputRequiredResult, source: string) {
+  const url = new URL(source);
+  // Remove the complete signed source and credential values from every output
+  // string, including textual JSON. Never reuse the signed URL as a diagnostic.
+  const query = Array.from(url.searchParams.values()).filter((part) => part.length >= 8);
+  const candidates = [source, url.href, url.search, ...query, ...query.map(encodeURIComponent)]
+    .filter(Boolean).sort((a, b) => b.length - a.length);
+  const scrub = (property: unknown): unknown => {
+    if (typeof property === "string") {
+      let text = property;
+      for (const secret of candidates) text = text.replaceAll(secret, "[redacted signed source]");
+      return text;
+    }
+    if (Array.isArray(property)) return property.map(scrub);
+    if (property && typeof property === "object") {
+      return Object.fromEntries(Object.entries(property).map(([key, value]) => [key, scrub(value)]));
+    }
+    return property;
+  };
+  return scrub(result) as typeof result;
+}
+
+function connectorEnvelope(result: CallToolResult | InputRequiredResult, source?: string) {
+  if (isInputRequiredResult(result)) return source ? redactConnectorResult(result, source) : result;
+  const first = result.content[0];
+  if (first?.type === "text") {
+    try {
+      const value: unknown = JSON.parse(first.text);
+      if (value && typeof value === "object" && !Array.isArray(value) && "ok" in value) {
+        const envelope = { ...result, structuredContent: value as Record<string, unknown> };
+        if (!source) return envelope;
+        const sanitized = redactConnectorResult(envelope, source);
+        return { ...sanitized, content: [{ type: "text" as const, text: JSON.stringify(sanitized.structuredContent) }] };
+      }
+    } catch {
+      // Never fall back to raw source-bearing diagnostic text.
+    }
+  }
+  const error = { ok: false, error: { code: "connector_unverified_response", message: "Attachment result could not be verified. Check Notion before retrying." } };
+  return { ...errorContent(error), structuredContent: error };
+}
+
+function registerConnectorFileTool(server: McpServer): void {
+  if (!isOperationAllowed("upload_file")) return;
+  server.registerTool("notion_upload_file", {
+    title: "Upload File to Notion",
+    description: "Upload a user-selected ChatGPT attachment; use notion_write upload_file for other source types.",
+    inputSchema: z.strictObject({
+      file: ConnectorAttachment,
+      mode: z.enum(["single", "multi"]).optional(),
+      page_id: z.string().optional(),
+      filename: z.string().optional(),
+      content_type: z.string().optional(),
+      caption: z.string().optional(),
+      position: z.enum(["start", "end"]).optional(),
+      after: z.string().optional(),
+    }),
+    outputSchema: z.object({ ok: z.boolean() }).passthrough(),
+    _meta: { "openai/fileParams": ["file"] },
+    annotations: { title: "Upload File to Notion", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  }, async ({ file, mode, page_id, filename, content_type, caption, position, after }, ctx) => {
+    if (!trustedConnectorAttachmentUrl(file.download_url)) {
+      return connectorEnvelope(errorContent({ ok: false, error: {
+        code: "invalid_chatgpt_file_url", message: "Select a new attachment directly from ChatGPT.",
+      } }));
+    }
+    if (!page_id && (caption !== undefined || position !== undefined || after !== undefined)) {
+      return connectorEnvelope(errorContent({ ok: false, error: { code: "invalid_attachment_placement", message: "Provide page_id with placement fields." } }));
+    }
+    const attach_to = page_id ? { block_id: page_id, caption, position, after } : undefined;
+    const mime = content_type || (file.mime_type !== "application/octet-stream" ? file.mime_type : undefined);
+    const result = await runOperation(server, ctx, "notion_upload_file", "upload_file", {
+      source: { type: "url", url: file.download_url },
+      ...(mode ? { mode } : {}),
+      ...(filename || file.file_name ? { filename: filename || file.file_name } : {}),
+      ...(mime ? { content_type: mime } : {}),
+      ...(attach_to ? { attach_to } : {}),
+    });
+    return connectorEnvelope(result, file.download_url);
+  });
+}
+
 export function registerAllTools(server: McpServer): void {
   registerOperationTool(server, "read");
   registerOperationTool(server, "write");
+  if (protectedRuntimeEnabled()) registerConnectorFileTool(server);
   if (protectedRuntimeEnabled()) {
     server.registerTool(
       "notion_idempotency_receipt",

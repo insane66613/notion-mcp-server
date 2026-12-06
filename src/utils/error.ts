@@ -156,13 +156,23 @@ function lookup(code: string): ErrorEntry {
 }
 
 export function toErrorEnvelope(error: unknown): OperationError {
+  if (error instanceof Error && error.name === "StormContainmentError") {
+    const storm = error as Error & { code: string; fix: string; path?: string };
+    return { code: storm.code, message: storm.message, fix: storm.fix, retryable: false,
+      ...(storm.path ? { path: [storm.path] } : {}) };
+  }
   if (error instanceof APIResponseError) {
     const entry = lookup(error.code);
     const body = (error as APIResponseError & { body?: unknown }).body;
+    const rateLimited = String(error.code) === NotionErrorCode.RateLimited;
+    const retryAfter = rateLimited ? new Headers(error.headers as HeadersInit | undefined).get("retry-after") : null;
     return {
       code: error.code,
+      ...(rateLimited || String(error.code) === NotionErrorCode.ValidationError ? { retryable: false } : {}),
       message: entry.message + (error.message && error.message !== entry.message ? ` (${error.message})` : ""),
       ...(entry.fix ? { fix: entry.fix } : {}),
+      ...(rateLimited ? { fix: "Stop immediate retries. Respect Notion's Retry-After before resubmitting.",
+        ...(retryAfter ? { retry_after: retryAfter } : {}) } : {}),
       ...(String(error.code) === NotionErrorCode.ValidationError && body
         ? { path: extractValidationPath(body) }
         : {}),

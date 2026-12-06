@@ -248,6 +248,15 @@ async function runBatch(
   payload: BatchPayload
 ): Promise<BatchResult | OperationResult> {
   const atomic = payload.atomic === true;
+  if (atomic && def.name === "create_page" && payload.items.some((item) =>
+    !!item && typeof item === "object" && Object.prototype.hasOwnProperty.call(item, "allow_async")
+    && (item as Record<string, unknown>).allow_async === true)) {
+    return { ok: false, error: {
+      code: "atomic_async_page_unsupported",
+      message: "Atomic create_page batches cannot include an asynchronous create that has no immediate rollback identity.",
+      fix: "Submit the asynchronous page create separately and verify the completed task before relying on the page.",
+    } };
+  }
   // Linked-database view creation also appends a page block, but the API
   // returns only a view/database identity, not the new block ID. Deleting the
   // view on rollback does not undo that page mutation. Fail before any item

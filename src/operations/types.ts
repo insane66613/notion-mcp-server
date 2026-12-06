@@ -76,6 +76,8 @@ export type OperationError = {
   message: string;
   path?: (string | number)[];
   fix?: string;
+  retryable?: boolean;
+  retry_after?: string;
 };
 
 export type BatchItemResult<T = unknown> =

@@ -140,6 +140,7 @@ const CreatePageParams = z
       ),
     markdown: z.string().optional().describe("Page body as GitHub-flavored Markdown (GFM): headings, lists, checkboxes, tables, code. With omitted markdown_version it converts locally to blocks (legacy); with an explicit version it is sent natively to Notion."),
     markdown_version: z.enum(["v1", "v2"]).optional().describe("With markdown only: opt into native Notion Markdown v2 or explicitly use v1 without local GFM conversion."),
+    allow_async: z.boolean().optional().describe("Create from native Markdown asynchronously; requires Markdown, not children or a template."),
     children: z.array(BLOCK_INPUT_SCHEMA).optional().describe("Structured Notion blocks. Mutually exclusive with markdown."),
     template: z
       .strictObject({
@@ -180,6 +181,9 @@ const CreatePageParams = z
   })
   .refine((v) => !(v.template && v.template.type !== "template_id" && v.template.template_id !== undefined), {
     message: "template.template_id is only valid when template.type is 'template_id'.",
+  })
+  .refine((v) => !(v.allow_async && (v.markdown === undefined || v.template !== undefined || v.children !== undefined)), {
+    message: "allow_async:true requires Markdown without template or children.",
   });
 
 register({
@@ -212,6 +216,7 @@ register({
   },
   rollback: async (data) => {
     if (typeof data !== "object" || data === null) return;
+    if ((data as { object?: string }).object === "async_task") return;
     const id = (data as { id?: string }).id;
     if (!id) return;
     const notion = await getClient();
@@ -276,7 +281,7 @@ register({
     // Explicit "none" is the same as omitting a template. Do not send
     // a template field alongside explicit content in that case.
     const template = params.template?.type === "none" ? undefined : params.template;
-    const children = template || params.markdown_version !== undefined
+    const children = template || params.markdown_version !== undefined || params.allow_async
       ? undefined
       : params.markdown
         ? parseMarkdownToBlocks(params.markdown)
@@ -299,9 +304,10 @@ register({
       parent: rowParent,
       properties,
       ...(inline.length ? { children: inline } : {}),
-      ...(params.markdown_version !== undefined
-        ? { markdown: params.markdown!, markdown_version: params.markdown_version }
+      ...(params.markdown_version !== undefined || params.allow_async
+        ? { markdown: params.markdown!, ...(params.markdown_version !== undefined ? { markdown_version: params.markdown_version } : {}) }
         : {}),
+      ...(params.allow_async ? { allow_async: true } : {}),
       ...(template ? { template } : {}),
       ...(params.icon !== undefined ? { icon: params.icon } : {}),
       ...(params.cover !== undefined ? { cover: params.cover } : {}),
@@ -310,6 +316,9 @@ register({
       ...filterPropertiesQuery(params.filter_properties, !params.verbose),
     };
     const response = await notion.pages.create(asSdk<CreatePageBody>(body));
+    if ((response as { object?: string }).object === "async_task") {
+      return withWarnings({ ok: true, data: response }, warnings);
+    }
     if (tail.length) {
       const failed = await appendBlockTree(notion, response.id, tail, undefined, params.notifications).then(
         () => undefined,
