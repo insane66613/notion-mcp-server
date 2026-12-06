@@ -1,0 +1,591 @@
+// @ts-nocheck
+// Incumbent NotionAwkoy 93204d5 production safety overlay; body intentionally preserved.
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
+import { promises as fs } from "node:fs";
+import { basename, dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const LEDGER_VERSION = 1;
+const DEFAULT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const DEFAULT_MAX_ENTRIES = 2048;
+const LOCK_STALE_MS = 30_000;
+const LOCK_WAIT_MS = 10_000;
+const WRITE_RETRIES = 6;
+const RETRY_BASE_MS = 40;
+const ENFORCING_LAYER = "sanity-cloud-portal:notion-awkoy:dispatch-v1";
+const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
+let mutationQueue = Promise.resolve();
+
+function sleep(ms) {
+    return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
+}
+
+function nowIso() {
+    return new Date().toISOString();
+}
+
+function positiveInteger(value, fallback) {
+    const parsed = Number(value);
+    return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function statePath() {
+    const configured = process.env.NOTION_MCP_IDEMPOTENCY_STATE_PATH?.trim();
+    if (configured) return resolve(configured);
+    return resolve(MODULE_DIR, "../../../../state/notion-idempotency-ledger.json");
+}
+
+function canonicalize(value) {
+    if (value === null || typeof value === "boolean" || typeof value === "string") return value;
+    if (typeof value === "number") {
+        if (!Number.isFinite(value)) return String(value);
+        return value;
+    }
+    if (typeof value === "bigint") return value.toString();
+    if (value instanceof Date) return value.toISOString();
+    if (Array.isArray(value)) return value.map(canonicalize);
+    if (typeof value === "object") {
+        const out = {};
+        for (const key of Object.keys(value).sort()) {
+            if (key === "idempotency_key") continue;
+            const member = value[key];
+            if (member === undefined || typeof member === "function" || typeof member === "symbol") continue;
+            out[key] = canonicalize(member);
+        }
+        return out;
+    }
+    return String(value);
+}
+
+function stableJson(value) {
+    return JSON.stringify(canonicalize(value));
+}
+
+function sha256(value) {
+    return createHash("sha256").update(value).digest("hex");
+}
+
+function requestFingerprint(operation, payload) {
+    return `sha256:${sha256(stableJson({ operation, payload }))}`;
+}
+
+function collectTargets(value, out = []) {
+    if (Array.isArray(value)) {
+        for (const member of value) collectTargets(member, out);
+        return out;
+    }
+    if (value === null || typeof value !== "object") return out;
+    for (const [key, member] of Object.entries(value)) {
+        if (key === "idempotency_key") continue;
+        if (/^(id|page_id|block_id|database_id|data_source_id|parent_id|target_id)$/i.test(key)) {
+            out.push([key, canonicalize(member)]);
+        }
+        collectTargets(member, out);
+    }
+    return out;
+}
+
+function targetFingerprint(operation, payload) {
+    const targets = collectTargets(payload);
+    return `sha256:${sha256(stableJson({ operation, targets }))}`;
+}
+
+function newLedger() {
+    return {
+        version: LEDGER_VERSION,
+        hash_salt: randomBytes(32).toString("hex"),
+        created_at: nowIso(),
+        updated_at: nowIso(),
+        entries: {},
+    };
+}
+
+function validateLedger(value) {
+    return Boolean(
+        value &&
+        typeof value === "object" &&
+        value.version === LEDGER_VERSION &&
+        typeof value.hash_salt === "string" &&
+        value.hash_salt.length >= 32 &&
+        value.entries &&
+        typeof value.entries === "object" &&
+        !Array.isArray(value.entries),
+    );
+}
+
+function keyHash(rawKey, salt) {
+    return createHmac("sha256", salt).update(rawKey).digest("hex");
+}
+
+function publicKeyHash(fullHash) {
+    return `hmac-sha256:${fullHash.slice(0, 24)}`;
+}
+
+async function readJsonCandidate(path) {
+    try {
+        const [text, stat] = await Promise.all([fs.readFile(path, "utf8"), fs.stat(path)]);
+        const value = JSON.parse(text);
+        if (!validateLedger(value)) return null;
+        return { path, value, mtimeMs: stat.mtimeMs };
+    }
+    catch (error) {
+        if (error?.code === "ENOENT") return null;
+        return null;
+    }
+}
+
+async function atomicWriteJson(path, value, options = {}) {
+    const rename = options.rename ?? fs.rename.bind(fs);
+    const delay = options.sleep ?? sleep;
+    await fs.mkdir(dirname(path), { recursive: true });
+    const tempPath = `${path}.tmp-${process.pid}-${Date.now()}-${randomUUID()}`;
+    const serialized = `${JSON.stringify(value, null, 2)}\n`;
+    const handle = await fs.open(tempPath, "wx");
+    try {
+        await handle.writeFile(serialized, "utf8");
+        await handle.sync();
+    }
+    finally {
+        await handle.close();
+    }
+    let lastError;
+    for (let attempt = 0; attempt < WRITE_RETRIES; attempt++) {
+        try {
+            await rename(tempPath, path);
+            return;
+        }
+        catch (error) {
+            lastError = error;
+            if (!["EPERM", "EACCES", "EBUSY", "EEXIST"].includes(error?.code) || attempt === WRITE_RETRIES - 1) break;
+            await delay(RETRY_BASE_MS * (attempt + 1));
+        }
+    }
+    throw Object.assign(new Error(`Unable to atomically persist idempotency ledger: ${lastError?.message ?? "unknown error"}`), {
+        code: "idempotency_persistence_failed",
+        temp_path: tempPath,
+        cause: lastError,
+    });
+}
+
+function isProcessAlive(pid) {
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    if (pid === process.pid) return true;
+    try {
+        process.kill(pid, 0);
+        return true;
+    }
+    catch (error) {
+        return error?.code === "EPERM";
+    }
+}
+
+async function acquireFileLock(path) {
+    const lockPath = `${path}.lock`;
+    await fs.mkdir(dirname(path), { recursive: true });
+    const deadline = Date.now() + LOCK_WAIT_MS;
+    while (Date.now() < deadline) {
+        try {
+            const handle = await fs.open(lockPath, "wx");
+            await handle.writeFile(JSON.stringify({ pid: process.pid, created_at: nowIso() }), "utf8");
+            return async () => {
+                try { await handle.close(); } catch {}
+                try { await fs.unlink(lockPath); } catch {}
+            };
+        }
+        catch (error) {
+            if (error?.code !== "EEXIST") throw error;
+            try {
+                const [stat, rawLock] = await Promise.all([fs.stat(lockPath), fs.readFile(lockPath, "utf8")]);
+                let ownerPid = null;
+                try { ownerPid = JSON.parse(rawLock)?.pid ?? null; } catch {}
+                const stale = Date.now() - stat.mtimeMs > LOCK_STALE_MS;
+                const ownerKnown = Number.isInteger(ownerPid) && ownerPid > 0;
+                const ownerAlive = ownerKnown && isProcessAlive(ownerPid);
+                if ((ownerKnown && !ownerAlive) || (!ownerKnown && stale)) {
+                    await fs.unlink(lockPath);
+                    continue;
+                }
+            }
+            catch (statError) {
+                if (statError?.code !== "ENOENT") throw statError;
+            }
+            await sleep(RETRY_BASE_MS);
+        }
+    }
+    throw Object.assign(new Error("Timed out waiting for the idempotency ledger lock."), {
+        code: "idempotency_lock_timeout",
+    });
+}
+
+async function loadLedgerUnlocked(path) {
+    let canonicalExists = true;
+    try { await fs.access(path); } catch { canonicalExists = false; }
+    const canonical = await readJsonCandidate(path);
+    const directory = dirname(path);
+    const prefix = `${basename(path)}.tmp-`;
+    let names = [];
+    try { names = await fs.readdir(directory); } catch (error) {
+        if (error?.code !== "ENOENT") throw error;
+    }
+    const tempCandidates = (await Promise.all(
+        names.filter((name) => name.startsWith(prefix)).map((name) => readJsonCandidate(resolve(directory, name))),
+    )).filter(Boolean);
+    const candidates = [canonical, ...tempCandidates].filter(Boolean).sort((a, b) => b.mtimeMs - a.mtimeMs);
+    if (candidates.length === 0) {
+        if (canonicalExists) {
+            throw Object.assign(new Error("The idempotency ledger exists but no valid canonical or recovery file could be parsed."), {
+                code: "idempotency_state_corrupt",
+            });
+        }
+        return newLedger();
+    }
+    const selected = candidates[0];
+    if (selected.path !== path) await atomicWriteJson(path, selected.value);
+    for (const candidate of tempCandidates) {
+        try { await fs.unlink(candidate.path); } catch {}
+    }
+    return selected.value;
+}
+
+function pruneLedger(ledger) {
+    const ttlMs = positiveInteger(process.env.NOTION_MCP_IDEMPOTENCY_TTL_MS, DEFAULT_TTL_MS);
+    const maxEntries = positiveInteger(process.env.NOTION_MCP_IDEMPOTENCY_MAX_ENTRIES, DEFAULT_MAX_ENTRIES);
+    const cutoff = Date.now() - ttlMs;
+    for (const [hash, entry] of Object.entries(ledger.entries)) {
+        if (entry.state !== "completed") continue;
+        const completedMs = Date.parse(entry.completed_at ?? entry.updated_at ?? "");
+        if (Number.isFinite(completedMs) && completedMs < cutoff) delete ledger.entries[hash];
+    }
+    const completed = Object.entries(ledger.entries)
+        .filter(([, entry]) => entry.state === "completed")
+        .sort(([, left], [, right]) => Date.parse(left.updated_at) - Date.parse(right.updated_at));
+    while (Object.keys(ledger.entries).length > maxEntries && completed.length > 0) {
+        const [hash] = completed.shift();
+        delete ledger.entries[hash];
+    }
+}
+
+async function withLedgerMutation(mutator) {
+    const run = mutationQueue.then(async () => {
+        const path = statePath();
+        const release = await acquireFileLock(path);
+        try {
+            const ledger = await loadLedgerUnlocked(path);
+            normalizeLedgerPrivacy(ledger);
+            pruneLedger(ledger);
+            const result = await mutator(ledger);
+            ledger.updated_at = nowIso();
+            await atomicWriteJson(path, ledger);
+            return result;
+        }
+        finally {
+            await release();
+        }
+    });
+    mutationQueue = run.catch(() => undefined);
+    return run;
+}
+
+const SENSITIVE_KEY = /(token|secret|authorization|cookie|password|credential|signed|content|markdown|rich_text|plain_text|caption|title|name|url|href)/i;
+const SAFE_LITERAL_STRING_KEY = /^(code|type|object|status|state|decision|operation)$/i;
+const SAFE_IDENTIFIER_KEY = /^(id|ids|page_id|block_id|database_id|data_source_id|receipt_id|replay_of)$/i;
+const SAFE_IDENTIFIER_VALUE = /^(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+function isSafeIdentifier(value) {
+    return typeof value === "string" && SAFE_IDENTIFIER_VALUE.test(value);
+}
+
+function sanitizeResult(value, key = "") {
+    if (value === null || typeof value === "boolean" || typeof value === "number") return value;
+    if (typeof value === "string") {
+        if (SENSITIVE_KEY.test(key)) return "[redacted]";
+        if (SAFE_LITERAL_STRING_KEY.test(key) || (SAFE_IDENTIFIER_KEY.test(key) && isSafeIdentifier(value))) return value;
+        return "[redacted]";
+    }
+    if (Array.isArray(value)) return value.slice(0, 200).map((member) => sanitizeResult(member, key));
+    if (typeof value === "object") {
+        const out = {};
+        for (const [memberKey, member] of Object.entries(value)) {
+            if (SENSITIVE_KEY.test(memberKey)) {
+                out[memberKey] = "[redacted]";
+                continue;
+            }
+            out[memberKey] = sanitizeResult(member, memberKey);
+        }
+        return out;
+    }
+    return "[redacted]";
+}
+
+function collectEffectIdentifiers(value, out = new Set()) {
+    if (Array.isArray(value)) {
+        for (const member of value) collectEffectIdentifiers(member, out);
+        return out;
+    }
+    if (value === null || typeof value !== "object") return out;
+    for (const [key, member] of Object.entries(value)) {
+        if (/^(id|ids|page_id|block_id|database_id|data_source_id)$/i.test(key)) {
+            const values = Array.isArray(member) ? member : [member];
+            for (const candidate of values) {
+                if (isSafeIdentifier(candidate)) out.add(candidate);
+            }
+        }
+        collectEffectIdentifiers(member, out);
+    }
+    return out;
+}
+
+function normalizeLedgerPrivacy(ledger) {
+    for (const entry of Object.values(ledger.entries ?? {})) {
+        if (Object.prototype.hasOwnProperty.call(entry, "stored_result")) {
+            entry.stored_result = sanitizeResult(entry.stored_result);
+        }
+        entry.effect_identifiers = Array.isArray(entry.effect_identifiers)
+            ? entry.effect_identifiers.filter(isSafeIdentifier).slice(0, 100)
+            : [];
+    }
+}
+
+function receiptFrom(entry, attempt) {
+    const isOriginAttempt = entry.attempts[0]?.receipt_id === attempt.receipt_id;
+    const currentAttemptWriteCount = Number.isInteger(attempt.downstream_write_count)
+        ? attempt.downstream_write_count
+        : (isOriginAttempt ? entry.downstream_write_count : 0);
+    const currentAttemptWriteAttempted = typeof attempt.downstream_write_attempted === "boolean"
+        ? attempt.downstream_write_attempted
+        : (isOriginAttempt ? entry.downstream_write_attempted : false);
+    const safeEffectIdentifiers = Array.isArray(entry.effect_identifiers)
+        ? entry.effect_identifiers.filter(isSafeIdentifier).slice(0, 100)
+        : [];
+    return {
+        receipt_id: attempt.receipt_id,
+        operation: entry.operation,
+        key_hash: publicKeyHash(entry.key_hash),
+        request_fingerprint: entry.request_fingerprint,
+        target_fingerprint: entry.target_fingerprint,
+        decision: attempt.decision,
+        enforcing_layer: ENFORCING_LAYER,
+        submitted_attempt_count: entry.submitted_attempt_count,
+        downstream_write_attempted: entry.downstream_write_attempted,
+        downstream_write_count: entry.downstream_write_count,
+        current_attempt_downstream_write_attempted: currentAttemptWriteAttempted,
+        current_attempt_downstream_write_count: currentAttemptWriteCount,
+        cumulative_downstream_write_attempted: entry.downstream_write_attempted,
+        cumulative_downstream_write_count: entry.downstream_write_count,
+        effect_identifiers: safeEffectIdentifiers,
+        replay_of: attempt.replay_of ?? null,
+        created_at: attempt.created_at,
+        updated_at: entry.updated_at,
+        durable: true,
+        operation_result_ok: entry.operation_result_ok ?? null,
+        verification_limitations: [
+            "downstream_write_count is retained for compatibility and represents cumulative key-history handler invocations, not the current attempt",
+            "current_attempt_downstream_write_count identifies handler invocations attributable to this receipt attempt",
+            "cumulative_downstream_write_count counts operation-handler invocations, including retries; it does not prove Notion server commit count",
+            "durable replay returns a sanitized stored result and may omit content-bearing fields",
+            "cross-process coordination uses a local lock file and does not coordinate separate hosts",
+            "completed entries may expire or be evicted under configured retention limits; key protection is not indefinite",
+            "downstream_write_count includes handler retries and rollback attempts and may conservatively overcount a crash between ledger reservation and invocation",
+        ],
+    };
+}
+
+function appendAttempt(entry, decision, replayOf = null) {
+    const attempt = {
+        receipt_id: randomUUID(),
+        decision,
+        replay_of: replayOf,
+        downstream_write_attempted: false,
+        downstream_write_count: 0,
+        created_at: nowIso(),
+    };
+    entry.attempts.push(attempt);
+    entry.submitted_attempt_count += 1;
+    entry.updated_at = nowIso();
+    return attempt;
+}
+
+export async function beginIdempotentRequest(operation, payload, rawKey) {
+    if (typeof rawKey !== "string" || rawKey.trim() === "") {
+        throw Object.assign(new Error("idempotency_key must be a non-empty string."), { code: "invalid_idempotency_key" });
+    }
+    return withLedgerMutation(async (ledger) => {
+        const fullKeyHash = keyHash(rawKey, ledger.hash_salt);
+        const fingerprint = requestFingerprint(operation, payload);
+        const target = targetFingerprint(operation, payload);
+        let entry = ledger.entries[fullKeyHash];
+        if (!entry) {
+            const attempt = {
+                receipt_id: randomUUID(),
+                decision: "indeterminate",
+                replay_of: null,
+                downstream_write_attempted: false,
+                downstream_write_count: 0,
+                created_at: nowIso(),
+            };
+            entry = {
+                key_hash: fullKeyHash,
+                operation,
+                request_fingerprint: fingerprint,
+                target_fingerprint: target,
+                state: "pending",
+                submitted_attempt_count: 1,
+                downstream_write_attempted: false,
+                downstream_write_count: 0,
+                effect_identifiers: [],
+                attempts: [attempt],
+                created_at: nowIso(),
+                updated_at: nowIso(),
+            };
+            ledger.entries[fullKeyHash] = entry;
+            return {
+                action: "execute",
+                context: { key_hash: fullKeyHash, receipt_id: attempt.receipt_id, request_fingerprint: fingerprint },
+                receipt: receiptFrom(entry, attempt),
+            };
+        }
+        const firstReceiptId = entry.attempts[0]?.receipt_id ?? null;
+        if (entry.operation !== operation || entry.request_fingerprint !== fingerprint || entry.target_fingerprint !== target) {
+            const attempt = appendAttempt(entry, "rejected", firstReceiptId);
+            return {
+                action: "rejected",
+                receipt: receiptFrom(entry, attempt),
+                error: {
+                    code: "idempotency_conflict",
+                    message: "The idempotency key was already bound to a different operation, target, or payload fingerprint.",
+                    fix: "Use the original payload or generate a new idempotency key.",
+                },
+            };
+        }
+        if (entry.state === "completed") {
+            const attempt = appendAttempt(entry, "deduplicated", firstReceiptId);
+            return {
+                action: "deduplicated",
+                receipt: receiptFrom(entry, attempt),
+                stored_result: sanitizeResult(entry.stored_result),
+            };
+        }
+        entry.state = "indeterminate";
+        const attempt = appendAttempt(entry, "indeterminate", firstReceiptId);
+        return {
+            action: "indeterminate",
+            receipt: receiptFrom(entry, attempt),
+            error: {
+                code: "idempotency_indeterminate",
+                message: "A prior request with this key reached a pending or indeterminate state. Automatic replay is blocked.",
+                fix: "Reconcile the authoritative Notion state, then use an explicitly authorized new key if another mutation is required.",
+            },
+        };
+    });
+}
+
+export async function markDownstreamAttempt(context) {
+    return withLedgerMutation(async (ledger) => {
+        const entry = ledger.entries[context.key_hash];
+        if (!entry || entry.request_fingerprint !== context.request_fingerprint) {
+            throw Object.assign(new Error("Idempotency context no longer matches the durable ledger."), {
+                code: "idempotency_context_mismatch",
+            });
+        }
+        if (entry.state !== "pending") {
+            throw Object.assign(new Error(`Cannot invoke the downstream handler while idempotency state is ${entry.state}.`), {
+                code: "idempotency_state_not_pending",
+            });
+        }
+        const attempt = entry.attempts.find((candidate) => candidate.receipt_id === context.receipt_id);
+        if (!attempt) throw Object.assign(new Error("The originating idempotency attempt is missing."), { code: "idempotency_attempt_missing" });
+        attempt.downstream_write_attempted = true;
+        attempt.downstream_write_count = (attempt.downstream_write_count ?? 0) + 1;
+        entry.downstream_write_attempted = true;
+        entry.downstream_write_count += 1;
+        entry.updated_at = nowIso();
+        return entry.downstream_write_count;
+    });
+}
+
+export async function completeIdempotentRequest(context, result) {
+    return withLedgerMutation(async (ledger) => {
+        const entry = ledger.entries[context.key_hash];
+        if (!entry || entry.request_fingerprint !== context.request_fingerprint) {
+            throw Object.assign(new Error("Idempotency context no longer matches the durable ledger."), {
+                code: "idempotency_context_mismatch",
+            });
+        }
+        const attempt = entry.attempts.find((candidate) => candidate.receipt_id === context.receipt_id);
+        if (!attempt) throw Object.assign(new Error("The originating idempotency attempt is missing."), { code: "idempotency_attempt_missing" });
+        attempt.decision = "accepted";
+        entry.state = "completed";
+        entry.operation_result_ok = result?.ok === true;
+        entry.stored_result = sanitizeResult(result);
+        entry.effect_identifiers = [...collectEffectIdentifiers(result)].slice(0, 100);
+        entry.completed_at = nowIso();
+        entry.updated_at = nowIso();
+        return receiptFrom(entry, attempt);
+    });
+}
+
+export function attachIdempotencyReceipt(result, receipt) {
+    return { ...(result ?? { ok: false }), idempotency_receipt: receipt };
+}
+
+export function ephemeralIndeterminateReceipt(operation, payload, reason, context = {}) {
+    return {
+        receipt_id: context.receipt_id ?? randomUUID(),
+        operation,
+        key_hash: context.key_hash ? publicKeyHash(context.key_hash) : "unavailable",
+        request_fingerprint: context.request_fingerprint ?? requestFingerprint(operation, payload),
+        target_fingerprint: targetFingerprint(operation, payload),
+        decision: "indeterminate",
+        enforcing_layer: ENFORCING_LAYER,
+        submitted_attempt_count: null,
+        downstream_write_attempted: null,
+        downstream_write_count: null,
+        current_attempt_downstream_write_attempted: null,
+        current_attempt_downstream_write_count: null,
+        cumulative_downstream_write_attempted: null,
+        cumulative_downstream_write_count: null,
+        effect_identifiers: [],
+        replay_of: null,
+        created_at: nowIso(),
+        updated_at: nowIso(),
+        durable: false,
+        operation_result_ok: null,
+        verification_limitations: [reason, "the durable receipt could not be finalized; authoritative state reconciliation is required"],
+    };
+}
+
+export function isIdempotencyInfrastructureError(error) {
+    return Boolean(
+        error &&
+        typeof error === "object" &&
+        typeof error.code === "string" &&
+        error.code.startsWith("idempotency_")
+    );
+}
+
+export async function getReceiptById(receiptId) {
+    const path = statePath();
+    const release = await acquireFileLock(path);
+    try {
+        const ledger = await loadLedgerUnlocked(path);
+        for (const entry of Object.values(ledger.entries)) {
+            const attempt = entry.attempts.find((candidate) => candidate.receipt_id === receiptId);
+            if (attempt) return { ok: true, data: { idempotency_receipt: receiptFrom(entry, attempt) } };
+        }
+        return { ok: false, error: { code: "receipt_not_found", message: "No durable idempotency receipt matched that receipt_id." } };
+    }
+    finally {
+        await release();
+    }
+}
+
+export const _internal = {
+    atomicWriteJson,
+    canonicalize,
+    collectEffectIdentifiers,
+    loadLedgerUnlocked,
+    requestFingerprint,
+    sanitizeResult,
+    statePath,
+    targetFingerprint,
+};

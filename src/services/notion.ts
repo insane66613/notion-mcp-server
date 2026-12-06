@@ -1,3 +1,5 @@
+import { guardedFetch } from "../dispatch/protected-storm.js";
+import { protectedRuntimeEnabled } from "../dispatch/protected-runtime.js";
 import { Client } from "../utils/notion-sdk-runtime.js";
 import nodeFetch from "node-fetch";
 import type { RequestInfo, RequestInit, Response } from "node-fetch";
@@ -78,7 +80,9 @@ export function proxyAwareFetch(
 // A 2xx answer to anything but a GET marks the call as having written, so a
 // write that fails after it can say part of it was already applied.
 const sdkFetch: SupportedFetch = async (url, init) => {
-  const res = await proxyAwareFetch(url, init);
+  const res: Response = protectedRuntimeEnabled()
+    ? await guardedFetch(url, init, proxyAwareFetch, () => rateLimiter.acquire())
+    : await proxyAwareFetch(url, init);
   if (res.ok && (init?.method ?? "GET").toUpperCase() !== "GET") markWrite();
   return {
     ok: res.ok,
@@ -106,6 +110,7 @@ class PacedClient extends Client {
     args: Parameters<Client["request"]>[0]
   ): Promise<ResponseBody> {
     const retry = requestRetryOpts(args.method, currentCall());
+    if (protectedRuntimeEnabled() && args.method.toUpperCase() !== "GET") retry.attempts = 1;
     // A linked database creates both a page block and a view. The SDK's
     // overload retry policy is not proof that this compound write did not run.
     // Preserve the original 529 for native reconciliation; do not repeat it.
@@ -116,7 +121,7 @@ class PacedClient extends Client {
         && (shouldRetry?.(error) ?? false);
     }
     return withRetry(async () => {
-      await rateLimiter.acquire();
+      if (!protectedRuntimeEnabled()) await rateLimiter.acquire();
       return super.request<ResponseBody>(args);
     }, retry);
   }

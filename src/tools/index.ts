@@ -16,6 +16,8 @@ import {
   enabledOperations,
 } from "../operations/access.js";
 import { dispatch } from "../dispatch/index.js";
+import { getReceiptById } from "../dispatch/idempotency.js";
+import { protectedRuntimeEnabled } from "../dispatch/protected-runtime.js";
 import { emitJsonSchema } from "../schema/emit.js";
 import { registerAllPrompts } from "../prompts/index.js";
 import { confirmDestructiveCall } from "./confirm.js";
@@ -216,6 +218,21 @@ function registerOperationTool(server: McpServer, access: OperationAccess): void
 export function registerAllTools(server: McpServer): void {
   registerOperationTool(server, "read");
   registerOperationTool(server, "write");
+  if (protectedRuntimeEnabled()) {
+    server.registerTool(
+      "notion_idempotency_receipt",
+      {
+        title: "Notion Idempotency Receipt",
+        description: "Retrieve a sanitized durable receipt by ID; never returns the raw key or mutation payload.",
+        inputSchema: z.object({ receipt_id: z.string().uuid() }),
+        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      },
+      async ({ receipt_id }): Promise<CallToolResult> => {
+        const result = await getReceiptById(receipt_id);
+        return result.ok ? jsonContent(result) : errorContent(result);
+      }
+    );
+  }
 
   // notion_describe takes a plain string: the read and write enums above are
   // already the menu, and repeating all of them here would cost every session

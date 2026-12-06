@@ -8,6 +8,12 @@ import type {
   OperationResult,
 } from "../operations/types.js";
 import { begin, complete, release } from "./idempotency.js";
+import {
+  attachIdempotencyReceipt, beginIdempotentRequest, completeIdempotentRequest,
+  ephemeralIndeterminateReceipt, isIdempotencyInfrastructureError, markDownstreamAttempt,
+} from "./protected-idempotency.js";
+import { admissionError, withItem, withRequest } from "./protected-storm.js";
+import { protectedRuntimeEnabled } from "./protected-runtime.js";
 import { mapWithConcurrency } from "./concurrency.js";
 import { withCallContext } from "../services/call-context.js";
 import { buildValidationError } from "../utils/learning-error.js";
@@ -109,6 +115,15 @@ export async function dispatch(
   operationName: string,
   payload: RawPayload
 ): Promise<OperationResult | BatchResult> {
+  if (protectedRuntimeEnabled()) {
+    return withRequest(operationName, () => dispatchWithinRequest(operationName, payload));
+  }
+  return dispatchWithinRequest(operationName, payload);
+}
+
+async function dispatchWithinRequest(
+  operationName: string, payload: RawPayload
+): Promise<OperationResult | BatchResult> {
   const def = getOperation(operationName);
   if (!def) {
     return { ok: false, error: unknownOperationError(operationName) };
@@ -116,6 +131,11 @@ export async function dispatch(
 
   if (!isOperationAllowed(operationName)) {
     return { ok: false, error: operationNotAllowedError(operationName) };
+  }
+
+  if (protectedRuntimeEnabled()) {
+    const admission = admissionError(payload);
+    if (admission) return { ok: false, error: admission };
   }
 
   if (isBatchPayload(payload)) {
@@ -189,6 +209,28 @@ async function runSingle(
   def: OperationDef,
   payload: RawPayload
 ): Promise<OperationResult> {
+  if (protectedRuntimeEnabled() && def.access === "write" &&
+      payload && typeof payload === "object" && !Array.isArray(payload) &&
+      Object.prototype.hasOwnProperty.call(payload, "idempotency_key")) {
+    if (!def.batchable) return { ok: false, error: {
+      code: "single_idempotency_unsupported",
+      message: `Operation "${def.name}" does not support idempotent single-write mode.`,
+      fix: "Do not retry automatically; reconcile the Notion state before making another write.",
+    } };
+    const { idempotency_key, ...item } = payload as Record<string, unknown>;
+    const batch = await runBatch(def, {
+      items: [item], idempotency_key: idempotency_key as string, concurrency: 1,
+    });
+    if (!("summary" in batch)) return batch;
+    const first = batch.results[0];
+    return {
+      ok: first.ok,
+      ...(first.ok ? { data: first.data } : { error: first.error }),
+      ...(first.ok && first.warnings?.length ? { warnings: first.warnings } : {}),
+      ...(batch.idempotency_receipt ? { idempotency_receipt: batch.idempotency_receipt } : {}),
+    } as OperationResult;
+  }
+
   const parsed = def.schema.safeParse(payload);
   if (!parsed.success) {
     return { ok: false, error: buildValidationError(def, parsed.error) };
@@ -219,6 +261,10 @@ async function runBatch(
       fix: "Create the linked database separately, verify its page block identity, then batch independent view operations.",
     } };
   }
+  if (protectedRuntimeEnabled() && payload.idempotency_key !== undefined) {
+    return runProtectedBatch(def, payload, atomic);
+  }
+
   const rawIdempotencyKey = payload.idempotency_key as unknown;
   // Clients that fill every optional field send null for "no key"; before
   // keys were validated, null meant exactly that.
@@ -285,18 +331,56 @@ async function runBatch(
   }
 }
 
+type DurableContext = { key_hash: string; receipt_id: string; request_fingerprint: string };
+
+async function runProtectedBatch(
+  def: OperationDef, payload: BatchPayload, atomic: boolean,
+): Promise<BatchResult | OperationResult> {
+  const key = payload.idempotency_key;
+  if (typeof key !== "string" || !key.trim() || key.length > 256) {
+    return { ok: false, error: {
+      code: "invalid_idempotency_key",
+      message: "idempotency_key must be a non-empty string of at most 256 characters.",
+      fix: "Provide a stable, non-secret key for this request.",
+    } };
+  }
+  let context: DurableContext | undefined;
+  try {
+    const admission = await beginIdempotentRequest(def.name, payload, key);
+    if (admission.action === "deduplicated") {
+      return attachIdempotencyReceipt(admission.stored_result, admission.receipt);
+    }
+    if (admission.action !== "execute" && admission.action !== "accepted") {
+      return attachIdempotencyReceipt({ ok: false, error: admission.error }, admission.receipt);
+    }
+    context = admission.context;
+    const { result } = await runItems(def, payload, atomic, context);
+    const receipt = await completeIdempotentRequest(context, result);
+    return attachIdempotencyReceipt(result, receipt);
+  } catch (error) {
+    const reason = error && typeof error === "object" && "code" in error
+      ? String(error.code) : "idempotency_infrastructure_error";
+    return attachIdempotencyReceipt({ ok: false, error: {
+      code: "idempotency_indeterminate",
+      message: "The durable idempotency outcome could not be verified. Automatic replay is blocked.",
+      fix: "Reconcile authoritative Notion state before submitting any further mutation.",
+    } }, ephemeralIndeterminateReceipt(def.name, payload, reason, context ?? {}));
+  }
+}
+
 /** Run a batch's items; `ran` says whether any of them reached its handler. */
 async function runItems(
   def: OperationDef,
   payload: BatchPayload,
-  atomic: boolean
+  atomic: boolean,
+  durable?: DurableContext,
 ): Promise<{ result: BatchResult; ran: boolean }> {
   // Atomic mode requires serial execution: with concurrency > 1, the `aborted`
   // flag is set only after the first failure resolves, but other workers have
   // already started in-flight requests, so later items execute when they
   // shouldn't. Force concurrency=1 to make the abort barrier reliable.
   const requested = payload.concurrency ?? DEFAULT_CONCURRENCY;
-  const concurrency = atomic ? 1 : Math.max(1, Math.min(requested, MAX_CONCURRENCY));
+  const concurrency = atomic || durable ? 1 : Math.max(1, Math.min(requested, MAX_CONCURRENCY));
   const items = payload.items;
   const createdForRollback: { item: BatchItemResult }[] = [];
 
@@ -327,7 +411,10 @@ async function runItems(
 
     ran = true;
     try {
-      const result = await runHandlerWithLimitAndRetry(def, parsed.data);
+      if (durable) await markDownstreamAttempt(durable);
+      const result = protectedRuntimeEnabled()
+        ? await withItem(index, () => runHandlerWithLimitAndRetry(def, parsed.data))
+        : await runHandlerWithLimitAndRetry(def, parsed.data);
       if (result.ok) {
         const warning = unknownKeyWarning(def, item);
         const warnings = [...(warning ? [warning] : []), ...(result.warnings ?? [])];
@@ -348,6 +435,7 @@ async function runItems(
       if (atomic) aborted = true;
       return failure;
     } catch (error) {
+      if (durable && isIdempotencyInfrastructureError(error)) throw error;
       const failure: BatchItemResult = {
         index,
         ok: false,
@@ -367,9 +455,11 @@ async function runItems(
     for (const { item } of createdForRollback) {
       if (!item.ok) continue;
       try {
+        if (durable) await markDownstreamAttempt(durable);
         await def.rollback(item.data);
         rolledBack++;
-      } catch {
+      } catch (error) {
+        if (durable && isIdempotencyInfrastructureError(error)) throw error;
         // best-effort: swallow rollback errors so we still return the original failure
       }
     }
