@@ -57,7 +57,15 @@ describe("protected compatibility", () => {
     expect(toErrorEnvelope(hold)).toMatchObject({ code: "storm_busy", retryable: false, path: ["/pages"] });
     const limited = new APIResponseError({ code: "rate_limited", status: 429, message: "Slow",
       headers: new Headers({ "Retry-After": "5" }), rawBodyText: "" });
-    expect(toErrorEnvelope(limited)).toMatchObject({ code: "rate_limited", retry_after: "5", retryable: false });
+    vi.stubEnv("NOTION_MCP_IDEMPOTENCY_STATE_PATH", "");
+    try {
+      expect(toErrorEnvelope(limited)).not.toHaveProperty("retry_after");
+      expect(toErrorEnvelope(limited)).not.toHaveProperty("retryable");
+      vi.stubEnv("NOTION_MCP_IDEMPOTENCY_STATE_PATH", "unused-synthetic-ledger-path");
+      expect(toErrorEnvelope(limited)).toMatchObject({ code: "rate_limited", retry_after: "5", retryable: false });
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it.each([

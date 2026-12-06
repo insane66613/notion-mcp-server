@@ -1,3 +1,4 @@
+import { protectedRuntimeEnabled } from "../dispatch/protected-runtime.js";
 import { APIResponseError } from "./notion-sdk-runtime.js";
 import { AuthError } from "../services/auth.js";
 import type { OperationError } from "../operations/types.js";
@@ -164,11 +165,12 @@ export function toErrorEnvelope(error: unknown): OperationError {
   if (error instanceof APIResponseError) {
     const entry = lookup(error.code);
     const body = (error as APIResponseError & { body?: unknown }).body;
-    const rateLimited = String(error.code) === NotionErrorCode.RateLimited;
+    const protectedMode = protectedRuntimeEnabled();
+    const rateLimited = protectedMode && String(error.code) === NotionErrorCode.RateLimited;
     const retryAfter = rateLimited ? new Headers(error.headers as HeadersInit | undefined).get("retry-after") : null;
     return {
       code: error.code,
-      ...(rateLimited || String(error.code) === NotionErrorCode.ValidationError ? { retryable: false } : {}),
+      ...(rateLimited || (protectedMode && String(error.code) === NotionErrorCode.ValidationError) ? { retryable: false } : {}),
       message: entry.message + (error.message && error.message !== entry.message ? ` (${error.message})` : ""),
       ...(entry.fix ? { fix: entry.fix } : {}),
       ...(rateLimited ? { fix: "Stop immediate retries. Respect Notion's Retry-After before resubmitting.",
