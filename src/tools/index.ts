@@ -46,18 +46,35 @@ function mcpContentOf(value: unknown): CallToolResult["content"] | undefined {
     : undefined;
 }
 
+/** Mirror the projected text envelope for protected consumers, never provider objects. */
+function projectedStructuredContent(text: string): Record<string, unknown> | undefined {
+  if (!protectedRuntimeEnabled()) return undefined;
+  try {
+    const value: unknown = JSON.parse(text);
+    if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
+  } catch {
+    // Text-only values need not be JSON objects.
+  }
+  return undefined;
+}
+
 function jsonContent(value: unknown): CallToolResult {
   const content = mcpContentOf(value);
-  if (content) return { content };
+  if (content) {
+    // Keep non-text transport content out of the metadata mirror.
+    return { content, ...(protectedRuntimeEnabled() ? { structuredContent: { ok: true } } : {}) };
+  }
   // Compact JSON keeps the wire response small. Agents parse JSON either way,
   // and the ~30% bloat from indentation isn't worth paying for in every reply.
   const text = typeof value === "string" ? value : JSON.stringify(value);
-  return { content: [{ type: "text", text }] };
+  const structuredContent = projectedStructuredContent(text);
+  return { content: [{ type: "text", text }], ...(structuredContent ? { structuredContent } : {}) };
 }
 
 function errorContent(value: unknown): CallToolResult {
   const text = typeof value === "string" ? value : JSON.stringify(value);
-  return { isError: true, content: [{ type: "text", text }] };
+  const structuredContent = projectedStructuredContent(text);
+  return { isError: true, content: [{ type: "text", text }], ...(structuredContent ? { structuredContent } : {}) };
 }
 
 /** The MCP tool that runs an operation of the given access class. */

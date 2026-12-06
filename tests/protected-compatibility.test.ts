@@ -85,7 +85,7 @@ describe("protected compatibility", () => {
 
 it("advertises the alias and safely rejects an untrusted attachment using its actual MCP route", async () => {
   const { registerAllTools } = await import("../src/tools/index.js");
-  const server = { registerTool: vi.fn(), registerResource: vi.fn(), registerPrompt: vi.fn() };
+  const server = { registerTool: vi.fn(), registerResource: vi.fn(), registerPrompt: vi.fn(), isConnected: () => false };
   vi.stubEnv("NOTION_MCP_IDEMPOTENCY_STATE_PATH", "");
   try {
     registerAllTools(server as never);
@@ -101,6 +101,39 @@ it("advertises the alias and safely rejects an untrusted attachment using its ac
     expect(result.structuredContent).toMatchObject({ ok: false, error: { code: "invalid_chatgpt_file_url" } });
     expect(result.content[0].text).toContain("invalid_chatgpt_file_url");
     expect(result.content[0].text).not.toContain("not-a-real-secret");
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+
+it("mirrors protected read, write and describe projected JSON without changing standalone responses", async () => {
+  const { registerAllTools } = await import("../src/tools/index.js");
+  const server = { registerTool: vi.fn(), registerResource: vi.fn(), registerPrompt: vi.fn(), isConnected: () => false };
+  const call = async (tool: string, params: unknown) => {
+    const route = server.registerTool.mock.calls.find(([name]) => name === tool);
+    expect(route).toBeDefined();
+    return route?.[2](params, {});
+  };
+  vi.stubEnv("NOTION_MCP_IDEMPOTENCY_STATE_PATH", "");
+  try {
+    registerAllTools(server as never);
+    const describeArgs = { operation: "create_page" };
+    expect(await call("notion_describe", describeArgs)).not.toHaveProperty("structuredContent");
+    vi.stubEnv("NOTION_MCP_IDEMPOTENCY_STATE_PATH", "unused-synthetic-ledger-path");
+    server.registerTool.mockClear();
+    registerAllTools(server as never);
+    const described = await call("notion_describe", describeArgs);
+    expect(described.structuredContent).toMatchObject({ name: "create_page", tool: "notion_write" });
+    expect(described.structuredContent).toEqual(JSON.parse(described.content[0].text));
+
+    for (const [tool, operation] of [["notion_read", "get_page"], ["notion_write", "create_page"]]) {
+      const result = await call(tool, { operation, payload: {} });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({ ok: false, error: { code: expect.any(String) } });
+      expect(result.structuredContent).toEqual(JSON.parse(result.content[0].text));
+    }
+    expect(notion.pages.create).not.toHaveBeenCalled();
   } finally {
     vi.unstubAllEnvs();
   }
