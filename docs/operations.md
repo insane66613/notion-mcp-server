@@ -121,8 +121,6 @@ Every id field (`page_id`, `block_id`, `database_id`, `view_id`, …) also accep
 }
 
 // position a new view tab inside an existing database
-
-// typed chart view configuration on create_view
 {
   "operation": "create_view",
   "payload": {
@@ -130,13 +128,12 @@ Every id field (`page_id`, `block_id`, `database_id`, `view_id`, …) also accep
     "name": "Priority Queue",
     "type": "list",
     "position": { "type": "after_view", "view_id": "<existing-view-id>" }
+  }
+}
 
 // native tab and asymmetric columns with append_blocks
-// Keep them as shallow sibling containers: the writer must initialize native
-// tab and column-list children in its first request. It rejects structures
-// whose mandatory children would be deferred by deeper nested descendants.
-// Embed URL validation accepts http/https and rejects unsupported schemes;
-// this is NOT a host-allowlist or a guarantee of trusted page content.
+// Keep tab and column-list containers shallow with their required children
+// present on the initial write. Native URLs are not a host allowlist.
 {
   "operation": "append_blocks",
   "payload": {
@@ -172,9 +169,11 @@ Every id field (`page_id`, `block_id`, `database_id`, `view_id`, …) also accep
         }
       }
     ]
+  }
+}
 
-// update page presentation (native Notion icon, cover, lock), properties or a template via update_page;
-// erase_content:true erases existing blocks and is subject to destructive confirmation
+// update page presentation through update_page
+// erase_content:true is a separate destructive option requiring confirmation.
 {
   "operation": "update_page",
   "payload": {
@@ -182,7 +181,14 @@ Every id field (`page_id`, `block_id`, `database_id`, `view_id`, …) also accep
     "icon": { "type": "icon", "icon": { "name": "gavel", "color": "blue" } },
     "cover": { "type": "external", "external": { "url": "https://example.com/cover.png" } },
     "is_locked": false
+  }
+}
 
+// typed chart view configuration belongs to create_view, not update_page
+{
+  "operation": "create_view",
+  "payload": {
+    "data_source_id": "<data-source-id>",
     "name": "Status Mix Chart",
     "type": "chart",
     "configuration": {
@@ -192,7 +198,9 @@ Every id field (`page_id`, `block_id`, `database_id`, `view_id`, …) also accep
       "y_axis": { "aggregator": "count" },
       "donut_labels": "name_and_value",
       "color_theme": "colorful"
-
+    }
+  }
+}
 // reciprocal dual_property relation + name-only rollup on update_data_source
 // The reciprocal property name/id must be inside dual_property, never at relation top level.
 // WARNING: dual_property may create a property in the separate target data source.
