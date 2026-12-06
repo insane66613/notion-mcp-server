@@ -62,11 +62,11 @@ const CREATE_DATABASE_TARGET_SCHEMA = z.object({
   parent: z.object({
     type: z.literal("page_id"),
     page_id: notionId().describe("Host page ID where the linked database block will be inserted."),
-  }),
+  }).strict(),
   position: z.object({
     type: z.literal("after_block"),
     block_id: notionId("block").describe("Existing block ID on the page to insert after."),
-  }).optional(),
+  }).strict().optional(),
   show_data_source_title: z.boolean().optional().describe(
     "Whether the linked database displays the referenced data source title."
   ),
