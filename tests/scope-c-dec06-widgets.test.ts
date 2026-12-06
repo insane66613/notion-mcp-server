@@ -53,3 +53,5 @@ describe("Dec06 widget partition",()=>{
       else expect(res).toMatchObject({ok:false,error:{code:"dashboard_widget_conflict"}});
     }
     expect(active.views.create).not.toHaveBeenCalled();
+  });
+});

@@ -36,6 +36,8 @@ describe("Dec06 strict page presentation",()=>{
   it("rejects invalid uploaded cover IDs",async()=>{
     for(const id of [""," ","https://example.com/file","not-uuid"]) expect((await dispatch("update_page",{page_id:"p-1",cover:{type:"file_upload",file_upload:{id}}})).ok).toBe(false);
     expect(stub.pages.update).not.toHaveBeenCalled();
+  });
+});
 
 const uploadId = "43833259-72ae-404e-8441-b6577f3159b4";
 describe("Dec06 native block contract", () => {

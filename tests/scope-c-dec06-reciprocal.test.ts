@@ -43,3 +43,5 @@ describe("Dec06 reciprocal relation authority",()=>{
   });
   it("rejects misspelled relation and dual property keys",()=>{
     for(const relation of [{type:"dual_property",data_source_id:target,dual_property:{synced_property_nam:"X"}},{type:"dual_property",data_source_id:target,dual_property:{},typo:true}]) expect(RELATION_DB_PROPERTY_SCHEMA.safeParse({type:"relation",relation}).success).toBe(false);
+  });
+});

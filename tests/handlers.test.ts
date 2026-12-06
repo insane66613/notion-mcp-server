@@ -706,7 +706,7 @@ describe("create_page Markdown versioning", () => {
     expect(result).toMatchObject({ ok: false });
     expect(notionStub.pages.create).not.toHaveBeenCalled();
   });
-);
+});
 
 describe("get_page_markdown heading", () => {
   it("rejects scoped batches before any read, including mixed batches", async () => {
