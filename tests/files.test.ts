@@ -2314,9 +2314,9 @@ describe("upload_file active HTML and uncertain phase boundary", () => {
   const attach_to = { block_id: "page-1", attach_as: "embed" };
   beforeEach(() => {
     setEnv({ NOTION_ALLOW_HTML_EMBEDS: undefined });
-    notionStub.fileUploads.create.mockResolvedValue({ id: "fu-safe", status: "pending" });
-    notionStub.fileUploads.send.mockResolvedValue({ id: "fu-safe", status: "uploaded", content_type: "text/html" });
-    notionStub.fileUploads.complete.mockResolvedValue({ id: "fu-safe", status: "uploaded", content_type: "text/html" });
+    notionStub.fileUploads.create.mockResolvedValue({ id: "b18bd0fd-236e-49cc-8a7f-2cc9b2d712dd", status: "pending" });
+    notionStub.fileUploads.send.mockResolvedValue({ id: "b18bd0fd-236e-49cc-8a7f-2cc9b2d712dd", status: "uploaded", content_type: "text/html" });
+    notionStub.fileUploads.complete.mockResolvedValue({ id: "b18bd0fd-236e-49cc-8a7f-2cc9b2d712dd", status: "uploaded", content_type: "text/html" });
     notionStub.blocks.children.append.mockResolvedValue({ results: [{ id: "blk-1", type: "embed" }] });
   });
   it.each(["stdio", "http"] as const)("refuses HTML publication by default over %s", async (transport) => {
@@ -2333,10 +2333,10 @@ describe("upload_file active HTML and uncertain phase boundary", () => {
     expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
   });
   it.each(["create", "send", "complete"] as const)("reports unknown %s without replay", async (phase) => {
-    if (phase === "complete") notionStub.fileUploads.send.mockResolvedValue({ id: "fu-safe", status: "pending" });
+    if (phase === "complete") notionStub.fileUploads.send.mockResolvedValue({ id: "b18bd0fd-236e-49cc-8a7f-2cc9b2d712dd", status: "pending" });
     notionStub.fileUploads[phase].mockRejectedValueOnce(new Error("lost response"));
     const r = await dispatch("upload_file", { mode: phase === "complete" ? "multi" : "single", filename: "x.html", source });
-    expect(r).toMatchObject({ok:false,error:{code:"upload_outcome_unknown", upload_state:{phase, outcome:"unknown", ...(phase === "create" ? {} : {file_upload_id:"fu-safe"})},fix:expect.stringContaining("Do not") }});
+    expect(r).toMatchObject({ok:false,error:{code:"upload_outcome_unknown", upload_state:{phase, outcome:"unknown", ...(phase === "create" ? {} : {file_upload_id:"b18bd0fd-236e-49cc-8a7f-2cc9b2d712dd"})},fix:expect.stringContaining("Do not") }});
     expect(notionStub.fileUploads.create).toHaveBeenCalledTimes(1);
     expect(notionStub.fileUploads[phase]).toHaveBeenCalledTimes(1);
     expect(notionStub.blocks.children.append).not.toHaveBeenCalled();
@@ -2345,7 +2345,7 @@ describe("upload_file active HTML and uncertain phase boundary", () => {
   it("does not complete after a lost multipart send response", async () => {
     notionStub.fileUploads.send.mockRejectedValueOnce(new Error("lost part"));
     const r = await dispatch("upload_file", { mode:"multi",filename:"x.html",source });
-    expect(r).toMatchObject({ok:false,error:{code:"upload_outcome_unknown",upload_state:{phase:"send",outcome:"unknown",file_upload_id:"fu-safe",part_number:1}}});
+    expect(r).toMatchObject({ok:false,error:{code:"upload_outcome_unknown",upload_state:{phase:"send",outcome:"unknown",file_upload_id:"b18bd0fd-236e-49cc-8a7f-2cc9b2d712dd",part_number:1}}});
     expect(notionStub.fileUploads.send).toHaveBeenCalledTimes(1);
     expect(notionStub.fileUploads.complete).not.toHaveBeenCalled();
   });
@@ -2358,7 +2358,7 @@ describe("upload_file active HTML and uncertain phase boundary", () => {
     expect(notionStub.blocks.children.append).toHaveBeenCalledTimes(1);
   });
   it.each(["create","send","complete"] as const)("holds malformed success at %s", async (phase) => {
-    if (phase === "complete") notionStub.fileUploads.send.mockResolvedValue({ id: "fu-safe", status: "pending" });
+    if (phase === "complete") notionStub.fileUploads.send.mockResolvedValue({ id: "b18bd0fd-236e-49cc-8a7f-2cc9b2d712dd", status: "pending" });
     notionStub.fileUploads[phase].mockResolvedValueOnce(null);
     const r = await dispatch("upload_file", { mode: phase === "complete" ? "multi" : "single", filename:"x.html",source });
     expect(r).toMatchObject({ok:false,error:{code:"upload_outcome_unknown",upload_state:{phase,outcome:"unknown"}}});
@@ -2368,14 +2368,14 @@ describe("upload_file active HTML and uncertain phase boundary", () => {
   it.each([408,409,500,503,504,529])("holds ambiguous SDK status %s", async (status) => {
     notionStub.fileUploads.send.mockRejectedValueOnce(Object.assign(Object.create(APIResponseError.prototype),{status,code:"internal_server_error",message:"unknown"}));
     const r = await dispatch("upload_file",{filename:"x.html",source});
-    expect(r).toMatchObject({ok:false,error:{code:"upload_outcome_unknown",upload_state:{phase:"send",file_upload_id:"fu-safe",outcome:"unknown"}}});
+    expect(r).toMatchObject({ok:false,error:{code:"upload_outcome_unknown",upload_state:{phase:"send",file_upload_id:"b18bd0fd-236e-49cc-8a7f-2cc9b2d712dd",outcome:"unknown"}}});
     expect(notionStub.fileUploads.create).toHaveBeenCalledTimes(1);
     expect(notionStub.fileUploads.send).toHaveBeenCalledTimes(1);
   });
   it.each([400,404,429])("reports definitive SDK rejection %s without recreation", async (status) => {
     notionStub.fileUploads.send.mockRejectedValueOnce(Object.assign(Object.create(APIResponseError.prototype),{status,code:"validation_error",message:"rejected"}));
     const r = await dispatch("upload_file",{filename:"x.html",source});
-    expect(r).toMatchObject({ok:false,error:{code:"upload_phase_rejected",upload_state:{phase:"send",file_upload_id:"fu-safe",outcome:"rejected"},fix:expect.stringContaining("Do not")}});
+    expect(r).toMatchObject({ok:false,error:{code:"upload_phase_rejected",upload_state:{phase:"send",file_upload_id:"b18bd0fd-236e-49cc-8a7f-2cc9b2d712dd",outcome:"rejected"},fix:expect.stringContaining("Do not")}});
     expect(notionStub.fileUploads.create).toHaveBeenCalledTimes(1);
     expect(notionStub.fileUploads.send).toHaveBeenCalledTimes(1);
   });
@@ -2388,15 +2388,15 @@ describe("upload_file active HTML and uncertain phase boundary", () => {
   it.each([undefined, "uploaded", "expired", "failed", "unexpected", 42, null, { state: "pending" }])(
     "holds a matching-ID multipart response with invalid status %j on a nonfinal part", async (status) => {
       notionStub.fileUploads.send
-        .mockResolvedValueOnce({ id: "fu-safe", ...(status === undefined ? {} : { status }) })
-        .mockResolvedValue({ id: "fu-safe", status: "pending" });
+        .mockResolvedValueOnce({ id: "b18bd0fd-236e-49cc-8a7f-2cc9b2d712dd", ...(status === undefined ? {} : { status }) })
+        .mockResolvedValue({ id: "b18bd0fd-236e-49cc-8a7f-2cc9b2d712dd", status: "pending" });
       const r = await dispatch("upload_file", {
         mode: "multi", filename: "big.pdf",
         source: { type: "base64", data: Buffer.alloc(MAX_PART_BYTES + 1).toString("base64") },
       });
       expect(r).toMatchObject({ ok: false, error: {
         code: "upload_outcome_unknown",
-        upload_state: { phase: "send", outcome: "unknown", file_upload_id: "fu-safe", part_number: 1 },
+        upload_state: { phase: "send", outcome: "unknown", file_upload_id: "b18bd0fd-236e-49cc-8a7f-2cc9b2d712dd", part_number: 1 },
         fix: expect.stringContaining("Do not"),
       } });
       expect(notionStub.fileUploads.create).toHaveBeenCalledTimes(1);
@@ -2408,15 +2408,15 @@ describe("upload_file active HTML and uncertain phase boundary", () => {
 
   it("holds a malformed final multipart response after a valid pending part", async () => {
     notionStub.fileUploads.send
-      .mockResolvedValueOnce({ id: "fu-safe", status: "pending" })
-      .mockResolvedValueOnce({ id: "fu-safe" });
+      .mockResolvedValueOnce({ id: "b18bd0fd-236e-49cc-8a7f-2cc9b2d712dd", status: "pending" })
+      .mockResolvedValueOnce({ id: "b18bd0fd-236e-49cc-8a7f-2cc9b2d712dd" });
     const r = await dispatch("upload_file", {
       mode: "multi", filename: "big.pdf",
       source: { type: "base64", data: Buffer.alloc(MAX_PART_BYTES + 1).toString("base64") },
     });
     expect(r).toMatchObject({ ok: false, error: {
       code: "upload_outcome_unknown",
-      upload_state: { phase: "send", outcome: "unknown", file_upload_id: "fu-safe", part_number: 2 },
+      upload_state: { phase: "send", outcome: "unknown", file_upload_id: "b18bd0fd-236e-49cc-8a7f-2cc9b2d712dd", part_number: 2 },
     } });
     expect(notionStub.fileUploads.send).toHaveBeenCalledTimes(2);
     expect(notionStub.fileUploads.complete).not.toHaveBeenCalled();
