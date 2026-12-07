@@ -10,7 +10,8 @@ const stub = {
   dataSources: { retrieve: vi.fn() },
   views: { retrieve: vi.fn(), create: vi.fn() },
 };
-vi.mock("../src/services/notion.js", () => ({ getClient: async () => stub }));
+let activeClient = { ...stub };
+vi.mock("../src/services/notion.js", () => ({ getClient: async () => activeClient }));
 
 const request = {
   view_id: "dash-protected-key",
@@ -23,6 +24,7 @@ let ledgerDir: string | undefined;
 
 beforeAll(async () => { await initOperations(); });
 beforeEach(async () => {
+  activeClient = { ...stub };
   ledgerDir = await mkdtemp(join(tmpdir(), "notion-dashboard-protected-"));
   vi.stubEnv("NOTION_MCP_IDEMPOTENCY_STATE_PATH", join(ledgerDir, "ledger.json"));
   stub.views.create.mockReset();
@@ -71,6 +73,42 @@ describe("protected Dashboard create idempotency", () => {
       idempotency_receipt: { decision: "deduplicated", durable: true },
     });
     expect(stub.views.create).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects mixed unkeyed batches and item-level keys before SDK access", async () => {
+    const ordinary = { data_source_id: request.data_source_id, name: "Ordinary", type: "table" };
+    const mixed = await dispatch("create_view", { items: [ordinary, request] });
+    expect(mixed).toMatchObject({
+      ok: false, error: { code: "dashboard_idempotency_key_required" },
+    });
+    const itemOnly = await dispatch("create_view", {
+      items: [{ ...request, idempotency_key: "inside-item-not-envelope" }],
+    });
+    expect(itemOnly).toMatchObject({
+      ok: false, error: { code: "dashboard_idempotency_key_required" },
+    });
+    const ensureMixed = await dispatch("ensure_dashboard_widget", {
+      items: [{ ...request, dry_run: true }, request],
+    });
+    expect(ensureMixed).toMatchObject({
+      ok: false, error: { code: "dashboard_idempotency_key_required" },
+    });
+    expect(stub.views.create).not.toHaveBeenCalled();
+    expect(stub.views.retrieve).not.toHaveBeenCalled();
+  });
+
+  it.each([null, " ", 0])("rejects missing or unusable dashboard key %s", async (idempotency_key) => {
+    const result = await dispatch("create_view", { ...request, idempotency_key });
+    expect(result).toMatchObject({ ok: false, error: {
+      code: "dashboard_idempotency_key_required",
+    } });
+    expect(stub.views.create).not.toHaveBeenCalled();
+  });
+
+  it("allows dry_run inspection without a durable key", async () => {
+    const result = await dispatch("ensure_dashboard_widget", { ...request, dry_run: true });
+    expect(result).toMatchObject({ ok: true, data: { action: "would_create" } });
+    expect(stub.views.create).not.toHaveBeenCalled();
   });
 
   it("keeps a reserved, attempted mutation indeterminate after the response is lost", async () => {

@@ -673,8 +673,14 @@ type PendingWidget = { kind: "unknown" } | { kind: "known"; id: string };
 // status/code combinations remain unknown and must not permit replay.
 function definitelyRejectedViewMutation(error: unknown): boolean {
   if (!APIResponseError.isAPIResponseError(error)) return false;
-  if ([400, 401, 403, 404].includes(error.status)) return true;
-  return (error.status === 429 && error.code === APIErrorCode.RateLimited) ||
+  // Only known provider status/code pairings establish a non-commit response.
+  // A mismatched or novel SDK response may have followed an attempted write,
+  // so it must retain the unknown-result hold.
+  return (error.status === 400 && error.code === APIErrorCode.ValidationError) ||
+    (error.status === 401 && error.code === APIErrorCode.Unauthorized) ||
+    (error.status === 403 && error.code === APIErrorCode.RestrictedResource) ||
+    (error.status === 404 && error.code === APIErrorCode.ObjectNotFound) ||
+    (error.status === 429 && error.code === APIErrorCode.RateLimited) ||
     (error.status === 529 && error.code === APIErrorCode.ServiceOverload);
 }
 

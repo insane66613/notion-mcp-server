@@ -2,8 +2,9 @@
 // NotionAwkoy incumbent. This does NOT stage, authorize or activate a release.
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync,
-         openSync, writeSync, fsyncSync, closeSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync,
+         readdirSync, readFileSync, openSync, writeSync, fsyncSync, closeSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 
 const [liveArg, buildArg, manifestArg, sourceSha] = process.argv.slice(2);
@@ -50,6 +51,35 @@ function inventory(root) {
 }
 const live = inventory(liveRoot);
 const before = inventory(buildRoot);
+// Independently compile exact checked-in source to a NEW temporary output
+// directory. Every candidate byte must match this fresh compiler output;
+// otherwise an altered, stale or manually patched allowed module could pass
+// the incumbent drift allowlist without source provenance.
+const compiler = resolve(repoRoot, "node_modules", "typescript", "bin", "tsc");
+const compilerVersion = execFileSync(process.execPath, [compiler, "--version"], {
+  cwd: repoRoot, encoding: "utf8", timeout: 15000,
+}).trim();
+const compilerSha256 = sha256(readFileSync(compiler));
+const lockfileSha256 = sha256(readFileSync(resolve(repoRoot, "package-lock.json")));
+const independentBuildDir = mkdtempSync(join(tmpdir(), "notion-protected-rebuild-"));
+try {
+  execFileSync(process.execPath, [compiler,
+    "--project", resolve(repoRoot, "tsconfig.json"),
+    "--outDir", independentBuildDir,
+  ], { cwd: repoRoot, encoding: "utf8", timeout: 120000, maxBuffer: 4 * 1024 * 1024 });
+  const rebuilt = inventory(independentBuildDir);
+  if (rebuilt.size !== before.size) {
+    throw new Error("Clean source rebuild module count does not match candidate build");
+  }
+  for (const [file, reference] of before) {
+    if (rebuilt.get(file)?.sha256 !== reference.sha256 ||
+        rebuilt.get(file)?.bytes !== reference.bytes) {
+      throw new Error("Candidate compiled JavaScript lacks exact-source provenance: " + file);
+    }
+  }
+} finally {
+  rmSync(independentBuildDir, { recursive: true, force: true });
+}
 if (live.size !== 83 || before.size !== 81) {
   throw new Error("Unexpected module census: live=" + live.size + " candidate=" + before.size);
 }
@@ -96,6 +126,10 @@ const output = {
   incumbent_release: "notionnow-20261206-controlled-dashboard-ae6fc42",
   source_commit: sourceSha,
   source_tree: sourceTree,
+  compiled_source_verified: true,
+  compiler_version: compilerVersion,
+  compiler_entry_sha256: compilerSha256,
+  package_lock_sha256: lockfileSha256,
   incumbent_module_count: live.size,
   candidate_module_count: before.size,
   composed_module_count: composed.size,
@@ -105,7 +139,7 @@ const output = {
   modules: [...composed].sort((a,b)=>a[0].localeCompare(b[0]))
     .map(([path,info]) => ({ path, ...info, origin: pinLiveOnly.has(path)
       ? "PINNED_APPROVED_INCUMBENT_ONLY"
-      : approvedChanges.has(path) ? "REVIEWED_PROTECTED_SOURCE_DELTA" : "INCUMBENT_BYTE_IDENTICAL" })),
+      : approvedChanges.has(path) ? "SOURCE_BUILT_AND_VERIFIED" : "INCUMBENT_BYTE_IDENTICAL" })),
   limitations: [
     "Release authority and credentialed native acceptance are separate",
     "Ledger protection requires a stable client-supplied idempotency key",

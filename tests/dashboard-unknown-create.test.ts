@@ -217,3 +217,38 @@ describe("uncertain SDK and foreign view-creation errors", () => {
     },
   );
 });
+
+
+describe("mismatched genuine SDK rejection pairings fail closed", () => {
+  it.each([
+    ["create_view", 400, APIErrorCode.Unauthorized],
+    ["ensure_dashboard_widget", 400, APIErrorCode.Unauthorized],
+    ["create_view", 401, APIErrorCode.ValidationError],
+    ["ensure_dashboard_widget", 401, APIErrorCode.ValidationError],
+    ["create_view", 403, APIErrorCode.ObjectNotFound],
+    ["ensure_dashboard_widget", 403, APIErrorCode.ObjectNotFound],
+    ["create_view", 404, APIErrorCode.RateLimited],
+    ["ensure_dashboard_widget", 404, APIErrorCode.RateLimited],
+  ] as const)("preserves unknown result for %s mismatch HTTP %i", async (op, status, code) => {
+    const { request } = fixture(`dash-pair-mismatch-${op}-${status}`);
+    const sensitive = "SECRET_TOKEN_IN_RAW_PROVIDER_BODY";
+    stub.views.create.mockRejectedValueOnce(new APIResponseError({
+      code, status,
+      message: "provider message containing " + sensitive,
+      headers: new Headers({ authorization: sensitive }),
+      rawBodyText: JSON.stringify({ secret: sensitive, url: "https://internal.invalid" }),
+      additional_data: undefined, request_id: undefined,
+    }));
+    const first = await dispatch(op, request);
+    expect(first).toMatchObject({
+      ok: false, error: { code: "dashboard_widget_verification_pending" },
+    });
+    const exposed = JSON.stringify(first);
+    expect(exposed).not.toContain(sensitive);
+    expect(exposed).not.toContain("internal.invalid");
+    expect(await dispatch(op, request)).toMatchObject({
+      ok: false, error: { code: "dashboard_widget_verification_pending" },
+    });
+    expect(stub.views.create).toHaveBeenCalledTimes(1);
+  });
+});
