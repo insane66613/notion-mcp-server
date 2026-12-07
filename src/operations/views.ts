@@ -1,6 +1,7 @@
 import { z } from "zod";
-import { isFullDatabase } from "../utils/notion-sdk-runtime.js";
+import { APIErrorCode, APIResponseError, RequestTimeoutError, UnknownHTTPResponseError, isFullDatabase } from "../utils/notion-sdk-runtime.js";
 import { getClient } from "../services/notion.js";
+import { clientAuthorizationPartition } from "../services/client-partition.js";
 import { register } from "./registry.js";
 import type { OperationResult } from "./types.js";
 import { tryHandler } from "../utils/handler.js";
@@ -196,37 +197,144 @@ async function resolveViewFilterProperties(
   }
 }
 
-// Notion often returns property IDs, not property names, in saved view filters.
-// Data source property IDs may themselves be percent-encoded in API responses.
-// Canonicalize both filters against the same source schema before declaring an
-// exact match, otherwise a safe rerun can spuriously conflict with its own view.
-function canonicalViewFilter(
-  filter: unknown,
+// Notion often returns property IDs, not property names, in saved view filters,
+// sorts, and view configurations. Data source property IDs may themselves be
+// percent-encoded in API responses. Canonicalize property selectors against the
+// same source schema before declaring an exact match, otherwise a safe rerun can
+// spuriously conflict or miss configuration/sort drift.
+function buildPropertyAliasMap(
   properties: Record<string, { id?: string }> = {}
-): string {
+): { aliases: Map<string, string>; ambiguous: string[] } {
   const decodeId = (value: string): string => {
     try { return decodeURIComponent(value); } catch { return value; }
   };
   const aliases = new Map<string, string>();
+  const owners = new Map<string, string>();
+  const ambiguous = new Set<string>();
   for (const [name, config] of Object.entries(properties)) {
-    const id = decodeId(config.id ?? name);
-    aliases.set(name, id);
-    if (config.id) aliases.set(config.id, id);
-    aliases.set(id, id);
+    const rawId = typeof config.id === "string" && config.id.length > 0 ? config.id : name;
+    const id = decodeId(rawId);
+    for (const alias of new Set([name, rawId, id])) {
+      if (owners.has(alias) && owners.get(alias) !== name) {
+        ambiguous.add(alias);
+      } else {
+        owners.set(alias, name);
+        aliases.set(alias, id);
+      }
+    }
   }
-  const normalize = (value: unknown): unknown => {
-    if (Array.isArray(value)) return value.map(normalize);
-    if (!value || typeof value !== "object") return value;
-    return Object.fromEntries(
-      Object.entries(value as Record<string, unknown>).map(([key, item]) => [
+  return { aliases, ambiguous: [...ambiguous].sort() };
+}
+
+const VIEW_CONFIG_PROPERTY_KEYS = new Set([
+  "property",
+  "property_id",
+  "date_property_id",
+  "end_date_property_id",
+  "map_by",
+  "x_axis_property_id",
+  "y_axis_property_id",
+  "toggle_column_id",
+]);
+
+const RESPONSE_ONLY_CONFIG_KEYS = new Set([
+  "property_name",
+  "date_property_name",
+  "end_date_property_name",
+  "map_by_property_name",
+]);
+
+function normalizePropertySelectors(
+  value: unknown,
+  aliases: Map<string, string>,
+  keys: ReadonlySet<string>,
+  options?: { stripResponseOnly?: boolean; stripReferenceLineIds?: boolean }
+): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => normalizePropertySelectors(item, aliases, keys, options));
+  }
+  if (!value || typeof value !== "object") return value;
+  const entries: Array<[string, unknown]> = [];
+  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    if (options?.stripResponseOnly && RESPONSE_ONLY_CONFIG_KEYS.has(key)) continue;
+    if (key === "reference_lines" && Array.isArray(item) && options?.stripReferenceLineIds) {
+      entries.push([
         key,
-        key === "property" && typeof item === "string"
-          ? (aliases.get(item) ?? item)
-          : normalize(item),
-      ])
-    );
-  };
-  return stableStringify(normalize(filter ?? null));
+        item.map((line) => {
+          if (!line || typeof line !== "object" || Array.isArray(line)) return line;
+          const { id: _dropId, ...rest } = line as Record<string, unknown>;
+          void _dropId;
+          return rest;
+        }),
+      ]);
+      continue;
+    }
+    entries.push([
+      key,
+      keys.has(key) && typeof item === "string"
+        ? (aliases.get(item) ?? item)
+        : normalizePropertySelectors(item, aliases, keys, options),
+    ]);
+  }
+  return Object.fromEntries(entries);
+}
+
+function canonicalViewFilter(
+  filter: unknown,
+  aliases: Map<string, string>
+): string {
+  return stableStringify(normalizePropertySelectors(filter ?? null, aliases, new Set(["property"])));
+}
+
+function canonicalViewSorts(
+  sorts: unknown,
+  aliases: Map<string, string>
+): string {
+  if (sorts == null || (Array.isArray(sorts) && sorts.length === 0)) return stableStringify(null);
+  // An unexpected non-array response is unverified, not an empty sort list.
+  // Preserve its shape so an explicit caller sort cannot falsely match it.
+  if (!Array.isArray(sorts)) return stableStringify(sorts);
+  // A provider may omit a requested timestamp sort from saved readback.
+  // That is not evidence of matching order: preserve timestamp identity and
+  // direction as supplied, and let missing readback remain unverified.
+  return stableStringify(normalizePropertySelectors(sorts, aliases, new Set(["property"])));
+}
+
+function normalizedViewConfiguration(configuration: unknown, aliases: Map<string, string>): unknown {
+  return normalizePropertySelectors(configuration ?? null, aliases, VIEW_CONFIG_PROPERTY_KEYS, {
+    stripResponseOnly: true,
+    stripReferenceLineIds: true,
+  });
+}
+
+// Saved views may include provider defaults and metadata not supplied by the
+// caller. Compare requested keys only, at every nested object level. Missing
+// requested fields and changed requested values still fail closed.
+function projectRequestedShape(saved: unknown, requested: unknown): unknown {
+  if (Array.isArray(requested)) {
+    if (!Array.isArray(saved)) return saved;
+    // Configuration arrays are ordered, caller-controlled values (including
+    // chart reference lines). Ignore provider-added object keys within items,
+    // not additional/reordered/duplicate items without evidence they are defaults.
+    if (saved.length !== requested.length) return saved;
+    return saved.map((item, i) => projectRequestedShape(item, requested[i]));
+  }
+  if (requested !== null && typeof requested === "object" && !Array.isArray(requested)) {
+    if (!saved || typeof saved !== "object" || Array.isArray(saved)) return saved;
+    return Object.fromEntries(Object.keys(requested).map((key) => [
+      key, projectRequestedShape((saved as Record<string, unknown>)[key],
+        (requested as Record<string, unknown>)[key]),
+    ]));
+  }
+  return saved;
+}
+
+function viewConfigurationMatches(saved: unknown, requested: unknown,
+  aliases: Map<string, string>): boolean {
+  const normalizedRequested = normalizedViewConfiguration(requested, aliases);
+  const normalizedSaved = normalizedViewConfiguration(saved, aliases);
+  return stableStringify(projectRequestedShape(normalizedSaved, normalizedRequested)) ===
+    stableStringify(normalizedRequested);
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -453,20 +561,75 @@ register({
 // create_view
 // ──────────────────────────────────────────────────────────────────────────
 
-// Serialize check-then-create Dashboard mutations inside this server process.
-// No local mutex can coordinate separate MCP servers or external Notion writers.
-const dashboardWrites = new Map<string, Promise<void>>();
-// A completed create whose membership readback lagged must not be retried as
-// a fresh create in this process. Keep the ID until a later read confirms it.
-const pendingDashboardWidgetIds = new Map<string, string>();
+// Serialize check-then-create Dashboard mutations per authorization and
+// dashboard inside this process. Separate credentials/processes/external
+// writers are not coordinated by this mutex.
+type AuthorizationPartition = ReturnType<typeof clientAuthorizationPartition>;
+const dashboardWrites = new Map<AuthorizationPartition, Map<string, Promise<void>>>();
 
-function serializeDashboardWrite<T>(viewId: string, run: () => Promise<T>): Promise<T> {
-  const previous = dashboardWrites.get(viewId) ?? Promise.resolve();
+// An unresolved create may have committed even when the SDK never returned an ID.
+// Install the unknown-result hold BEFORE the mutation; keep it until native
+// readback reconciles the same-name view. Reads do not allocate partitions.
+// Never retain a map reference across an SDK await: another dashboard may
+// have removed the partition's final entry in the meantime.
+type PendingWidget = { kind: "unknown" } | { kind: "known"; id: string };
+
+// Version-matched @notionhq/client APIResponseError denotes an actual Notion
+// response, unlike timeout/connection/unknown-HTTP errors. Only explicit
+// noncommit response statuses clear a prearmed hold. Notion documents 429 and
+// 529 as requests it did not execute; write retries use the same distinction.
+function definitelyRejectedViewMutation(error: unknown): boolean {
+  if (!APIResponseError.isAPIResponseError(error)) return false;
+  if ([400, 401, 403, 404].includes(error.status)) return true;
+  return (error.status === 429 && error.code === APIErrorCode.RateLimited) ||
+    (error.status === 529 && error.code === APIErrorCode.ServiceOverload);
+}
+
+// Safe categories only: no provider message/body, credentials, or raw URLs.
+function safeViewMutationFailure(error: unknown): string {
+  if (APIResponseError.isAPIResponseError(error)) return `notion_${error.code}`;
+  if (RequestTimeoutError.isRequestTimeoutError(error)) return "sdk_timeout";
+  if (UnknownHTTPResponseError.isUnknownHTTPResponseError(error)) return "unclassified_http";
+  return "unclassified";
+}
+
+const pendingWidgetsByAuthorization = new Map<AuthorizationPartition, Map<string, PendingWidget>>();
+function rememberPendingWidget(partition: AuthorizationPartition, key: string, pendingWidget: PendingWidget): void {
+  let pending = pendingWidgetsByAuthorization.get(partition);
+  if (!pending) {
+    pending = new Map();
+    pendingWidgetsByAuthorization.set(partition, pending);
+  }
+  pending.set(key, pendingWidget);
+}
+
+function forgetPendingWidget(partition: AuthorizationPartition, key: string): void {
+  const pending = pendingWidgetsByAuthorization.get(partition);
+  if (!pending) return;
+  pending.delete(key);
+  if (pending.size === 0) pendingWidgetsByAuthorization.delete(partition);
+}
+
+function serializeDashboardWrite<T>(
+  partition: AuthorizationPartition, viewId: string, run: () => Promise<T>
+): Promise<T> {
+  let writes = dashboardWrites.get(partition);
+  if (!writes) {
+    writes = new Map();
+    dashboardWrites.set(partition, writes);
+  }
+  const queue = writes;
+  const previous = queue.get(viewId) ?? Promise.resolve();
   const current = previous.then(run, run);
   const settled = current.then(() => {}, () => {});
-  dashboardWrites.set(viewId, settled);
+  queue.set(viewId, settled);
   void settled.then(() => {
-    if (dashboardWrites.get(viewId) === settled) dashboardWrites.delete(viewId);
+    // Only the current tail may remove its queue; never remove newer work.
+    if (queue.get(viewId) !== settled) return;
+    queue.delete(viewId);
+    if (queue.size === 0 && dashboardWrites.get(partition) === queue) {
+      dashboardWrites.delete(partition);
+    }
   });
   return current;
 }
@@ -568,7 +731,6 @@ register({
     data_source_id, database_id, view_id, placement,
     name, type, where, filter, sorts, configuration, verbose,
   }) => {
-    const run = async (): Promise<OperationResult<unknown>> => {
     if (REQUIRES_CONFIG[type] && configuration === undefined) {
       return { ok: false, error: {
         code: "missing_view_config",
@@ -590,7 +752,21 @@ register({
     const conflict = viewFilterConflict(where, filter);
     if (conflict) return { ok: false, error: conflict };
     const notion = await getClient();
+    const partition = clientAuthorizationPartition(notion);
+    const run = async (): Promise<OperationResult<unknown>> => {
     if (view_id) {
+      // Raw create_view must not bypass an uncertain ensure_dashboard_widget
+      // or earlier raw create_view mutation in the same authorization scope.
+      const previous = pendingWidgetsByAuthorization.get(partition);
+      const unresolved = [...(previous?.keys() ?? [])].some((key) => {
+        const [dashboardId, widgetName] = JSON.parse(key);
+        return dashboardId === view_id && widgetName === name;
+      });
+      if (unresolved) return { ok: false, error: {
+        code: "dashboard_widget_verification_pending",
+        message: `Widget "${name}" has an unresolved creation on this Dashboard.`,
+        fix: "Reconcile native membership via ensure_dashboard_widget before creating again.",
+      } };
       const dashboard = await notion.views.retrieve({ view_id });
       const error = checkDashboardCapacity(dashboard, placement);
       if (error) return { ok: false, error };
@@ -621,10 +797,37 @@ register({
       ...(sorts !== undefined ? { sorts } : {}),
       ...(configuration !== undefined ? { configuration } : {}),
     };
-    const view = await notion.views.create(asSdk<CreateViewBody>(body));
+    const pendingKey = view_id ? JSON.stringify([view_id, name, resolved.data_source_id]) : null;
+    if (pendingKey) rememberPendingWidget(partition, pendingKey, { kind: "unknown" });
+    let view;
+    try {
+      view = await notion.views.create(asSdk<CreateViewBody>(body));
+    } catch (error) {
+      if (!pendingKey) throw error;
+      if (definitelyRejectedViewMutation(error)) {
+        forgetPendingWidget(partition, pendingKey);
+        throw error; // Preserve the safely normalized definitive SDK rejection.
+      }
+      return { ok: false, error: {
+        code: "dashboard_widget_verification_pending",
+        message: `Widget "${name}" may have been created but the mutation response is unknown.`,
+        fix: `Reconcile native membership before another create (failure: ${safeViewMutationFailure(error)}).`,
+      } };
+    }
+    if (pendingKey) {
+      if (!view || typeof view.id !== "string" || !view.id) return { ok: false, error: {
+        code: "dashboard_widget_verification_pending",
+        message: "The Dashboard create response lacked a usable widget ID.",
+        fix: "Reconcile native Dashboard membership before another create.",
+      } };
+      // The returned ID proves which mutation succeeded, not that Dashboard
+      // membership is already visible. Preserve the exact-ID hold until a
+      // subsequent ensure_dashboard_widget proves native membership/settings.
+      rememberPendingWidget(partition, pendingKey, { kind: "known", id: view.id });
+    }
     return { ok: true, data: slimView(view, verbose ?? false) };
     };
-    return view_id ? serializeDashboardWrite(view_id, run) : run();
+    return view_id ? serializeDashboardWrite(partition, view_id, run) : run();
   }),
 });
 
@@ -662,7 +865,6 @@ register({
     view_id, data_source_id, placement, name, type, where, filter,
     sorts, configuration, verbose, dry_run,
   }): Promise<OperationResult<unknown>> => {
-    const run = async (): Promise<OperationResult<unknown>> => {
     if (type === "dashboard") return { ok: false, error: {
       code: "nested_dashboard_not_supported",
       message: "A Dashboard widget cannot itself be another Dashboard.",
@@ -674,7 +876,10 @@ register({
     } };
     const conflict = viewFilterConflict(where, filter);
     if (conflict) return { ok: false, error: conflict };
+    // Capture the same client used for authorization and all queued SDK calls.
     const notion = await getClient();
+    const partition = clientAuthorizationPartition(notion);
+    const run = async (): Promise<OperationResult<unknown>> => {
     const dashboard = await notion.views.retrieve({ view_id });
     const target = dashboard as {
       type?: string; configuration?: { rows?: Array<{widgets?: Array<{view_id?: string}>}> };
@@ -692,13 +897,13 @@ register({
     );
     const fullViews = existingViews as Array<{
       id: string; name?: string; type?: string; data_source_id?: string;
-      filter?: unknown; dashboard_view_id?: string;
+      filter?: unknown; sorts?: unknown; configuration?: unknown; dashboard_view_id?: string;
     }>;
     const sameName = fullViews.filter((item) => item.name === name);
     const conflictError: OpError = {
       code: "dashboard_widget_conflict",
-      message: `Widget "${name}" exists with different source, type or filter (or is duplicated).`,
-      fix: "Inspect the existing widget and reconcile the intended source/filter before creating.",
+      message: `Widget "${name}" exists with different source, type, filter, sorts or configuration (or is duplicated).`,
+      fix: "Inspect the existing widget and reconcile the intended source, filter, sorts or configuration before creating.",
     };
     // Reject objective source/type conflicts and duplicates *before* asking
     // for a schema. Never interpret a foreign source's filter with ours.
@@ -707,19 +912,36 @@ register({
         sameName[0].type !== type || sameName[0].data_source_id !== data_source_id
       ))) return { ok: false, error: conflictError };
 
-    const pendingKey = JSON.stringify([view_id, name]);
-    const pendingId = pendingDashboardWidgetIds.get(pendingKey);
-    const pendingError: OpError | undefined = pendingId ? {
+    const pendingDashboardWidgetIds = pendingWidgetsByAuthorization.get(partition);
+    const pendingKey = JSON.stringify([view_id, name, data_source_id]);
+    // Same-name uniqueness is dashboard-wide within one authorization scope.
+    // A hidden create for another source must not expose its ID or permit a
+    // duplicate widget while membership readback is still uncertain.
+    const otherSourcePending = [...(pendingDashboardWidgetIds?.keys() ?? [])].some((key) => {
+      const [dashboardId, widgetName, sourceId] = JSON.parse(key);
+      return dashboardId === view_id && widgetName === name && sourceId !== data_source_id;
+    });
+    if (otherSourcePending) return { ok: false, error: {
       code: "dashboard_widget_verification_pending",
-      message: `Widget "${name}" was created as ${pendingId}, but membership is not yet verifiable.`,
-      fix: "Inspect the Dashboard and created widget before attempting another creation.",
+      message: "A same-name widget creation for another data source is not yet verified.",
+      fix: "Reconcile the earlier creation before creating another same-name widget.",
+    } };
+    const pendingWidget = pendingDashboardWidgetIds?.get(pendingKey);
+    const pendingError: OpError | undefined = pendingWidget ? {
+      code: "dashboard_widget_verification_pending",
+      message: pendingWidget.kind === "known"
+        ? `Widget "${name}" was created as ${pendingWidget.id}, but its identity, membership or saved settings are not yet verifiable.`
+        : `Widget "${name}" may have been created, but the create response was lost before its ID could be verified.`,
+      fix: "Reconcile native Dashboard membership and saved settings before attempting another creation.",
     } : undefined;
-    // If the last create has not appeared in Dashboard membership yet, do not
-    // issue a schema request or another create; preserve the uncertainty HOLD.
-    if (pendingError && sameName.length === 0) return { ok: false, error: pendingError };
+    // A lost create response has no widget ID. Preserve the HOLD until exactly
+    // one matching native widget appears; never interpret an empty read as no write.
+    if (pendingError && (sameName.length === 0 ||
+        (pendingWidget?.kind === "known" && sameName[0].id !== pendingWidget.id)))
+      return { ok: false, error: pendingError };
 
     const needsPropertyMapping = sameName.length === 1 &&
-      (filter != null || sameName[0].filter != null);
+      (filter != null || sameName[0].filter != null || sorts !== undefined || configuration !== undefined);
     const propertyResult = (where !== undefined || needsPropertyMapping)
       ? await resolveViewFilterProperties(notion, data_source_id)
       : { ok: true as const, properties: {} as ViewFilterProperties };
@@ -727,15 +949,34 @@ register({
     const properties = propertyResult.properties;
     const compiled = compileViewFilter(where, filter, properties);
     if (!compiled.ok) return { ok: false, error: compiled.error };
-    const expectedFilter = canonicalViewFilter(compiled.filter, properties);
+    const mapping = buildPropertyAliasMap(properties);
+    // Alias uniqueness is needed to compare a saved widget, not to create a
+    // new one. A source may legitimately have a property named another ID.
+    if (sameName.length === 1 && mapping.ambiguous.length > 0) return { ok: false, error: {
+      code: "dashboard_widget_property_alias_ambiguous",
+      message: `Ambiguous data source property aliases: ${mapping.ambiguous.join(", ")}.`,
+      fix: "Inspect the source property names and IDs before reconciling the widget.",
+    } };
+    const driftFields = (item: (typeof fullViews)[number], aliases = mapping.aliases): string[] => {
+      const drifted: string[] = [];
+      if (canonicalViewFilter(item.filter, aliases) !== canonicalViewFilter(compiled.filter, aliases)) drifted.push("filter");
+      if (sorts !== undefined && canonicalViewSorts(item.sorts, aliases) !== canonicalViewSorts(sorts, aliases)) drifted.push("sorts");
+      if (configuration !== undefined && !viewConfigurationMatches(item.configuration, configuration, aliases)) drifted.push("configuration");
+      return drifted;
+    };
     const matches = sameName.filter((item) =>
       item.type === type && item.data_source_id === data_source_id &&
-      canonicalViewFilter(item.filter, properties) === expectedFilter
+      driftFields(item).length === 0
     );
-    if (sameName.length === 1 && matches.length === 0)
-      return { ok: false, error: conflictError };
+    if (sameName.length === 1 && matches.length === 0) {
+      const drifted = driftFields(sameName[0]);
+      return { ok: false, error: {
+        ...conflictError,
+        message: `Widget "${name}" exists with drifted ${drifted.join(", ")}.`,
+      } };
+    }
     if (matches.length === 1) {
-      pendingDashboardWidgetIds.delete(pendingKey);
+      forgetPendingWidget(partition, pendingKey);
       return {
         ok: true, data: { action: "existing", widget: slimView(matches[0], verbose ?? false), verified: true },
       };
@@ -746,13 +987,36 @@ register({
       action: "would_create", dashboard_view_id: view_id,
       data_source_id, name, type, placement: placement ?? { type: "new_row" },
     } };
-    const created = await notion.views.create(asSdk<CreateViewBody>({
-      view_id, data_source_id, name, type,
-      ...(placement ? { placement } : {}),
-      ...(compiled.filter !== undefined ? { filter: compiled.filter } : {}),
-      ...(sorts ? { sorts } : {}),
-      ...(configuration !== undefined ? { configuration } : {}),
-    }));
+    // Arm before Send: a timeout or transport disconnect can conceal a
+    // successful Notion mutation, even though the SDK returns no widget ID.
+    rememberPendingWidget(partition, pendingKey, { kind: "unknown" });
+    let created;
+    try {
+      created = await notion.views.create(asSdk<CreateViewBody>({
+        view_id, data_source_id, name, type,
+        ...(placement ? { placement } : {}),
+        ...(compiled.filter !== undefined ? { filter: compiled.filter } : {}),
+        ...(sorts ? { sorts } : {}),
+        ...(configuration !== undefined ? { configuration } : {}),
+      }));
+    } catch (error) {
+      if (definitelyRejectedViewMutation(error)) {
+        forgetPendingWidget(partition, pendingKey);
+        throw error; // A verified provider rejection cannot have committed.
+      }
+      return { ok: false, error: {
+        code: "dashboard_widget_verification_pending",
+        message: `Widget "${name}" may have been created, but its mutation response is unavailable.`,
+        fix: `Reconcile native membership and settings; do not retry (failure: ${safeViewMutationFailure(error)}).`,
+      } };
+    }
+    if (!created || typeof created.id !== "string" || !created.id) {
+      return { ok: false, error: {
+        code: "dashboard_widget_verification_pending",
+        message: "Notion returned a create result without a verifiable widget ID.",
+        fix: "Inspect Dashboard membership and reconcile before another creation.",
+      } };
+    }
     // Read-after-write verification is best effort; a successful mutation
     // must NEVER be represented as a failed create merely because reads lag.
     let verified = false;
@@ -760,17 +1024,31 @@ register({
       const child = await notion.views.retrieve({ view_id: created.id });
       const parent = await notion.views.retrieve({ view_id });
       const p = parent as { configuration?: { rows?: Array<{ widgets?: Array<{view_id?: string}> }> } };
-      verified = (child as {dashboard_view_id?: string}).dashboard_view_id === view_id &&
-        Boolean(p.configuration?.rows?.some((r) => r.widgets?.some((w) => w.view_id === created.id)));
+      const saved = child as (typeof fullViews)[number];
+      // A membership receipt alone does not establish the requested settings.
+      // Resolve aliases after creation if the preflight did not need a schema.
+      let readbackMapping = mapping;
+      let schemaVerified = true;
+      if (Object.keys(properties).length === 0 &&
+          (compiled.filter != null || saved.filter != null || sorts !== undefined || configuration !== undefined)) {
+        const readbackProperties = await resolveViewFilterProperties(notion, data_source_id);
+        schemaVerified = readbackProperties.ok;
+        if (readbackProperties.ok) readbackMapping = buildPropertyAliasMap(readbackProperties.properties);
+      }
+      verified = schemaVerified && readbackMapping.ambiguous.length === 0 &&
+        saved.id === created.id && saved.name === name && saved.type === type &&
+        saved.data_source_id === data_source_id && saved.dashboard_view_id === view_id &&
+        Boolean(p.configuration?.rows?.some((r) => r.widgets?.some((w) => w.view_id === created.id))) &&
+        driftFields(saved, readbackMapping.aliases).length === 0;
     } catch { /* The created id remains authoritative; do not retry blindly. */ }
-    if (verified) pendingDashboardWidgetIds.delete(pendingKey);
-    else pendingDashboardWidgetIds.set(pendingKey, created.id);
+    if (verified) forgetPendingWidget(partition, pendingKey);
+    else rememberPendingWidget(partition, pendingKey, { kind: "known", id: created.id });
     return { ok: true, data: {
       action: "created", widget: slimView(created, verbose ?? false), verified,
       ...(verified ? {} : { verification_required: true }),
     } };
     };
-    return serializeDashboardWrite(view_id, run);
+    return serializeDashboardWrite(partition, view_id, run);
   }),
 });
 
