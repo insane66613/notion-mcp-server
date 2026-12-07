@@ -74,20 +74,42 @@ function inventoryAllFiles(root) {
 const lockfileBytes = readFileSync(resolve(repoRoot, "package-lock.json"));
 const lockfile = JSON.parse(lockfileBytes.toString("utf8"));
 const lockedTs = lockfile.packages?.["node_modules/typescript"];
-if (lockedTs?.version !== "7.0.2" || typeof lockedTs.integrity !== "string" ||
-    !lockedTs.integrity.startsWith("sha512-")) {
+if (lockedTs?.version !== "7.0.2" ||
+    lockedTs.integrity !== "sha512-8FYau96o3NKOhbjKi/qNvG/W5jhzxkbdm5sj9AbZ/5T5sWqn3hJgLfGx27sRKZWTvyzCP8dLRBTf5tBTSRVUNA==") {
   throw new Error("Unexpected or missing pinned TypeScript package integrity");
 }
 const lockfileSha256 = sha256(lockfileBytes);
 const isolatedInstall = mkdtempSync(join(tmpdir(), "notion-protected-lock-install-"));
 let compilerVersion, compilerSha256, compilerPackageSha256, compilerPackageFileCount;
+let npmVersion, npmPackageSha256, npmPackageFileCount, sourceArchiveSha256, envelopeSourceHashes;
+let exactSourceRebuild;
 try {
-  for (const file of ["package.json", "package-lock.json"]) {
-    copyFileSync(resolve(repoRoot, file), resolve(isolatedInstall, file));
+  // The archive is created from the immutable Git commit, not mutable working
+  // files. Source/dependencies are subsequently compiled inside this snapshot.
+  const gitArchive = execFileSync("git", ["-C", repoRoot, "archive", "--format=tar", sourceSha],
+    { maxBuffer: 64 * 1024 * 1024, timeout: 15000 });
+  sourceArchiveSha256 = sha256(gitArchive);
+  const systemTar = resolve(process.env.SystemRoot || "C:/Windows", "System32/tar.exe");
+  if (!existsSync(systemTar)) throw new Error("Trusted Windows tar utility not found");
+  execFileSync(systemTar, ["-xf", "-", "-C", isolatedInstall],
+    { input: gitArchive, timeout: 15000, maxBuffer: 8 * 1024 * 1024 });
+  if (sha256(readFileSync(resolve(isolatedInstall, "package-lock.json"))) !== lockfileSha256) {
+    throw new Error("Git source archive lockfile differs from checked-out source");
   }
-  const commandProcessor = process.env.ComSpec || "cmd.exe";
-  execFileSync(commandProcessor,
-    ["/d", "/s", "/c", "npm ci --offline --ignore-scripts --no-audit --no-fund"],
+  envelopeSourceHashes = new Map(["LICENSE", "README.md", "package.json"]
+    .map((file) => [file, sha256(readFileSync(resolve(isolatedInstall, file)))]));
+  // Invoke npm through an explicit location bound to the running Node binary.
+  // Never resolve npm or the command processor from PATH/ComSpec.
+  const npmRoot = resolve(dirname(process.execPath), "node_modules/npm");
+  const npmCli = resolve(npmRoot, "bin/npm-cli.js");
+  const npmPkg = JSON.parse(readFileSync(resolve(npmRoot, "package.json"), "utf8"));
+  if (npmPkg.version !== "11.17.0") throw new Error("Unexpected npm version for protected build");
+  npmVersion = npmPkg.version;
+  const npmFiles = inventoryAllFiles(npmRoot);
+  npmPackageFileCount = npmFiles.size;
+  npmPackageSha256 = sha256(Buffer.from([...npmFiles].sort((a,b) => a[0].localeCompare(b[0]))
+    .map(([path, hash]) => path + ":" + hash).join("\n")));
+  execFileSync(process.execPath, [npmCli, "ci", "--offline", "--ignore-scripts", "--no-audit", "--no-fund"],
     { cwd: isolatedInstall, encoding: "utf8", timeout: 120000, maxBuffer: 4 * 1024 * 1024 });
   const cleanTs = resolve(isolatedInstall, "node_modules/typescript");
   const localTs = resolve(repoRoot, "node_modules/typescript");
@@ -106,16 +128,22 @@ try {
     .map(([path, hash]) => path + ":" + hash).join("\n")));
   const compiler = resolve(cleanTs, "bin/tsc");
   compilerVersion = execFileSync(process.execPath, [compiler, "--version"], {
-    cwd: repoRoot, encoding: "utf8", timeout: 15000,
+    cwd: isolatedInstall, encoding: "utf8", timeout: 15000,
   }).trim();
   compilerSha256 = sha256(readFileSync(compiler));
   const independentBuildDir = resolve(isolatedInstall, "rebuild");
   mkdirSync(independentBuildDir, { recursive: true });
   execFileSync(process.execPath, [compiler,
-    "--project", resolve(repoRoot, "tsconfig.json"),
+    "--project", resolve(isolatedInstall, "tsconfig.json"),
     "--outDir", independentBuildDir,
-  ], { cwd: repoRoot, encoding: "utf8", timeout: 120000, maxBuffer: 4 * 1024 * 1024 });
+  ], { cwd: isolatedInstall, encoding: "utf8", timeout: 120000, maxBuffer: 4 * 1024 * 1024 });
+  const cleanFilesAfterCompile = inventoryAllFiles(cleanTs);
+  if (cleanFilesAfterCompile.size !== cleanFiles.size ||
+      [...cleanFiles].some(([path, hash]) => cleanFilesAfterCompile.get(path) !== hash)) {
+    throw new Error("Locked compiler package mutated during isolated build");
+  }
   const rebuilt = inventory(independentBuildDir);
+  exactSourceRebuild = rebuilt;
   if (rebuilt.size !== before.size) {
     throw new Error("Clean compiler source rebuild module count does not match candidate build");
   }
@@ -167,13 +195,20 @@ for (const [file, expected] of live) {
   if (!approvedChanges.has(file) && value.sha256 !== expected.sha256) {
     throw new Error("Unapproved composed module drift: " + file);
   }
+  if (approvedChanges.has(file) && value.sha256 !== exactSourceRebuild.get(file)?.sha256) {
+    throw new Error("Reviewed module changed since immutable source rebuild: " + file);
+  }
 }
 // Bind the complete published package envelope, not only its JavaScript.
 // npm pack is run with lifecycle scripts disabled; the archive verifier must
 // compare these exact source bytes and all 83 compiled modules after extraction.
 const packageEnvelope = ["LICENSE", "README.md", "package.json"].map((path) => {
   const bytes = readFileSync(resolve(repoRoot, path));
-  return { path, sha256: sha256(bytes), bytes: bytes.length };
+  const hash = sha256(bytes);
+  if (envelopeSourceHashes.get(path) !== hash) {
+    throw new Error("Published package envelope differs from exact Git source: " + path);
+  }
+  return { path, sha256: hash, bytes: bytes.length };
 });
 const pkg = JSON.parse(readFileSync(resolve(repoRoot, "package.json"), "utf8"));
 if (pkg.name !== "notion-mcp-server" || pkg.version !== "3.6.1" ||
@@ -194,6 +229,10 @@ const output = {
   compiler_entry_sha256: compilerSha256,
   compiler_package_sha256: compilerPackageSha256,
   compiler_package_file_count: compilerPackageFileCount,
+  npm_version: npmVersion,
+  npm_package_sha256: npmPackageSha256,
+  npm_package_file_count: npmPackageFileCount,
+  exact_source_git_archive_sha256: sourceArchiveSha256,
   locked_typescript_version: lockedTs.version,
   locked_typescript_integrity: lockedTs.integrity,
   locked_compiler_clean_install: true,
