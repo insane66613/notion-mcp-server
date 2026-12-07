@@ -51,34 +51,82 @@ function inventory(root) {
 }
 const live = inventory(liveRoot);
 const before = inventory(buildRoot);
-// Independently compile exact checked-in source to a NEW temporary output
-// directory. Every candidate byte must match this fresh compiler output;
-// otherwise an altered, stale or manually patched allowed module could pass
-// the incumbent drift allowlist without source provenance.
-const compiler = resolve(repoRoot, "node_modules", "typescript", "bin", "tsc");
-const compilerVersion = execFileSync(process.execPath, [compiler, "--version"], {
-  cwd: repoRoot, encoding: "utf8", timeout: 15000,
-}).trim();
-const compilerSha256 = sha256(readFileSync(compiler));
-const lockfileSha256 = sha256(readFileSync(resolve(repoRoot, "package-lock.json")));
-const independentBuildDir = mkdtempSync(join(tmpdir(), "notion-protected-rebuild-"));
+// A clean source and a second compilation alone cannot attest the installed
+// compiler: a modified local TypeScript package could generate both outputs.
+// Install exact pinned dependencies from the lockfile into a disposable
+// directory (no lifecycle scripts), then compare the ENTIRE installed
+// TypeScript package with that independently installed reference. Compile
+// using its own compiler implementation, not the mutable checkout copy.
+function inventoryAllFiles(root) {
+  const out = new Map();
+  function visit(dir) {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isSymbolicLink()) throw new Error("Symlink forbidden in compiler attestation");
+      if (entry.isDirectory()) { visit(full); continue; }
+      if (!entry.isFile()) throw new Error("Unsupported compiler package entry");
+      out.set(relative(root, full).replaceAll("\\", "/"), sha256(readFileSync(full)));
+    }
+  }
+  visit(root);
+  return out;
+}
+const lockfileBytes = readFileSync(resolve(repoRoot, "package-lock.json"));
+const lockfile = JSON.parse(lockfileBytes.toString("utf8"));
+const lockedTs = lockfile.packages?.["node_modules/typescript"];
+if (lockedTs?.version !== "7.0.2" || typeof lockedTs.integrity !== "string" ||
+    !lockedTs.integrity.startsWith("sha512-")) {
+  throw new Error("Unexpected or missing pinned TypeScript package integrity");
+}
+const lockfileSha256 = sha256(lockfileBytes);
+const isolatedInstall = mkdtempSync(join(tmpdir(), "notion-protected-lock-install-"));
+let compilerVersion, compilerSha256, compilerPackageSha256, compilerPackageFileCount;
 try {
+  for (const file of ["package.json", "package-lock.json"]) {
+    copyFileSync(resolve(repoRoot, file), resolve(isolatedInstall, file));
+  }
+  const commandProcessor = process.env.ComSpec || "cmd.exe";
+  execFileSync(commandProcessor,
+    ["/d", "/s", "/c", "npm ci --offline --ignore-scripts --no-audit --no-fund"],
+    { cwd: isolatedInstall, encoding: "utf8", timeout: 120000, maxBuffer: 4 * 1024 * 1024 });
+  const cleanTs = resolve(isolatedInstall, "node_modules/typescript");
+  const localTs = resolve(repoRoot, "node_modules/typescript");
+  const cleanFiles = inventoryAllFiles(cleanTs);
+  const localFiles = inventoryAllFiles(localTs);
+  if (!cleanFiles.size || cleanFiles.size !== localFiles.size) {
+    throw new Error("Installed TypeScript package file census mismatch");
+  }
+  for (const [path, hash] of cleanFiles) {
+    if (localFiles.get(path) !== hash) {
+      throw new Error("Locally installed TypeScript compiler differs from pinned lockfile package: " + path);
+    }
+  }
+  compilerPackageFileCount = cleanFiles.size;
+  compilerPackageSha256 = sha256(Buffer.from([...cleanFiles].sort((a,b) => a[0].localeCompare(b[0]))
+    .map(([path, hash]) => path + ":" + hash).join("\n")));
+  const compiler = resolve(cleanTs, "bin/tsc");
+  compilerVersion = execFileSync(process.execPath, [compiler, "--version"], {
+    cwd: repoRoot, encoding: "utf8", timeout: 15000,
+  }).trim();
+  compilerSha256 = sha256(readFileSync(compiler));
+  const independentBuildDir = resolve(isolatedInstall, "rebuild");
+  mkdirSync(independentBuildDir, { recursive: true });
   execFileSync(process.execPath, [compiler,
     "--project", resolve(repoRoot, "tsconfig.json"),
     "--outDir", independentBuildDir,
   ], { cwd: repoRoot, encoding: "utf8", timeout: 120000, maxBuffer: 4 * 1024 * 1024 });
   const rebuilt = inventory(independentBuildDir);
   if (rebuilt.size !== before.size) {
-    throw new Error("Clean source rebuild module count does not match candidate build");
+    throw new Error("Clean compiler source rebuild module count does not match candidate build");
   }
   for (const [file, reference] of before) {
     if (rebuilt.get(file)?.sha256 !== reference.sha256 ||
         rebuilt.get(file)?.bytes !== reference.bytes) {
-      throw new Error("Candidate compiled JavaScript lacks exact-source provenance: " + file);
+      throw new Error("Candidate JavaScript lacks locked-compiler source provenance: " + file);
     }
   }
 } finally {
-  rmSync(independentBuildDir, { recursive: true, force: true });
+  rmSync(isolatedInstall, { recursive: true, force: true });
 }
 if (live.size !== 83 || before.size !== 81) {
   throw new Error("Unexpected module census: live=" + live.size + " candidate=" + before.size);
@@ -120,8 +168,23 @@ for (const [file, expected] of live) {
     throw new Error("Unapproved composed module drift: " + file);
   }
 }
+// Bind the complete published package envelope, not only its JavaScript.
+// npm pack is run with lifecycle scripts disabled; the archive verifier must
+// compare these exact source bytes and all 83 compiled modules after extraction.
+const packageEnvelope = ["LICENSE", "README.md", "package.json"].map((path) => {
+  const bytes = readFileSync(resolve(repoRoot, path));
+  return { path, sha256: sha256(bytes), bytes: bytes.length };
+});
+const pkg = JSON.parse(readFileSync(resolve(repoRoot, "package.json"), "utf8"));
+if (pkg.name !== "notion-mcp-server" || pkg.version !== "3.6.1" ||
+    pkg.type !== "module" || pkg.bin?.["notion-mcp-server"] !== "build/index.js" ||
+    pkg.files?.length !== 1 || pkg.files[0] !== "build" ||
+    pkg.scripts?.prepare !== "npm run build" ||
+    pkg.dependencies?.["@notionhq/client"] !== "5.32.0") {
+  throw new Error("Published package runtime contract differs from approved protected baseline");
+}
 const output = {
-  schema_version: 1,
+  schema_version: 2,
   status: "COMPOSED_CANDIDATE_NOT_APPROVED_NOT_DEPLOYED",
   incumbent_release: "notionnow-20261206-controlled-dashboard-ae6fc42",
   source_commit: sourceSha,
@@ -129,7 +192,17 @@ const output = {
   compiled_source_verified: true,
   compiler_version: compilerVersion,
   compiler_entry_sha256: compilerSha256,
+  compiler_package_sha256: compilerPackageSha256,
+  compiler_package_file_count: compilerPackageFileCount,
+  locked_typescript_version: lockedTs.version,
+  locked_typescript_integrity: lockedTs.integrity,
+  locked_compiler_clean_install: true,
   package_lock_sha256: lockfileSha256,
+  package_envelope: packageEnvelope,
+  runtime_contract: {
+    name: pkg.name, version: pkg.version, type: pkg.type,
+    bin: pkg.bin["notion-mcp-server"], files: pkg.files,
+  },
   incumbent_module_count: live.size,
   candidate_module_count: before.size,
   composed_module_count: composed.size,
