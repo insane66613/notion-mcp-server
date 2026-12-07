@@ -2332,7 +2332,7 @@ describe("upload_file active HTML and uncertain phase boundary", () => {
     async (attach_as) => {
       setActiveTransport("stdio");
       notionStub.fileUploads.send.mockResolvedValue({
-        id: "fu-safe", status: "uploaded", content_type: "text/html",
+        id: "b18bd0fd-236e-49cc-8a7f-2cc9b2d712dd", status: "uploaded", content_type: "text/html",
       });
       notionStub.blocks.children.append.mockResolvedValue({ results: [{ id: "blk-1", type: "file" }] });
       const res = await dispatch("upload_file", {
