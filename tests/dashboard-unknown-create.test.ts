@@ -150,3 +150,70 @@ describe("known-ID and definitive rejection reconciliation", () => {
     },
   );
 });
+
+describe("definitive SDK view-creation rejection matrix", () => {
+  it.each([
+    ["create_view", 401, APIErrorCode.Unauthorized],
+    ["ensure_dashboard_widget", 401, APIErrorCode.Unauthorized],
+    ["create_view", 403, APIErrorCode.RestrictedResource],
+    ["ensure_dashboard_widget", 403, APIErrorCode.RestrictedResource],
+    ["create_view", 404, APIErrorCode.ObjectNotFound],
+    ["ensure_dashboard_widget", 404, APIErrorCode.ObjectNotFound],
+    ["create_view", 429, APIErrorCode.RateLimited],
+    ["ensure_dashboard_widget", 429, APIErrorCode.RateLimited],
+    ["create_view", 529, APIErrorCode.ServiceOverload],
+    ["ensure_dashboard_widget", 529, APIErrorCode.ServiceOverload],
+  ] as const)("clears the hold only for definitive %s SDK rejection %i", async (op, status, code) => {
+    const { request } = fixture(`dash-sdk-definitive-${op}-${status}`);
+    stub.views.create.mockRejectedValueOnce(new APIResponseError({
+      code, status, message: "Synthetic definitive rejection",
+      headers: new Headers(), rawBodyText: "{}",
+      additional_data: undefined, request_id: undefined,
+    }));
+    const first = await dispatch(op, request);
+    expect(first.ok).toBe(false);
+    expect(first.error?.code).not.toBe("dashboard_widget_verification_pending");
+    stub.views.create.mockResolvedValueOnce({ id: "eventually-created", name: request.name,
+      type: request.type, data_source_id: request.data_source_id, dashboard_view_id: request.view_id });
+    expect((await dispatch(op, request)).ok).toBe(true);
+    expect(stub.views.create).toHaveBeenCalledTimes(2);
+  });
+});
+
+
+describe("uncertain SDK and foreign view-creation errors", () => {
+  it.each([
+    ["create_view", 429, APIErrorCode.ValidationError],
+    ["ensure_dashboard_widget", 429, APIErrorCode.ValidationError],
+    ["create_view", 529, APIErrorCode.ValidationError],
+    ["ensure_dashboard_widget", 529, APIErrorCode.ValidationError],
+  ] as const)("retains an unresolved %s hold for mismatched HTTP %i", async (op, status, code) => {
+    const { request } = fixture(`dash-sdk-mismatch-${op}-${status}`);
+    stub.views.create.mockRejectedValueOnce(new APIResponseError({
+      code, status, message: "Synthetic status/code mismatch",
+      headers: new Headers(), rawBodyText: "{}",
+      additional_data: undefined, request_id: undefined,
+    }));
+    expect(await dispatch(op, request)).toMatchObject({
+      ok: false, error: { code: "dashboard_widget_verification_pending" },
+    });
+    expect(await dispatch(op, request)).toMatchObject({
+      ok: false, error: { code: "dashboard_widget_verification_pending" },
+    });
+    expect(stub.views.create).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["create_view", "ensure_dashboard_widget"] as const)(
+    "does not trust a foreign status-400 object in %s", async (op) => {
+      const { request } = fixture(`dash-sdk-foreign-${op}`);
+      stub.views.create.mockRejectedValueOnce({ status: 400, code: "validation_error" });
+      expect(await dispatch(op, request)).toMatchObject({
+        ok: false, error: { code: "dashboard_widget_verification_pending" },
+      });
+      expect(await dispatch(op, request)).toMatchObject({
+        ok: false, error: { code: "dashboard_widget_verification_pending" },
+      });
+      expect(stub.views.create).toHaveBeenCalledTimes(1);
+    },
+  );
+});
