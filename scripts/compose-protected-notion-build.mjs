@@ -103,7 +103,7 @@ try {
   const npmRoot = resolve(dirname(process.execPath), "node_modules/npm");
   const npmCli = resolve(npmRoot, "bin/npm-cli.js");
   const npmPkg = JSON.parse(readFileSync(resolve(npmRoot, "package.json"), "utf8"));
-  if (npmPkg.version !== "11.17.0") throw new Error("Unexpected npm version for protected build");
+  if (npmPkg.version !== "11.12.1") throw new Error("Unexpected Node-bundled npm version for protected build");
   npmVersion = npmPkg.version;
   const npmFiles = inventoryAllFiles(npmRoot);
   npmPackageFileCount = npmFiles.size;
