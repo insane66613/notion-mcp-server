@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { APIResponseError, isFullDatabase } from "../utils/notion-sdk-runtime.js";
+import { APIResponseError, APIErrorCode, RequestTimeoutError, UnknownHTTPResponseError, isFullDatabase } from "../utils/notion-sdk-runtime.js";
 import { getClient } from "../services/notion.js";
 import { clientAuthorizationPartition } from "../services/client-partition.js";
 import { register } from "./registry.js";
@@ -662,17 +662,38 @@ register({
 type AuthorizationPartition = ReturnType<typeof clientAuthorizationPartition>;
 const dashboardWrites = new Map<AuthorizationPartition, Map<string, Promise<void>>>();
 
-// Retain only genuinely pending IDs. Read paths must not allocate partitions.
-// Mutate the current map, never a reference captured across an SDK await:
-// another dashboard in the same authorization may have removed its last ID.
-const pendingWidgetsByAuthorization = new Map<AuthorizationPartition, Map<string, string>>();
-function rememberPendingWidget(partition: AuthorizationPartition, key: string, id: string): void {
+// A lost create response can conceal a committed Notion widget mutation.
+// Pre-arm an unknown hold BEFORE sending, and preserve it until exact native
+// membership/settings or a version-matched definitive rejection is observed.
+// A process-local hold alone is not crash-safe or cross-process durable.
+type PendingWidget = { kind: "unknown" } | { kind: "known"; id: string };
+
+// A verified provider rejection establishes that no widget was committed.
+// Unclassified transport outcomes, foreign status-shaped errors, and mismatched
+// status/code combinations remain unknown and must not permit replay.
+function definitelyRejectedViewMutation(error: unknown): boolean {
+  if (!APIResponseError.isAPIResponseError(error)) return false;
+  if ([400, 401, 403, 404].includes(error.status)) return true;
+  return (error.status === 429 && error.code === APIErrorCode.RateLimited) ||
+    (error.status === 529 && error.code === APIErrorCode.ServiceOverload);
+}
+
+// Do not echo provider bodies, credentials or URLs in a public operation error.
+function safeViewMutationFailure(error: unknown): string {
+  if (APIResponseError.isAPIResponseError(error)) return `notion_${error.code}`;
+  if (RequestTimeoutError.isRequestTimeoutError(error)) return "sdk_timeout";
+  if (UnknownHTTPResponseError.isUnknownHTTPResponseError(error)) return "unclassified_http";
+  return "unclassified";
+}
+
+const pendingWidgetsByAuthorization = new Map<AuthorizationPartition, Map<string, PendingWidget>>();
+function rememberPendingWidget(partition: AuthorizationPartition, key: string, widget: PendingWidget): void {
   let pending = pendingWidgetsByAuthorization.get(partition);
   if (!pending) {
     pending = new Map();
     pendingWidgetsByAuthorization.set(partition, pending);
   }
-  pending.set(key, id);
+  pending.set(key, widget);
 }
 
 function forgetPendingWidget(partition: AuthorizationPartition, key: string): void {
@@ -859,8 +880,21 @@ register({
     const conflict = viewFilterConflict(where, filter);
     if (conflict) return { ok: false, error: conflict };
     const notion = await getClient();
+    const partition = clientAuthorizationPartition(notion);
     const run = async (): Promise<OperationResult<unknown>> => {
     if (view_id) {
+      // Raw create_view must never bypass a pending ensure_dashboard_widget or
+      // another raw Dashboard creation in the same authorization partition.
+      const previous = pendingWidgetsByAuthorization.get(partition);
+      const unresolved = [...(previous?.keys() ?? [])].some((key) => {
+        const [dashboardId, widgetName] = JSON.parse(key);
+        return dashboardId === view_id && widgetName === name;
+      });
+      if (unresolved) return { ok: false, error: {
+        code: "dashboard_widget_verification_pending",
+        message: `Widget "${name}" has an unresolved creation on this Dashboard.`,
+        fix: "Reconcile native membership via ensure_dashboard_widget before creating again.",
+      } };
       const dashboard = await notion.views.retrieve({ view_id });
       const error = checkDashboardCapacity(dashboard, placement);
       if (error) return { ok: false, error };
@@ -895,10 +929,27 @@ register({
       ...(sorts !== undefined ? { sorts } : {}),
       ...(configuration !== undefined ? { configuration } : {}),
     };
+    // Only Dashboard widgets use the same-name unknown-create hold.
+    // Linked database block creation retains its separate protected path.
+    const pendingKey = view_id
+      ? JSON.stringify([view_id, name, resolved.data_source_id])
+      : null;
+    if (pendingKey) rememberPendingWidget(partition, pendingKey, { kind: "unknown" });
     let view: Awaited<ReturnType<typeof notion.views.create>>;
     try {
       view = await notion.views.create(asSdk<CreateViewBody>(body));
     } catch (error) {
+      if (pendingKey) {
+        if (definitelyRejectedViewMutation(error)) {
+          forgetPendingWidget(partition, pendingKey);
+          throw error;
+        }
+        return { ok: false, error: {
+          code: "dashboard_widget_verification_pending",
+          message: `Widget "${name}" may have been created, but its mutation response is unknown.`,
+          fix: `Reconcile native membership and settings before another create (failure: ${safeViewMutationFailure(error)}).`,
+        } };
+      }
       if (!create_database) throw error;
       // A definite 4xx rejection is not an ambiguous commit. Preserve the
       // native error; network loss and 5xx may happen after page mutation.
@@ -919,9 +970,21 @@ register({
         fix: `Do not retry or reissue create_view. Inspect page ${create_database.parent.page_id} for linked database blocks; reconcile the existing view and data source before considering another write.`,
       } };
     }
+    if (pendingKey) {
+      if (!view || typeof view.id !== "string" || !view.id.trim()) {
+        return { ok: false, error: {
+          code: "dashboard_widget_verification_pending",
+          message: "The Dashboard create response lacked a usable widget ID.",
+          fix: "Reconcile native Dashboard membership before another create.",
+        } };
+      }
+      // A returned ID is not proof that the Dashboard reflects the intended
+      // widget. Keep the exact-ID hold until ensure verifies native membership.
+      rememberPendingWidget(partition, pendingKey, { kind: "known", id: view.id });
+    }
     return { ok: true, data: slimView(view, verbose ?? false) };
     };
-    return view_id ? serializeDashboardWrite(clientAuthorizationPartition(notion), view_id, run) : run();
+    return view_id ? serializeDashboardWrite(partition, view_id, run) : run();
   }),
 });
 
@@ -1025,15 +1088,18 @@ register({
       message: "A same-name widget creation for another data source is not yet verified.",
       fix: "Reconcile the earlier creation before creating another same-name widget.",
     } };
-    const pendingId = pendingDashboardWidgetIds?.get(pendingKey);
-    const pendingError: OpError | undefined = pendingId ? {
+    const pendingWidget = pendingDashboardWidgetIds?.get(pendingKey);
+    const pendingError: OpError | undefined = pendingWidget ? {
       code: "dashboard_widget_verification_pending",
-      message: `Widget "${name}" was created as ${pendingId}, but its identity, membership or saved settings are not yet verifiable.`,
-      fix: "Inspect the Dashboard and created widget before attempting another creation.",
+      message: pendingWidget.kind === "known"
+        ? `Widget "${name}" was created as ${pendingWidget.id}, but its identity, membership or saved settings are not yet verifiable.`
+        : `Widget "${name}" may have been created, but its response was lost before its ID could be verified.`,
+      fix: "Reconcile native Dashboard membership and saved settings before attempting another creation.",
     } : undefined;
-    // If the last create has not appeared in Dashboard membership yet, do not
-    // issue a schema request or another create; preserve the uncertainty HOLD.
-    if (pendingError && (sameName.length === 0 || sameName[0].id !== pendingId))
+    // Preserve an unknown-ID hold while native membership is absent. If an
+    // exact-ID hold exists, a different matching widget must not clear it.
+    if (pendingError && (sameName.length === 0 ||
+        (pendingWidget?.kind === "known" && sameName[0].id !== pendingWidget.id)))
       return { ok: false, error: pendingError };
 
     const needsPropertyMapping = sameName.length === 1 &&
@@ -1083,13 +1149,36 @@ register({
       action: "would_create", dashboard_view_id: view_id,
       data_source_id, name, type, placement: placement ?? { type: "new_row" },
     } };
-    const created = await notion.views.create(asSdk<CreateViewBody>({
-      view_id, data_source_id, name, type,
-      ...(placement ? { placement } : {}),
-      ...(compiled.filter !== undefined ? { filter: compiled.filter } : {}),
-      ...(sorts ? { sorts } : {}),
-      ...(configuration !== undefined ? { configuration } : {}),
-    }));
+    // Prearm the unknown-result hold: Notion may have committed a widget even
+    // when a transport timeout prevents SDK receipt of the created ID.
+    rememberPendingWidget(partition, pendingKey, { kind: "unknown" });
+    let created: Awaited<ReturnType<typeof notion.views.create>>;
+    try {
+      created = await notion.views.create(asSdk<CreateViewBody>({
+        view_id, data_source_id, name, type,
+        ...(placement ? { placement } : {}),
+        ...(compiled.filter !== undefined ? { filter: compiled.filter } : {}),
+        ...(sorts ? { sorts } : {}),
+        ...(configuration !== undefined ? { configuration } : {}),
+      }));
+    } catch (error) {
+      if (definitelyRejectedViewMutation(error)) {
+        forgetPendingWidget(partition, pendingKey);
+        throw error;
+      }
+      return { ok: false, error: {
+        code: "dashboard_widget_verification_pending",
+        message: `Widget "${name}" may have been created, but its mutation response is unknown.`,
+        fix: `Reconcile native membership and settings before another create (failure: ${safeViewMutationFailure(error)}).`,
+      } };
+    }
+    if (!created || typeof created.id !== "string" || !created.id.trim()) {
+      return { ok: false, error: {
+        code: "dashboard_widget_verification_pending",
+        message: "The Dashboard create response lacked a usable widget ID.",
+        fix: "Reconcile native Dashboard membership before another create.",
+      } };
+    }
     // Read-after-write verification is best effort; a successful mutation
     // must NEVER be represented as a failed create merely because reads lag.
     let verified = false;
@@ -1115,7 +1204,7 @@ register({
         driftFields(saved, readbackMapping.aliases).length === 0;
     } catch { /* The created id remains authoritative; do not retry blindly. */ }
     if (verified) forgetPendingWidget(partition, pendingKey);
-    else rememberPendingWidget(partition, pendingKey, created.id);
+    else rememberPendingWidget(partition, pendingKey, { kind: "known", id: created.id });
     return { ok: true, data: {
       action: "created", widget: slimView(created, verbose ?? false), verified,
       ...(verified ? {} : { verification_required: true }),

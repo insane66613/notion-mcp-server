@@ -111,6 +111,24 @@ function unknownOperationError(name: string): OperationError {
   };
 }
 
+// The protected runtime has an atomic on-disk idempotency ledger, but it
+// only protects requests that supply an explicit stable key. A crash loses
+// the Dashboard's process-local pending-ID map. Require a durable caller key
+// before every Dashboard creation; dry-run inspection remains read-only.
+// This does not coordinate independent Notion credentials or external writers.
+function requiresProtectedDashboardKey(operationName: string, payload: RawPayload): boolean {
+  if (operationName !== "create_view" && operationName !== "ensure_dashboard_widget") return false;
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
+  const envelope = payload as Record<string, unknown>;
+  const items = Array.isArray(envelope.items) ? envelope.items : [payload];
+  return items.some((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+    const value = item as Record<string, unknown>;
+    return typeof value.view_id === "string" && value.view_id.trim().length > 0 &&
+      !(operationName === "ensure_dashboard_widget" && value.dry_run === true);
+  });
+}
+
 export async function dispatch(
   operationName: string,
   payload: RawPayload
@@ -131,6 +149,16 @@ async function dispatchWithinRequest(
 
   if (!isOperationAllowed(operationName)) {
     return { ok: false, error: operationNotAllowedError(operationName) };
+  }
+
+  if (protectedRuntimeEnabled() && requiresProtectedDashboardKey(operationName, payload) &&
+      !(typeof (payload as { idempotency_key?: unknown }).idempotency_key === "string" &&
+        (payload as { idempotency_key: string }).idempotency_key.trim().length > 0)) {
+    return { ok: false, error: {
+      code: "dashboard_idempotency_key_required",
+      message: "Protected Dashboard creation requires a stable idempotency_key before the provider mutation.",
+      fix: "Use one unique non-secret key for this Dashboard creation and preserve it across retries and restart reconciliation.",
+    } };
   }
 
   if (protectedRuntimeEnabled()) {

@@ -59,8 +59,22 @@ pending-ID guard lives in memory, not in a distributed transaction: another
 server process, a restart, a different credential accessing the same physical
 Dashboard, or an external Notion writer can still race. This does not partition
 the server-wide provider rate limiter or coordinate external writers.
-Keep a stable idempotency_key where supported; reconcile uncertain outcomes
-before retrying and do not run cross-case filter migrations.
+
+**Protected runtime durable-key requirement:** When the approved protected
+idempotency ledger is enabled, creating a Dashboard widget through
+`create_view` (`view_id` supplied) or `ensure_dashboard_widget` (without
+`dry_run:true`) requires a **stable, non-secret `idempotency_key`** at the
+single-operation or batch envelope. An unkeyed mutation is refused with
+`dashboard_idempotency_key_required` before the SDK is called. Read-only
+`dry_run:true` requires no key. For a given intended creation, preserve the
+exact same key and payload on every submission, including after restart.
+The protected on-disk ledger pre-arms before the downstream write and blocks
+the same key after ambiguous transport/process outcomes; it coordinates
+only processes using the same protected ledger path on one host. A *different*
+key, another credential or an external writer can still race. The ledger is
+retention-bounded and does not make Notion operations globally idempotent.
+Never rotate the key to bypass a pending/indeterminate receipt. Reconcile
+native membership and settings before any independent new mutation.
 
 The Dashboard layout's `configuration.rows[].widgets` is read-only:
 the API accepts placement at widget creation, not arbitrary updates to row
