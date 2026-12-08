@@ -3,11 +3,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   page: vi.fn(),
   block: vi.fn(),
+  dataSource: vi.fn(),
+  database: vi.fn(),
 }));
 vi.mock("../src/services/notion.js", () => ({
   getClient: vi.fn(async () => ({
     pages: { retrieveMarkdown: mocks.page },
     blocks: { retrieve: mocks.block },
+    dataSources: { retrieve: mocks.dataSource },
+    databases: { retrieve: mocks.database },
   })),
 }));
 import {
@@ -24,6 +28,8 @@ describe("context budget admission", () => {
   beforeEach(() => {
     mocks.page.mockReset().mockResolvedValue(complete("Original"));
     mocks.block.mockReset().mockResolvedValue({ parent: { type: "page_id", page_id: UNTRACKED } });
+    mocks.dataSource.mockReset();
+    mocks.database.mockReset();
     vi.stubEnv("NOTION_CONTEXT_PAGE_BUDGETS", JSON.stringify({ [ID]: 1000 }));
   });
   afterEach(() => vi.unstubAllEnvs());
@@ -256,6 +262,93 @@ describe("context budget admission", () => {
     expect(result).toMatchObject({ ok: false, error: { code: "context_ancestry_cycle_hold" } });
     expect(handler).not.toHaveBeenCalled();
   });
+  it("permits an unrelated database-backed page after verifying its workspace parent", async () => {
+    const row = "33333333333333333333333333333333";
+    const source = "44444444444444444444444444444444";
+    const database = "55555555555555555555555555555555";
+    mocks.block.mockResolvedValueOnce({ parent: { type: "data_source_id", data_source_id: source } });
+    mocks.dataSource.mockResolvedValue({ parent: { type: "database_id", database_id: database } });
+    mocks.database.mockResolvedValue({ parent: { type: "workspace", workspace: true } });
+    const handler = vi.fn(async () => ({ ok: true }));
+    const result = await withContextBudget("append_blocks", { block_id: row, markdown: "normal" }, handler);
+    expect(result.ok).toBe(true);
+    expect(handler).toHaveBeenCalledOnce();
+    expect(mocks.dataSource).toHaveBeenCalledWith({ data_source_id: source });
+    expect(mocks.database).toHaveBeenCalledWith({ database_id: database });
+    expect(mocks.page).not.toHaveBeenCalled();
+  });
+
+  it("guards a budgeted ancestor across the data-source and database layers", async () => {
+    const row = "33333333333333333333333333333333";
+    const source = "44444444444444444444444444444444";
+    const database = "55555555555555555555555555555555";
+    mocks.block.mockResolvedValueOnce({ parent: { type: "data_source_id", data_source_id: source } });
+    mocks.dataSource.mockResolvedValue({ parent: { type: "database_id", database_id: database } });
+    mocks.database.mockResolvedValue({ parent: { type: "page_id", page_id: ID } });
+    const handler = vi.fn(async () => ({ ok: true }));
+    const result = await withContextBudget("append_blocks", { block_id: row, markdown: "new" }, handler);
+    expect(result.ok).toBe(true);
+    expect(handler).toHaveBeenCalledOnce();
+    expect(mocks.page).toHaveBeenCalledTimes(2);
+  });
+
+  it("blocks mixed writes inside a budgeted database without partial mutation", async () => {
+    const row = "33333333333333333333333333333333";
+    const source = "44444444444444444444444444444444";
+    const database = "55555555555555555555555555555555";
+    mocks.block.mockResolvedValueOnce({ parent: { type: "data_source_id", data_source_id: source } });
+    mocks.dataSource.mockResolvedValue({ parent: { type: "database_id", database_id: database } });
+    mocks.database.mockResolvedValue({ parent: { type: "page_id", page_id: ID } });
+    const handler = vi.fn(async () => ({ ok: true }));
+    const result = await withContextBudget("batch_mixed_blocks",
+      { operations: [{ op: "append", block_id: row, markdown: "new" }] }, handler);
+    expect(result).toMatchObject({ ok: false, error: { code: "context_mixed_batch_hold" } });
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it("holds malformed database parent without attempting a write", async () => {
+    const row = "33333333333333333333333333333333";
+    mocks.block.mockResolvedValueOnce({
+      parent: { type: "data_source_id", data_source_id: "44444444444444444444444444444444" },
+    });
+    mocks.dataSource.mockResolvedValue({ parent: { type: "database_id" } });
+    const handler = vi.fn(async () => ({ ok: true }));
+    const result = await withContextBudget("append_blocks", { block_id: row, markdown: "new" }, handler);
+    expect(result).toMatchObject({ ok: false, error: { code: "context_ancestry_unresolved_hold" } });
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it("does not trust a database row whose data source skips the database layer", async () => {
+    const row = "33333333333333333333333333333333";
+    mocks.block.mockResolvedValueOnce({
+      parent: { type: "data_source_id", data_source_id: "44444444444444444444444444444444" },
+    });
+    mocks.dataSource.mockResolvedValue({ parent: { type: "workspace", workspace: true } });
+    const handler = vi.fn(async () => ({ ok: true }));
+    const result = await withContextBudget("append_blocks", { block_id: row, markdown: "new" }, handler);
+    expect(result).toMatchObject({ ok: false, error: { code: "context_ancestry_unresolved_hold" } });
+    expect(mocks.database).not.toHaveBeenCalled();
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it("holds if data-source or database retrieval fails", async () => {
+    const row = "33333333333333333333333333333333";
+    const source = "44444444444444444444444444444444";
+    const database = "55555555555555555555555555555555";
+    mocks.block.mockResolvedValue({ parent: { type: "data_source_id", data_source_id: source } });
+    mocks.dataSource.mockRejectedValueOnce(new Error("not authorized"));
+    const handler = vi.fn(async () => ({ ok: true }));
+    await expect(withContextBudget("append_blocks", { block_id: row, markdown: "new" }, handler))
+      .rejects.toThrow("Unable to establish page ancestry");
+    expect(handler).not.toHaveBeenCalled();
+
+    mocks.dataSource.mockResolvedValue({ parent: { type: "database_id", database_id: database } });
+    mocks.database.mockRejectedValueOnce(new Error("not authorized"));
+    await expect(withContextBudget("append_blocks", { block_id: row, markdown: "new" }, handler))
+      .rejects.toThrow("Unable to establish page ancestry");
+    expect(handler).not.toHaveBeenCalled();
+  });
+
   it("serializes two same-page appends and rejects the second duplicate", async () => {
     const receipt = "RCP-20261208-SCCTX-R13-QUEUE";
     let persisted = "baseline";
