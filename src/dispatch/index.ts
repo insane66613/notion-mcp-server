@@ -12,7 +12,7 @@ import { begin, complete, release } from "./idempotency.js";
 import {
   attachIdempotencyReceipt, beginIdempotentRequest, completeIdempotentRequest,
   ephemeralIndeterminateReceipt, isIdempotencyInfrastructureError, markDownstreamAttempt,
-  recordItemOutcome,
+  recordItemOutcome, withProtectedMutationPhases,
 } from "./protected-idempotency.js";
 import { admissionError, requestBudgetExhausted, requestBudgetForecast, withCompensationBudget, withItem, withRequest } from "./protected-storm.js";
 import { protectedRuntimeEnabled } from "./protected-runtime.js";
@@ -422,8 +422,10 @@ async function runProtectedBatch(
       return attachIdempotencyReceipt({ ok: false, error: admission.error }, admission.receipt);
     }
     context = admission.context;
-    const { result } = await runItems(def, payload, atomic, context,
-      admission.action === "resume" ? admission.resume_items : undefined);
+    const { result } = await withProtectedMutationPhases(context, () =>
+      runItems(def, payload, atomic, context,
+        admission.action === "resume" ? admission.resume_items : undefined)) as
+        Awaited<ReturnType<typeof runItems>>;
     partialBatch = result;
     // An infrastructure failure during compensation means the durable ledger
     // cannot certify completion. Return the observed item outcomes, but keep

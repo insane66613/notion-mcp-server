@@ -11,6 +11,7 @@ import { stableStringify } from "../utils/stable-json.js";
 import { renderVisualComponent, VISUAL_COMPONENT_IDS } from "../visuals/component-registry.js";
 import { formatComponentCaption, parseComponentCaption } from "./html-blocks.js";
 import { uploadFile, renderTrustedVisualUpload } from "./files.js";
+import { beginProtectedMutationPhase, settleProtectedMutationPhase } from "../dispatch/protected-idempotency.js";
 import { VIEW_CONFIGURATION_SCHEMA, VIEW_TYPES } from "../schema/view-config.js";
 
 const READ_ONLY_LIMITATIONS = [
@@ -674,6 +675,9 @@ register({
       if (existing) {
         const notion = await getClient();
         const fileUploadId = (uploaded.data as { file_upload_id: string }).file_upload_id;
+        const updatePhase = await beginProtectedMutationPhase("dashboard.embed_update", {
+          block_id: String(existing.block_id), file_upload_id: fileUploadId,
+        });
         try {
           await notion.blocks.update({
             block_id: String(existing.block_id),
@@ -683,6 +687,9 @@ register({
               caption: [{ type: "text", text: { content: caption } }],
             },
           } as any);
+          await settleProtectedMutationPhase(updatePhase, {
+            block_id: String(existing.block_id), file_upload_id: fileUploadId,
+          });
         } catch {
           // Upload already happened; a lost update acknowledgment cannot be
           // converted into a retryable error or followed by another visual.

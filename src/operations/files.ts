@@ -24,6 +24,7 @@ import type {
 } from "../utils/notion-types.js";
 import { FILE_REF_PREFIX, blockFileRef, parseFileRef } from "../utils/file-ref.js";
 import { renderVisualComponent } from "../visuals/component-registry.js";
+import { beginProtectedMutationPhase, settleProtectedMutationPhase } from "../dispatch/protected-idempotency.js";
 import { notionId } from "../schema/id.js";
 import type { OperationError, OperationResult } from "./types.js";
 
@@ -777,6 +778,7 @@ export async function uploadFile({
       : attach_to.after
         ? { type: "after_block" as const, after_block: { id: attach_to.after } }
         : undefined;
+    const appendPhase = await beginProtectedMutationPhase("file_upload.embed_append", { file_upload_id: uploaded.id });
     try {
       const appended = await notion.blocks.children.append(
         asSdk<AppendBlockBody>({
@@ -802,6 +804,7 @@ export async function uploadFile({
           fix: `Do not append again and do not re-upload. Inspect child blocks of ${attach_to.block_id} read-only; native embeds read back as signed URLs, not original upload IDs. Automatic exact identity recovery is unsupported. Keep on HOLD without independent proof.`,
         },
       };
+      await settleProtectedMutationPhase(appendPhase, { file_upload_id: uploaded.id, block_id: blockId });
       return {
         ok: true,
         data: { ...data, block_id: blockId, block_type: kind },
@@ -869,11 +872,13 @@ export async function uploadFile({
     content_type: effectiveType,
     ...(effectiveMode === "multi" ? { number_of_parts: parts.length } : {}),
   };
+  const createPhase = await beginProtectedMutationPhase("file_upload.create");
   let created: Awaited<ReturnType<typeof notion.fileUploads.create>>;
   try { created = await notion.fileUploads.create(createBody); }
   catch (err) { return phaseError("create", err); }
   if (typeof created?.id !== "string" || !created.id.trim())
     return phaseError("create", new Error("Missing upload identity"));
+  await settleProtectedMutationPhase(createPhase, { file_upload_id: created.id });
   for (const [index, part] of parts.entries()) {
     const partNumber = effectiveMode === "multi" ? index + 1 : undefined;
     const sendBody: SendFileUploadBody = {
@@ -881,6 +886,7 @@ export async function uploadFile({
       file: { filename: effectiveFilename, data: new Blob([part], { type: effectiveType }) },
       ...(partNumber === undefined ? {} : { part_number: String(partNumber) }),
     };
+    const sendPhase = await beginProtectedMutationPhase("file_upload.send", { file_upload_id: created.id, part_number: partNumber });
     let sent: Awaited<ReturnType<typeof notion.fileUploads.send>>;
     try { sent = await notion.fileUploads.send(sendBody); }
     catch (err) { return phaseError("send", err, created.id, partNumber, parts.length); }
@@ -889,13 +895,16 @@ export async function uploadFile({
     const expectedStatus = effectiveMode === "single" ? "uploaded" : "pending";
     if (sent?.id !== created.id || sent.status !== expectedStatus)
       return phaseError("send", new Error("Unverified upload identity or status"), created.id, partNumber, parts.length);
+    await settleProtectedMutationPhase(sendPhase, { file_upload_id: created.id });
     if (effectiveMode === "single") return finish(sent);
   }
+  const completePhase = await beginProtectedMutationPhase("file_upload.complete", { file_upload_id: created.id });
   let completed: Awaited<ReturnType<typeof notion.fileUploads.complete>>;
   try { completed = await notion.fileUploads.complete({ file_upload_id: created.id }); }
   catch (err) { return phaseError("complete", err, created.id); }
   if (completed?.id !== created.id || completed.status !== "uploaded")
     return phaseError("complete", new Error("Unverified completed upload identity or status"), created.id);
+  await settleProtectedMutationPhase(completePhase, { file_upload_id: created.id });
   return finish(completed);
 }
 

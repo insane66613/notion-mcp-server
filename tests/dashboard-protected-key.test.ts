@@ -204,3 +204,182 @@ describe("R42 protected visual publication reuses the incumbent ledger", () => {
     expect(stub.fileUploads.create).not.toHaveBeenCalled();
   });
 });
+describe("R43 existing-ledger cross-key target fence", () => {
+  const PAGE = "3ab5030f-c6e5-801e-b170-cd93167dd607";
+  const original = {
+    component_type: "kpi_card",
+    props: { component_id: "case-overview", cards: [{ label: "Value", value: 1 }] },
+    attach_to_page_id: PAGE,
+  };
+  const packet = (visual: unknown, key: string) => ({ items: [visual], idempotency_key: key });
+
+  it("atomically refuses another key for the same normalized visual identity before any SDK call", async () => {
+    const first = await beginIdempotentRequest("render_visual_component", packet(original, "R43-alpha"), "R43-alpha");
+    expect(first.action).toBe("execute");
+    const colliding = { ...original, attach_to_page_id: PAGE.replace(/-/g, ""),
+      props: { ...original.props, cards: [{ label: "Value", value: 2 }] } };
+    const second = await beginIdempotentRequest("render_visual_component",
+      packet(colliding, "R43-beta"), "R43-beta");
+    expect(second).toMatchObject({
+      action: "rejected", error: { code: "target_reconciliation_required" },
+      receipt: { decision: "rejected", downstream_write_attempted: false },
+    });
+    expect(stub.fileUploads.create).not.toHaveBeenCalled();
+    expect(stub.blocks.children.append).not.toHaveBeenCalled();
+  });
+
+  it("normalizes an approved Notion Share-link to the same UUID target claim", async () => {
+    const first = await beginIdempotentRequest("render_visual_component", packet(original, "R43-link-original"), "R43-link-original");
+    expect(first.action).toBe("execute");
+    const pageLink = "https://www.notion.so/Case-" + PAGE.replace(/-/g, "") + "?pvs=4";
+    const second = await beginIdempotentRequest("render_visual_component",
+      packet({ ...original, attach_to_page_id: pageLink }, "R43-link-variant"), "R43-link-variant");
+    expect(second).toMatchObject({ action: "rejected",
+      error: { code: "target_reconciliation_required" } });
+  });
+  it("preserves an accepted target claim after completion so changing the key cannot duplicate", async () => {
+    const first = await beginIdempotentRequest("render_visual_component", packet(original, "R43-done"), "R43-done");
+    expect(first.action).toBe("execute");
+    if (first.action !== "execute") throw Error("Expected target owner");
+    const { completeIdempotentRequest } = await import("../src/dispatch/protected-idempotency.js");
+    await completeIdempotentRequest(first.context, { ok: true, data: { action: "created" } });
+    const replay = await beginIdempotentRequest("render_visual_component", packet(original, "R43-other"), "R43-other");
+    expect(replay).toMatchObject({
+      action: "rejected", error: { code: "target_reconciliation_required" },
+    });
+    expect(stub.fileUploads.create).not.toHaveBeenCalled();
+  });
+
+  it("admits distinct components on the same page without false target collisions", async () => {
+    const first = await beginIdempotentRequest("render_visual_component", packet(original, "R43-one"), "R43-one");
+    const other = { ...original, props: { ...original.props, component_id: "separate-metric" } };
+    const second = await beginIdempotentRequest("render_visual_component", packet(other, "R43-two"), "R43-two");
+    expect(first.action).toBe("execute");
+    expect(second.action).toBe("execute");
+  });
+
+  it("fences an overlapping dashboard manifest against a previous component claim", async () => {
+    const first = await beginIdempotentRequest("render_visual_component", packet(original, "R43-visual"), "R43-visual");
+    expect(first.action).toBe("execute");
+    const manifest = {
+      dashboard_id: "case-dashboard", target_page_id: PAGE,
+      visuals: [{ component_id: "case-overview", component_type: "kpi_card" }],
+      native_views: [],
+    };
+    const second = await beginIdempotentRequest("reconcile_dashboard", packet({ manifest }, "R43-manifest"), "R43-manifest");
+    expect(second).toMatchObject({ action: "rejected",
+      error: { code: "target_reconciliation_required" } });
+  });
+
+  it("fences different keys for a shared Dashboard view target", async () => {
+    const first = await beginIdempotentRequest("create_view", packet(request, "R43-view-a"), "R43-view-a");
+    expect(first.action).toBe("execute");
+    const second = await beginIdempotentRequest("ensure_dashboard_widget",
+      packet({ ...request, name: "Another" }, "R43-view-b"), "R43-view-b");
+    expect(second).toMatchObject({ action: "rejected",
+      error: { code: "target_reconciliation_required" } });
+  });
+
+  it("does not TTL-prune the only evidence for a protected target claim", async () => {
+    const { readFile, writeFile } = await import("node:fs/promises");
+    const { completeIdempotentRequest } = await import("../src/dispatch/protected-idempotency.js");
+    const first = await beginIdempotentRequest("render_visual_component", packet(original, "R43-ttl-owner"), "R43-ttl-owner");
+    expect(first.action).toBe("execute");
+    if (first.action !== "execute") throw Error("missing target owner");
+    await completeIdempotentRequest(first.context, { ok: true, data: { action: "created" } });
+    const path = process.env.NOTION_MCP_IDEMPOTENCY_STATE_PATH!;
+    const ledger = JSON.parse(await readFile(path, "utf8"));
+    const owner = Object.values(ledger.target_claims)[0] as string;
+    ledger.entries[owner].completed_at = "2000-01-01T00:00:00.000Z";
+    ledger.entries[owner].updated_at = "2000-01-01T00:00:00.000Z";
+    await writeFile(path, JSON.stringify(ledger));
+    vi.stubEnv("NOTION_MCP_IDEMPOTENCY_TTL_MS", "1");
+    const unrelated = { ...original, props: { ...original.props, component_id: "new-component" } };
+    expect((await beginIdempotentRequest("render_visual_component", packet(unrelated, "R43-unrelated"), "R43-unrelated")).action)
+      .toBe("execute");
+    const persisted = JSON.parse(await readFile(path, "utf8"));
+    expect(persisted.entries[owner]).toBeDefined();
+    expect((await beginIdempotentRequest("render_visual_component", packet(original, "R43-ttl-owner"), "R43-ttl-owner")).action)
+      .toBe("deduplicated");
+  });
+  it("persists only hashed target claims inside the incumbent ledger", async () => {
+    const { readFile } = await import("node:fs/promises");
+    const first = await beginIdempotentRequest("render_visual_component", packet(original, "R43-hash"), "R43-hash");
+    expect(first.action).toBe("execute");
+    const file = process.env.NOTION_MCP_IDEMPOTENCY_STATE_PATH!;
+    const raw = await readFile(file, "utf8");
+    const ledger = JSON.parse(raw);
+    expect(Object.keys(ledger.target_claims)).toHaveLength(1);
+    expect(Object.keys(ledger.target_claims)[0]).toMatch(/^sha256:[a-f0-9]{64}$/);
+    expect(Object.values(ledger.target_claims)[0]).toMatch(/^[a-f0-9]{64}$/);
+    expect(raw).not.toContain("case-overview");
+    expect(raw).not.toContain(PAGE);
+  });
+});
+describe("R43 HTML multi-step protected checkpoint recovery", () => {
+  const PAGE = "3ab5030f-c6e5-801e-b170-cd93167dd607";
+  const visual = {
+    component_type: "kpi_card",
+    props: { component_id: "phase-kpi", cards: [{ label: "Verified", value: 3 }] },
+    attach_to_page_id: PAGE,
+  };
+  const FILE_ID = "77ceffb9-98b2-44e9-a4b3-4078eb30fd35";
+  const BLOCK_ID = "b18bd0fd-236e-49cc-8a7f-2cc9b2d712dd";
+
+  it("fsyncs create, send and embed-append responses in the incumbent ledger", async () => {
+    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
+    stub.fileUploads.create.mockReset().mockResolvedValue({ id: FILE_ID, status: "pending" });
+    stub.fileUploads.send.mockReset().mockResolvedValue({ id: FILE_ID, status: "uploaded", content_type: "text/html" });
+    stub.blocks.children.append.mockReset().mockResolvedValue({ results: [{ id: BLOCK_ID, type: "embed" }] });
+    const result = await dispatch("render_visual_component", {
+      ...visual, idempotency_key: "R43-phases-ok",
+    });
+    expect(result).toMatchObject({
+      ok: true, idempotency_receipt: { decision: "accepted", durable: true },
+    });
+    const { readFile } = await import("node:fs/promises");
+    const ledger = JSON.parse(await readFile(process.env.NOTION_MCP_IDEMPOTENCY_STATE_PATH!, "utf8"));
+    const entries = Object.values(ledger.entries) as any[];
+    expect(entries).toHaveLength(1);
+    const phases = Object.values(entries[0].phase_progress) as any[];
+    expect(phases.map(p => [p.phase, p.status])).toEqual([
+      ["file_upload.create", "response_verified"],
+      ["file_upload.send", "response_verified"],
+      ["file_upload.embed_append", "response_verified"],
+    ]);
+    expect(phases[0].file_upload_id).toBe(FILE_ID);
+    expect(phases[2].block_id).toBe(BLOCK_ID);
+    expect(stub.fileUploads.create).toHaveBeenCalledTimes(1);
+    expect(stub.blocks.children.append).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a lost send response STARTED and prevents a new-key bypass/replay", async () => {
+    vi.stubEnv("NOTIONNOW_RESUME_DEPLOYMENT_SHA256", "a".repeat(64));
+    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
+    stub.fileUploads.create.mockReset().mockResolvedValue({ id: FILE_ID, status: "pending" });
+    stub.fileUploads.send.mockReset().mockRejectedValueOnce(new Error("lost provider response"));
+    stub.blocks.children.append.mockReset();
+    const first = await dispatch("render_visual_component", {
+      ...visual, idempotency_key: "R43-phases-lost",
+    });
+    expect(first).toMatchObject({
+      ok: false, idempotency_receipt: { decision: "accepted", durable: true },
+    });
+    const { getReceiptById } = await import("../src/dispatch/protected-idempotency.js");
+    const receipt = await getReceiptById((first as any).idempotency_receipt.receipt_id);
+    expect(receipt).toMatchObject({ ok: true, data: { recovery: {
+      classification: "native_reconciliation_required",
+      unresolved_provider_phase_indices: [2],
+      observed_provider_response_phase_indices: [1],
+    } } });
+    const second = await dispatch("render_visual_component", {
+      ...visual, idempotency_key: "R43-phases-bypass",
+    });
+    expect(second).toMatchObject({ ok: false, error: {
+      code: "target_reconciliation_required",
+    } });
+    expect(stub.fileUploads.create).toHaveBeenCalledTimes(1);
+    expect(stub.fileUploads.send).toHaveBeenCalledTimes(1);
+    expect(stub.blocks.children.append).not.toHaveBeenCalled();
+  });
+});
