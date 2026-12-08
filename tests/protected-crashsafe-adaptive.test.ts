@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,6 +11,7 @@ import { beginIdempotentRequest, markDownstreamAttempt, recordItemOutcome } from
 import { guardedFetch, MAX_API_REQUESTS, requestBudgetForecast, withItem, withRequest } from "../src/dispatch/protected-storm.js";
 
 const originalLedgerPath = process.env.NOTION_MCP_IDEMPOTENCY_STATE_PATH;
+const originalReleasePin = process.env.NOTIONNOW_RESUME_DEPLOYMENT_SHA256;
 const name = "set_page_title" as OperationName;
 const called: number[] = [];
 const transport = vi.fn(async () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }));
@@ -59,7 +60,10 @@ beforeAll(() => {
   };
   register(fixture);
 });
+beforeEach(() => { process.env.NOTIONNOW_RESUME_DEPLOYMENT_SHA256 = "a".repeat(64); });
 afterEach(async () => {
+  if (originalReleasePin === undefined) delete process.env.NOTIONNOW_RESUME_DEPLOYMENT_SHA256;
+  else process.env.NOTIONNOW_RESUME_DEPLOYMENT_SHA256 = originalReleasePin;
   if (originalLedgerPath === undefined) delete process.env.NOTION_MCP_IDEMPOTENCY_STATE_PATH;
   else process.env.NOTION_MCP_IDEMPOTENCY_STATE_PATH = originalLedgerPath;
   called.length = 0;
@@ -109,6 +113,37 @@ describe("durably gated non-atomic crash recovery", () => {
     expect(takeover.action).toBe("resume");
     await expect(markDownstreamAttempt(context, 1, payload.items[1]))
       .rejects.toMatchObject({ code: "idempotency_owner_changed" });
+    expect(called).toEqual([]);
+  });
+
+  it("blocks another release using the SAME ledger pathname", async () => {
+    const { path, payload } = await interruptedBatch([1, 9], [0]);
+    await formerOwner(path);
+    process.env.NOTIONNOW_RESUME_DEPLOYMENT_SHA256 = "b".repeat(64);
+    const r = await dispatch(name, { ...payload, resume_pending: true });
+    expect(r).toMatchObject({ ok: false, error: { code: "resume_reconciliation_required" } });
+    expect(called).toEqual([]);
+  });
+
+  it("rejects a legacy checkpoint without immutable deployment provenance", async () => {
+    const { path, payload } = await interruptedBatch([1, 9], [0]);
+    await formerOwner(path);
+    const state = JSON.parse(await readFile(path, "utf8"));
+    delete (Object.values(state.entries)[0] as any).resume_deployment_sha256;
+    await writeFile(path, JSON.stringify(state));
+    const r = await dispatch(name, { ...payload, resume_pending: true });
+    expect(r).toMatchObject({ ok: false, error: { code: "resume_reconciliation_required" } });
+    expect(called).toEqual([]);
+  });
+
+  it("rejects a tampered immutable release fingerprint before owner-epoch takeover", async () => {
+    const { path, payload } = await interruptedBatch([1, 9], [0]);
+    await formerOwner(path);
+    const state = JSON.parse(await readFile(path, "utf8"));
+    (Object.values(state.entries)[0] as any).resume_deployment_sha256 = "b".repeat(64);
+    await writeFile(path, JSON.stringify(state));
+    const r = await dispatch(name, { ...payload, resume_pending: true });
+    expect(r).toMatchObject({ ok: false, error: { code: "resume_reconciliation_required" } });
     expect(called).toEqual([]);
   });
 

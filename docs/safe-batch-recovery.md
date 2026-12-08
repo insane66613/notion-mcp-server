@@ -25,9 +25,12 @@ provider result, unresolved rollback, changed request fingerprint, stale
 owner, or copied release ledger produces HOLD; no write is replayed.
 
 The ledger checks original key/operation/target/payload digests, original
-per-item digests, a bound policy version and ledger path, an owner-generation
-epoch, and a native process liveness check. A file lock serializes each
-ownership transition. Only one owner may start a new, previously untouched
+per-item digests, a bound policy version and ledger path, the SHA-256 of the
+**immutable protected runtime release manifest** (wrapper/source/package pins),
+an owner-generation epoch, and a native process liveness check. An absent or
+changed deployment identity blocks recovery even if the ledger path is the same.
+The isolated test harness may supply an explicitly pinned SHA-256; production
+uses the verified runtime manifest. A file lock serializes each ownership transition. Only one owner may start a new, previously untouched
 item. Confirmed settled prefix items are returned from privacy-sanitized
 durable results and **never sent to Notion again**. An invalid first-time
 resume marker returns `resume_key_not_found` without creating a batch.

@@ -1,7 +1,7 @@
 // @ts-nocheck
 // Incumbent NotionAwkoy 93204d5 production safety overlay; body intentionally preserved.
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
-import { promises as fs } from "node:fs";
+import { promises as fs, readFileSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -38,11 +38,36 @@ function statePath() {
     return resolve(MODULE_DIR, "../../../../state/notion-idempotency-ledger.json");
 }
 
-// A deployment's protected ledger path is a local account/service boundary.
-// A copied ledger in a different immutable release is NOT automatically
-// authorized for crash recovery, even if its keyed content matches.
+// The authenticated immutable service manifest pins the exact executable
+// wrapper, package source and package tarball. A ledger path alone does NOT
+// identify the code that interprets a previous checkpoint.
+function deploymentIdentity() {
+    // Production ALWAYS binds to the protected package's actual immutable
+    // manifest. A caller environment variable cannot override those bytes.
+    try {
+        const manifestPath = resolve(MODULE_DIR, "../../../../releases/active-release.json");
+        const bytes = readFileSync(manifestPath);
+        if (bytes.length < 32 || bytes.length > 1_000_000) return null;
+        const manifest = JSON.parse(bytes.toString("utf8"));
+        if (!/^[a-f0-9]{40}$/i.test(manifest?.source_sha) ||
+            !/^[a-f0-9]{40}$/i.test(manifest?.package_source_sha) ||
+            !/^[a-f0-9]{64}$/i.test(manifest?.package_tarball_sha256)) return null;
+        return sha256(bytes);
+    } catch {
+        // The SHA override is ONLY for isolated test processes without a
+        // protected runtime manifest. Never accept it for production.
+        if (process.env.NODE_ENV !== "test") return null;
+        const supplied = process.env.NOTIONNOW_RESUME_DEPLOYMENT_SHA256?.trim();
+        return supplied && /^[a-f0-9]{64}$/i.test(supplied)
+            ? supplied.toLowerCase() : null;
+    }
+}
 function resumeScope() {
-    return sha256(stableJson({ ledger: statePath(), policy: BATCH_RESUME_POLICY }));
+    const deployment = deploymentIdentity();
+    if (!deployment) return null;
+    return sha256(stableJson({
+        ledger: statePath(), deployment, policy: BATCH_RESUME_POLICY,
+    }));
 }
 
 function canonicalize(value) {
@@ -396,7 +421,7 @@ function receiptFrom(entry, attempt) {
             "cross-process coordination uses a local lock file and does not coordinate separate hosts",
             "completed entries may expire or be evicted under configured retention limits; key protection is not indefinite",
             "downstream_write_count includes handler retries and rollback attempts and may conservatively overcount a crash between ledger reservation and invocation",
-            "explicit recovery is scoped to the same protected ledger path and deployment; a copied ledger never grants automatic cross-release replay",
+            "explicit recovery is scoped to the same protected ledger path and verified immutable release manifest; an unpinned or migrated ledger does not authorize replay",
         ],
     };
 }
@@ -467,6 +492,7 @@ export async function beginIdempotentRequest(operation, payload, rawKey) {
                 owner_instance: RUNTIME_INSTANCE,
                 owner_epoch: 1,
                 resume_policy: BATCH_RESUME_POLICY,
+                resume_deployment_sha256: deploymentIdentity(),
                 resume_scope: resumeScope(),
                 attempts: [attempt],
                 created_at: nowIso(),
@@ -534,6 +560,8 @@ export async function beginIdempotentRequest(operation, payload, rawKey) {
             // legacy pre-checkpoint write, or an unowned process generation.
             if (!payload.atomic && oldGenerationGone && wellFormed && !legacyUnaccountedAttempt &&
                 entry.resume_policy === BATCH_RESUME_POLICY &&
+                entry.resume_deployment_sha256 &&
+                entry.resume_deployment_sha256 === deploymentIdentity() &&
                 entry.resume_scope === resumeScope() && fullyAccounted &&
                 Number.isSafeInteger(entry.owner_epoch) && entry.owner_epoch > 0 &&
                 completedHasSafeSuffix) {
