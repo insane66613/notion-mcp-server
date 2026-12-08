@@ -120,16 +120,35 @@ function unknownOperationError(name: string): OperationError {
 // the Dashboard's process-local pending-ID map. Require a durable caller key
 // before every Dashboard creation; dry-run inspection remains read-only.
 // This does not coordinate independent Notion credentials or external writers.
+// One authoritative incumbent protected ledger handles keyed composite
+// mutations. A new widget/HTML-specific ledger is not introduced.
+const KEYED_VISUAL_MUTATIONS = new Set([
+  "render_visual_component", "apply_dashboard_manifest", "reconcile_dashboard",
+]);
 function requiresProtectedDashboardKey(operationName: string, payload: RawPayload): boolean {
-  if (operationName !== "create_view" && operationName !== "ensure_dashboard_widget") return false;
+  if (operationName !== "create_view" && operationName !== "ensure_dashboard_widget" &&
+      !KEYED_VISUAL_MUTATIONS.has(operationName)) return false;
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
   const envelope = payload as Record<string, unknown>;
   const items = Array.isArray(envelope.items) ? envelope.items : [payload];
   return items.some((item) => {
     if (!item || typeof item !== "object" || Array.isArray(item)) return false;
     const value = item as Record<string, unknown>;
-    return typeof value.view_id === "string" && value.view_id.trim().length > 0 &&
-      !(operationName === "ensure_dashboard_widget" && value.dry_run === true);
+    if (value.dry_run === true) return false;
+    if (operationName === "render_visual_component") {
+      return typeof value.attach_to_page_id === "string" && value.attach_to_page_id.trim().length > 0;
+    }
+    if (operationName === "apply_dashboard_manifest" || operationName === "reconcile_dashboard") {
+      const manifest = value.manifest;
+      if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) return false;
+      const m = manifest as Record<string, unknown>;
+      return operationName === "apply_dashboard_manifest"
+        ? Boolean(m.banner_callout || (Array.isArray(m.tabs) && m.tabs.length) ||
+            (Array.isArray(m.visuals) && m.visuals.length) ||
+            (Array.isArray(m.native_views) && m.native_views.length))
+        : Boolean(Array.isArray(m.visuals) && m.visuals.length);
+    }
+    return typeof value.view_id === "string" && value.view_id.trim().length > 0;
   });
 }
 
@@ -160,8 +179,8 @@ async function dispatchWithinRequest(
         (payload as { idempotency_key: string }).idempotency_key.trim().length > 0)) {
     return { ok: false, error: {
       code: "dashboard_idempotency_key_required",
-      message: "Protected Dashboard creation requires a stable idempotency_key before the provider mutation.",
-      fix: "Use one unique non-secret key for this Dashboard creation and preserve it across retries and restart reconciliation.",
+      message: "Protected Dashboard and visual publication require a stable idempotency_key before provider mutation.",
+      fix: "Preserve one non-secret key for the exact visual/dashboard request across retries and restart reconciliation.",
     } };
   }
 
@@ -244,7 +263,7 @@ async function runSingle(
   if (protectedRuntimeEnabled() && def.access === "write" &&
       payload && typeof payload === "object" && !Array.isArray(payload) &&
       Object.prototype.hasOwnProperty.call(payload, "idempotency_key")) {
-    if (!def.batchable) return { ok: false, error: {
+    if (!def.batchable && !KEYED_VISUAL_MUTATIONS.has(def.name)) return { ok: false, error: {
       code: "single_idempotency_unsupported",
       message: `Operation "${def.name}" does not support idempotent single-write mode.`,
       fix: "Do not retry automatically; reconcile the Notion state before making another write.",

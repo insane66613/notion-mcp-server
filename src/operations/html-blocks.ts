@@ -15,6 +15,21 @@ import {
 
 const NN_CAPTION_PREFIX = "[nn:";
 
+// Untrusted caller-authored HTML/CSS/JS is not executable workspace content.
+// Keep validation and dry-run inspection; use the registered server renderer
+// for actual HTML publication until a separate sandbox/ledger is attested.
+function rawHtmlPublicationEnabled(): boolean {
+  // No environment switch or caller-provided attestation can grant this.
+  return false;
+}
+function rawHtmlPublicationRefused(): OperationResult<never> {
+  return { ok: false, error: {
+    code: "untrusted_html_publication_refused",
+    message: "Caller-authored HTML cannot be published as executable Notion content.",
+    fix: "Use validate_html_block for inspection or render_visual_component with a registered server-owned renderer.",
+  } };
+}
+
 export function formatComponentCaption(meta: {
   component_id: string;
   version: string;
@@ -153,6 +168,7 @@ register({
     html: "<div><h2>KPIs</h2></div>",
   },
   handler: tryHandler(async (params): Promise<OperationResult<unknown>> => {
+    if (!rawHtmlPublicationEnabled()) return rawHtmlPublicationRefused();
     const { html, metadata, validation } = bundleHtmlComponent(params);
     if (!validation.valid) {
       return {
@@ -302,6 +318,7 @@ register({
     html: "<div>Updated KPIs</div>",
   },
   handler: tryHandler(async (params): Promise<OperationResult<unknown>> => {
+    if (!rawHtmlPublicationEnabled()) return rawHtmlPublicationRefused();
     const notion = await getClient();
     const existing = (await notion.blocks.retrieve({ block_id: params.block_id })) as Record<string, unknown>;
     if (existing.type !== "embed") {
@@ -456,6 +473,7 @@ register({
     dry_run: true,
   },
   handler: tryHandler(async (params): Promise<OperationResult<unknown>> => {
+    if (!params.dry_run && !rawHtmlPublicationEnabled()) return rawHtmlPublicationRefused();
     const notion = await getClient();
     const { html, metadata, validation } = bundleHtmlComponent(params);
     if (!validation.valid) {
@@ -617,6 +635,7 @@ register({
     html: "<div>Refreshed</div>",
   },
   handler: tryHandler(async (params): Promise<OperationResult<unknown>> => {
+    if (!rawHtmlPublicationEnabled()) return rawHtmlPublicationRefused();
     const notion = await getClient();
     const existing = (await notion.blocks.retrieve({ block_id: params.block_id })) as Record<string, unknown>;
     const prev = summarizeEmbedBlock(existing).component?.version;

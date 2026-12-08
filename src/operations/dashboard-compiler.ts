@@ -10,7 +10,7 @@ import { appendBlockTree } from "../utils/write-blocks.js";
 import { stableStringify } from "../utils/stable-json.js";
 import { renderVisualComponent, VISUAL_COMPONENT_IDS } from "../visuals/component-registry.js";
 import { formatComponentCaption, parseComponentCaption } from "./html-blocks.js";
-import { uploadFile } from "./files.js";
+import { uploadFile, renderTrustedVisualUpload } from "./files.js";
 import { VIEW_CONFIGURATION_SCHEMA, VIEW_TYPES } from "../schema/view-config.js";
 
 const READ_ONLY_LIMITATIONS = [
@@ -422,7 +422,7 @@ register({
     for (const v of manifest.visuals) {
       if (failed.length) break; // Unknown provider outcome fences all later mutations.
       try {
-        const rendered = renderVisualComponent(v.component_type, {
+        const { rendered, source } = renderTrustedVisualUpload(v.component_type, {
           ...v.props,
           component_id: v.component_id,
           version: v.version,
@@ -437,7 +437,7 @@ register({
         const up = await uploadFile({
           filename: `${v.component_id}-v${v.version}.html`,
           content_type: "text/html",
-          source: { type: "base64", data: Buffer.from(rendered.html, "utf8").toString("base64") },
+          source,
           attach_to: { block_id: manifest.target_page_id, attach_as: "embed", caption },
         });
         if (!up.ok) {
@@ -633,7 +633,7 @@ register({
     );
     const actions: Array<{ component_id: string; action: string; block_id?: string }> = [];
     for (const v of manifest.visuals) {
-      const rendered = renderVisualComponent(v.component_type, {
+      const { rendered, source } = renderTrustedVisualUpload(v.component_type, {
         ...v.props,
         component_id: v.component_id,
         version: v.version,
@@ -667,7 +667,7 @@ register({
       const uploaded = await uploadFile({
         filename: `${v.component_id}-v${v.version}.html`,
         content_type: "text/html",
-        source: { type: "base64", data: Buffer.from(rendered.html, "utf8").toString("base64") },
+        source,
         ...(existing ? {} : { attach_to: { block_id: manifest.target_page_id, attach_as: "embed" as const, caption } }),
       });
       if (!uploaded.ok) return uploaded;

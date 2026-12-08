@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { constants, lstat, open, realpath } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { getClient, proxyAwareFetch } from "../services/notion.js";
@@ -22,6 +23,7 @@ import type {
   UpdatePageBody,
 } from "../utils/notion-types.js";
 import { FILE_REF_PREFIX, blockFileRef, parseFileRef } from "../utils/file-ref.js";
+import { renderVisualComponent } from "../visuals/component-registry.js";
 import { notionId } from "../schema/id.js";
 import type { OperationError, OperationResult } from "./types.js";
 
@@ -522,6 +524,24 @@ const AttachToSchema = z
     message: "Pass at most one of `after` or `position`.",
   });
 
+// Only server-owned registered renderers can mint an executable HTML upload.
+// A WeakMap identity cannot be supplied through JSON/MCP and is tied to the
+// exact immutable base64 bytes, not caller assertions or HTML metadata.
+const TRUSTED_VISUAL_UPLOADS = new WeakMap<object, string>();
+export function renderTrustedVisualUpload(
+  componentType: string, props: Record<string, unknown>
+) {
+  const rendered = renderVisualComponent(componentType, props);
+  const source = Object.freeze({
+    type: "base64" as const,
+    data: Buffer.from(rendered.html, "utf8").toString("base64"),
+  });
+  if (rendered.valid) {
+    TRUSTED_VISUAL_UPLOADS.set(source, createHash("sha256").update(source.data).digest("hex"));
+  }
+  return { rendered, source };
+}
+
 const UploadFileParams = z.object({
   mode: z
     .enum(["single", "multi"])
@@ -650,6 +670,20 @@ export async function uploadFile({
         fix: "Use a .html or .htm filename with content_type 'text/html', or remove attach_as:'embed'.",
       },
     };
+  }
+
+  // The upload_file MCP schema cannot mint the server-owned, object-identity
+  // trust proof. Refuse caller HTML before file reads, DNS or provider writes.
+  // Invalid embed type errors are reported first, with no mutation either way.
+  if (hasHtmlExtension || normalizedEffectiveType === "text/html") {
+    const expected = source.type === "base64" ? TRUSTED_VISUAL_UPLOADS.get(source) : undefined;
+    const observed = source.type === "base64"
+      ? createHash("sha256").update(source.data).digest("hex") : undefined;
+    if (!expected || expected !== observed) return { ok: false, error: {
+      code: "untrusted_html_publication_refused",
+      message: "Executable HTML upload requires registered server-generated visual content.",
+      fix: "Use render_visual_component with a registered component_type and data props; validate_html_block is read-only.",
+    } };
   }
 
   // An explicit "single" is held to Notion's single-part limit; otherwise
