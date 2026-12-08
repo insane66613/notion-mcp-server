@@ -57,6 +57,21 @@ describe("context budget admission", () => {
     expect(contextBudgetDecision(prior, "append_blocks", { markdown: proposed }, 200).reason?.code)
       .toBe("duplicate_receipt_id");
   });
+  it("rejects duplicate receipt IDs within a single proposed append", () => {
+    const proposed = "RCP-20261208-NOW-R29 | first\nRCP-20261208-NOW-R29 | repeated";
+    expect(contextBudgetDecision("baseline", "append_blocks", { markdown: proposed }, 200).reason?.code)
+      .toBe("duplicate_receipt_id");
+  });
+  it("rejects case-variant duplicate IDs within a single append", () => {
+    const proposed = "RCP-20261208-NOW-R29 | first\nrcp-20261208-now-r29 | repeated";
+    expect(contextBudgetDecision("baseline", "append_blocks", { markdown: proposed }, 200).reason?.code)
+      .toBe("duplicate_receipt_id");
+  });
+  it("allows two distinct receipt IDs in one append within budget", () => {
+    const proposed = "RCP-20261208-NOW-R29 | first\nRCP-20261208-NOW-R30 | second";
+    expect(contextBudgetDecision("baseline", "append_blocks", { markdown: proposed }, 200).reason)
+      .toBeUndefined();
+  });
   it("does not confuse receipt ID prefixes", () => {
     const prior = "RCP-20261208-NOW-R290";
     const proposed = "RCP-20261208-NOW-R29 | distinct item";

@@ -53,11 +53,13 @@ export function contextBudgetDecision(
     }
     const existingIds = new Set(Array.from(current.matchAll(RECEIPT), (m) => m[0].toLowerCase()));
     for (const match of markdown.matchAll(RECEIPT)) {
-      if (existingIds.has(match[0].toLowerCase())) {
+      const id = match[0].toLowerCase();
+      if (existingIds.has(id)) {
         return { projected: chars(current), reason: error("duplicate_receipt_id",
-          "This receipt ID already exists on the target page.",
+          "This receipt ID already exists on the target page or within the proposed append.",
           "Update its existing record after independent readback; do not append another receipt.") };
       }
+      existingIds.add(id);
     }
     if (markdown.trim().length >= 20 && current.includes(markdown.trim())) {
       return { projected: chars(current), reason: error("duplicate_receipt_content",

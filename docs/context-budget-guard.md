@@ -24,8 +24,10 @@ not inferred automatically from a page title.
   registered page fails closed because its cumulative effect cannot be pre-proven.
 - The guard estimates Unicode code-point length, allows reducing already-oversize
   content, and rejects projected growth past the limit.
-- Appending the same RCP-YYYYMMDD-* receipt identifier or exact long content twice
-  is denied even if distinct request idempotency keys are used.
+- Appending the same RCP-YYYYMMDD-* receipt identifier is denied whether it
+  already exists on the page or repeats within one incoming Markdown append,
+  case-insensitively, even if distinct idempotency keys are used. Exact long
+  duplicated content is also denied.
 - Incomplete source, ambiguous replacement, structured append/update, and asynchronous
   update require reconciliation. For `update_block`, only bounded Markdown or plain,
   unlinked text-only `rich_text` replacement is admitted: metadata-only changes,
