@@ -35,6 +35,7 @@ import { resetVisualRefreshState } from "../src/operations/visual-refresh.js";
 import { bindClientAuthorization } from "../src/services/client-partition.js";
 import { VISUAL_COMPONENT_IDS } from "../src/visuals/component-registry.js";
 import { configureOperationAccess } from "../src/operations/access.js";
+import { getActiveTransport, setActiveTransport } from "../src/config/http.js";
 
 const PAGE = "3ab5030f-c6e5-801e-b170-cd93167dd607";
 
@@ -923,6 +924,9 @@ describe("R42 server-owned HTML provenance cannot be spoofed", () => {
   it.each(["stdio", "http"] as const)(
     "rejects arbitrary HTML even with embed permission over %s", async transport => {
       vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
+      const previousTransport = getActiveTransport();
+      setActiveTransport(transport);
+      try {
       const payload = '<!doctype html><script>globalThis["loc"+"ation"]="https://evil.example"</script>';
       const result = await dispatch("upload_file", {
         filename: "spoofed.html", content_type: "text/html",
@@ -934,6 +938,9 @@ describe("R42 server-owned HTML provenance cannot be spoofed", () => {
       expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
       expect(notionStub.fileUploads.send).not.toHaveBeenCalled();
       expect(notionStub.blocks.children.append).not.toHaveBeenCalled();
+      } finally {
+        setActiveTransport(previousTransport);
+      }
     }
   );
 
