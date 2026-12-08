@@ -23,7 +23,10 @@ export type GuardedWidgetCreate<T> = {
   timeoutMs?: number;
 };
 
-// Both Dashboard mutation entrypoints MUST use this one admission boundary.
+// Source-only reference adapter: no production entrypoint calls this helper.
+// The registered operations use the incumbent protected JSON ledger instead.
+// This separately implemented SQLite ledger is intentionally NOT activated until
+// an approved runtime/owner/ACL attestation and migration architecture exists.
 // users.me executes on the same authenticated client instance that will
 // perform CREATE. The adapter must separately prove CREATE retry suppression.
 export async function guardedDashboardWidgetCreate<T>(

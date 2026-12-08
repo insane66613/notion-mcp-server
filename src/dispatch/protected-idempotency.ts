@@ -162,16 +162,24 @@ function normalizedTargetId(value, kind = "object") {
         }
         return last(url.pathname);
     }
-    return compact;
+    // Notion UUIDs and Share links are canonicalized above. Logical
+    // dashboard/component IDs are case-sensitive; do not strip punctuation.
+    // Invalid names must be rejected before allocating a durable target claim.
+    if (kind !== "object") return null;
+    const logical = raw.normalize("NFKC");
+    return /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(logical) ? logical : null;
 }
 function targetedMutationScopes(operation, payload) {
     if (!TARGETED_OPERATIONS.has(operation)) return [];
     const items = Array.isArray(payload?.items) ? payload.items : [payload];
     const found = new Set();
     const add = (...parts) => {
-        if (parts.every((p) => typeof p === "string" && p.length > 0)) {
-            found.add(`sha256:${sha256(stableJson(parts))}`);
+        if (!parts.every((p) => typeof p === "string" && p.length > 0)) {
+            throw Object.assign(new Error("Protected mutation target identity is invalid."), {
+                code: "target_claim_invalid",
+            });
         }
+        found.add(`sha256:${sha256(stableJson(parts))}`);
     };
     for (const item of items) {
         if (!item || typeof item !== "object" || Array.isArray(item) || item.dry_run === true) continue;
@@ -188,7 +196,18 @@ function targetedMutationScopes(operation, payload) {
                 add("visual-component", page, normalizedTargetId(v?.component_id));
             }
         } else if (typeof item.view_id === "string" && item.view_id.trim()) {
-            add("dashboard-view", normalizedTargetId(item.view_id, "view"));
+            // Reserve a logical widget name, not the entire Dashboard. Two
+            // different widgets on one Dashboard must remain independently
+            // creatable; same-name cross-operation writes must be fenced.
+            const view = normalizedTargetId(item.view_id, "view");
+            const name = typeof item.name === "string"
+                ? item.name.normalize("NFKC").trim().replace(/\s+/gu, " ").toLowerCase() : null;
+            if (!name || name.length > 256 || /\p{C}/u.test(name)) {
+                throw Object.assign(new Error("Protected Dashboard widget name is invalid."), {
+                    code: "target_claim_invalid",
+                });
+            }
+            add("dashboard-widget", view, name);
         }
     }
     return [...found].sort();
@@ -793,7 +812,7 @@ export function withProtectedMutationPhases(context, handler) {
 }
 const PROTECTED_PHASES = new Set([
     "file_upload.create", "file_upload.send", "file_upload.complete",
-    "file_upload.embed_append", "dashboard.embed_update",
+    "file_upload.embed_append", "dashboard.embed_update", "dashboard.widget_create",
 ]);
 function checkedPhaseContext(entry, context) {
     if (!entry || entry.state !== "pending" ||

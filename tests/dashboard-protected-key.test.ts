@@ -17,7 +17,7 @@ let activeClient = { ...stub };
 vi.mock("../src/services/notion.js", () => ({ getClient: async () => activeClient }));
 
 const request = {
-  view_id: "dash-protected-key",
+  view_id: "b0a9162d-c4f7-4e9d-b539-83622b732c0c",
   data_source_id: "source-protected-key",
   name: "Keyed Widget",
   type: "table" as const,
@@ -37,7 +37,7 @@ beforeEach(async () => {
     type: "dashboard", id: request.view_id, configuration: { rows: [] },
   });
   stub.views.create.mockResolvedValue({
-    id: "widget-first", name: request.name, type: request.type,
+    id: "2a3b24cd-ab11-48f2-a668-0f1cb6546b2a", name: request.name, type: request.type,
     data_source_id: request.data_source_id, dashboard_view_id: request.view_id,
   });
 });
@@ -76,6 +76,30 @@ describe("protected Dashboard create idempotency", () => {
       idempotency_receipt: { decision: "deduplicated", durable: true },
     });
     expect(stub.views.create).toHaveBeenCalledTimes(1);
+    const { readFile } = await import("node:fs/promises");
+    const state = JSON.parse(await readFile(process.env.NOTION_MCP_IDEMPOTENCY_STATE_PATH!, "utf8"));
+    const phases = Object.values((Object.values(state.entries)[0] as any).phase_progress) as any[];
+    expect(phases.map(phase => [phase.phase, phase.status])).toEqual([
+      ["dashboard.widget_create", "response_verified"],
+    ]);
+  });
+
+  it("journals ensure_dashboard_widget on the same incumbent protected creation ledger", async () => {
+    const result = await dispatch("ensure_dashboard_widget", {
+      ...request, idempotency_key: "R45-ensure-create",
+    });
+    expect(result).toMatchObject({ ok: true,
+      idempotency_receipt: { decision: "accepted", durable: true },
+    });
+    expect(stub.views.create).toHaveBeenCalledTimes(1);
+    const { readFile } = await import("node:fs/promises");
+    const ledger = JSON.parse(await readFile(process.env.NOTION_MCP_IDEMPOTENCY_STATE_PATH!, "utf8"));
+    const entry = Object.values(ledger.entries)[0] as any;
+    expect(Object.values(entry.phase_progress)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ phase: "dashboard.widget_create",
+        status: "response_verified",
+        block_id: "2a3b24cd-ab11-48f2-a668-0f1cb6546b2a" }),
+    ]));
   });
 
   it("rejects mixed unkeyed batches and item-level keys before SDK access", async () => {
@@ -275,9 +299,49 @@ describe("R43 existing-ledger cross-key target fence", () => {
     const first = await beginIdempotentRequest("create_view", packet(request, "R43-view-a"), "R43-view-a");
     expect(first.action).toBe("execute");
     const second = await beginIdempotentRequest("ensure_dashboard_widget",
-      packet({ ...request, name: "Another" }, "R43-view-b"), "R43-view-b");
+      packet({ ...request }, "R43-view-b"), "R43-view-b");
     expect(second).toMatchObject({ action: "rejected",
       error: { code: "target_reconciliation_required" } });
+  });
+
+  it("permits independent widget names on one Dashboard while fencing the same name", async () => {
+    const first = await beginIdempotentRequest("create_view", packet(request, "R45-widget-alpha"), "R45-widget-alpha");
+    const different = await beginIdempotentRequest("ensure_dashboard_widget",
+      packet({ ...request, name: "Different Widget" }, "R45-widget-beta"), "R45-widget-beta");
+    const sameName = await beginIdempotentRequest("ensure_dashboard_widget",
+      packet(request, "R45-widget-duplicate"), "R45-widget-duplicate");
+    expect(first.action).toBe("execute");
+    expect(different.action).toBe("execute");
+    expect(sameName).toMatchObject({ action: "rejected",
+      error: { code: "target_reconciliation_required" } });
+  });
+
+  it("preserves punctuation of logical component identity in durable target claims", async () => {
+    const owner = await beginIdempotentRequest("render_visual_component",
+      packet(original, "R45-case-dash"), "R45-case-dash");
+    const distinct = await beginIdempotentRequest("render_visual_component", packet({
+      ...original, props: { ...original.props, component_id: "caseoverview" },
+    }, "R45-caseplain"), "R45-caseplain");
+    expect(owner.action).toBe("execute");
+    expect(distinct.action).toBe("execute");
+  });
+
+  it("refuses malformed logical identity before reserving any target claim", async () => {
+    const { readFile } = await import("node:fs/promises");
+    await expect(beginIdempotentRequest("render_visual_component", packet({
+      ...original, props: { ...original.props, component_id: "forbidden/name" },
+    }, "R45-invalid"), "R45-invalid")).rejects.toMatchObject({
+      code: "target_claim_invalid",
+    });
+    const raw = await readFile(process.env.NOTION_MCP_IDEMPOTENCY_STATE_PATH!, "utf8")
+      .catch((cause: NodeJS.ErrnoException) => {
+        if (cause.code === "ENOENT") return null;
+        throw cause;
+      });
+    if (raw !== null) {
+      const state = JSON.parse(raw);
+      expect(Object.keys(state.target_claims)).toHaveLength(0);
+    }
   });
 
   it("does not TTL-prune the only evidence for a protected target claim", async () => {

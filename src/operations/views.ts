@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { APIResponseError, APIErrorCode, RequestTimeoutError, UnknownHTTPResponseError, isFullDatabase } from "../utils/notion-sdk-runtime.js";
 import { getClient } from "../services/notion.js";
+import { beginProtectedMutationPhase, settleProtectedMutationPhase } from "../dispatch/protected-idempotency.js";
 import { clientAuthorizationPartition } from "../services/client-partition.js";
 import { register } from "./registry.js";
 import { isOperationAllowed } from "./access.js";
@@ -943,7 +944,19 @@ register({
     if (pendingKey) rememberPendingWidget(partition, pendingKey, { kind: "unknown" });
     let view: Awaited<ReturnType<typeof notion.views.create>>;
     try {
+      // The incumbent fsynced protected ledger is the one authoritative
+      // write journal. No separate SQLite widget ledger is activated.
+      const phase = pendingKey
+        ? await beginProtectedMutationPhase("dashboard.widget_create", { block_id: view_id })
+        : null;
       view = await notion.views.create(asSdk<CreateViewBody>(body));
+      if (phase !== null) {
+        if (!view || typeof view.id !== "string" ||
+            !/^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.test(view.id)) {
+          throw new Error("Dashboard widget CREATE response has no attributable native UUID");
+        }
+        await settleProtectedMutationPhase(phase, { block_id: view.id });
+      }
     } catch (error) {
       if (pendingKey) {
         if (definitelyRejectedViewMutation(error)) {
@@ -1160,6 +1173,9 @@ register({
     rememberPendingWidget(partition, pendingKey, { kind: "unknown" });
     let created: Awaited<ReturnType<typeof notion.views.create>>;
     try {
+      const phase = await beginProtectedMutationPhase("dashboard.widget_create", {
+        block_id: view_id,
+      });
       created = await notion.views.create(asSdk<CreateViewBody>({
         view_id, data_source_id, name, type,
         ...(placement ? { placement } : {}),
@@ -1167,6 +1183,13 @@ register({
         ...(sorts ? { sorts } : {}),
         ...(configuration !== undefined ? { configuration } : {}),
       }));
+      if (phase !== null) {
+        if (!created || typeof created.id !== "string" ||
+            !/^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.test(created.id)) {
+          throw new Error("Dashboard widget CREATE response has no attributable native UUID");
+        }
+        await settleProtectedMutationPhase(phase, { block_id: created.id });
+      }
     } catch (error) {
       if (definitelyRejectedViewMutation(error)) {
         forgetPendingWidget(partition, pendingKey);

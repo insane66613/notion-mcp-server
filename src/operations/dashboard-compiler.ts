@@ -687,15 +687,29 @@ register({
       if (existing) {
         try {
           const notion = await getClient();
-          await notion.blocks.update({
-            block_id: String(existing.block_id),
+          const blockId = String(existing.block_id);
+          // START is fsynced before the remote block mutation; an uncertain
+          // response leaves the phase unresolved for native reconciliation.
+          const updatePhase = await beginProtectedMutationPhase("dashboard.embed_update", {
+            block_id: blockId, file_upload_id: artifact.file_upload_id,
+          });
+          const response = await notion.blocks.update({
+            block_id: blockId,
             embed: {
               type: "file_upload",
               file_upload: { id: artifact.file_upload_id },
               caption: [{ type: "text", text: { content: caption } }],
             },
           } as any);
-          actions.push({ component_id: v.component_id, action: "updated", block_id: String(existing.block_id), file_upload_id: artifact.file_upload_id });
+          const saved = response as { id?: unknown; type?: unknown } | null;
+          if (!saved || saved.type !== "embed" || typeof saved.id !== "string" ||
+              saved.id.replace(/-/g, "").toLowerCase() !== blockId.replace(/-/g, "").toLowerCase()) {
+            throw new Error("Dashboard embed update response identity unverified");
+          }
+          await settleProtectedMutationPhase(updatePhase, {
+            block_id: blockId, file_upload_id: artifact.file_upload_id,
+          });
+          actions.push({ component_id: v.component_id, action: "updated", block_id: blockId, file_upload_id: artifact.file_upload_id });
         } catch {
           // Timeout-after-send is not proof of failure. Fence every following write.
           uncertain = true;
