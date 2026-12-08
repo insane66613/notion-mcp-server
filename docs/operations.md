@@ -132,7 +132,7 @@ Every id field (`page_id`, `block_id`, `database_id`, `view_id`, …) also accep
 
 // typed chart view configuration on create_view
 {
-  "operation": "create_view"
+  "operation": "create_view",
   "payload": {
     "database_id": "<database-id>",
     "name": "Status Mix Chart",

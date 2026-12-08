@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeAll } from "vitest";
+import { readFileSync } from "node:fs";
 import { initOperations, listOperations } from "../src/operations/index.js";
 
 // `notion_describe` hands `example` / `exampleBatch` to the model as the
@@ -33,5 +34,21 @@ describe("operation examples", () => {
       return (batch.items ?? []).flatMap((item, i) => issues(op, item, `exampleBatch.items[${i}]`));
     });
     expect(failures).toEqual([]);
+  });
+});
+
+describe("operator documentation JSON examples", () => {
+  it("keeps the typed chart create_view example strict JSON", () => {
+    const markdown = readFileSync(new URL("../docs/operations.md", import.meta.url), "utf8");
+    const marker = "// typed chart view configuration on create_view";
+    const start = markdown.indexOf(marker);
+    expect(start).toBeGreaterThanOrEqual(0);
+    const end = markdown.indexOf("// upload a file and place it on a page in one call", start);
+    expect(end).toBeGreaterThan(start);
+    const example = markdown.slice(start + marker.length, end).trim();
+    expect(JSON.parse(example)).toMatchObject({
+      operation: "create_view",
+      payload: { name: "Status Mix Chart", type: "chart" },
+    });
   });
 });
