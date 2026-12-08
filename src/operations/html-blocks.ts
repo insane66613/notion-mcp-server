@@ -18,6 +18,7 @@ export function formatComponentCaption(meta: {
   component_id: string;
   version: string;
   sha256: string;
+  content_sha256?: string;
   generated_at: string;
   stale_after_seconds?: number;
   previous_version?: string;
@@ -27,6 +28,7 @@ export function formatComponentCaption(meta: {
     `id=${meta.component_id}`,
     `v=${meta.version}`,
     `sha=${meta.sha256.slice(0, 12)}`,
+    ...(meta.content_sha256 ? [`content=${meta.content_sha256.slice(0, 12)}`] : []),
     `gen=${meta.generated_at}`,
   ];
   if (typeof meta.stale_after_seconds === "number") parts.push(`stale=${meta.stale_after_seconds}`);
@@ -39,6 +41,7 @@ export function parseComponentCaption(captionText: string | undefined): {
   component_id?: string;
   version?: string;
   sha256_prefix?: string;
+  content_sha256_prefix?: string;
   generated_at?: string;
   stale_after_seconds?: number;
   previous_version?: string;
@@ -64,6 +67,7 @@ export function parseComponentCaption(captionText: string | undefined): {
     component_id: kv.get("id"),
     version: kv.get("v"),
     sha256_prefix: kv.get("sha"),
+    content_sha256_prefix: kv.get("content"),
     generated_at,
     stale_after_seconds: staleSec,
     previous_version: kv.get("prev"),
@@ -110,7 +114,7 @@ register({
   access: "read",
   domain: "visuals",
   description:
-    "Bundle (if fragment) and validate a self-contained interactive HTML component for sandbox CSP, zero external network exfiltration, confidential token safety, and Notion size limits without uploading.",
+    "Statically check a self-contained HTML component for known resource, navigation, token and size risks without uploading. This does not certify script safety or prevent all exfiltration.",
   batchable: true,
   schema: HtmlBundleParams.omit({ caption: true }),
   example: { component_id: "kpi-summary", html: "<div>Hello</div>", version: "1.0.0" },
@@ -436,8 +440,23 @@ register({
         },
       };
     }
-    const children = await notion.blocks.children.list({ block_id: params.parent_id, page_size: 100 });
-    const existingMatches = (children.results as Array<Record<string, unknown>>)
+    const allChildren: Array<Record<string, unknown>> = [];
+    let cursor: string | undefined;
+    do {
+      const page = await notion.blocks.children.list({
+        block_id: params.parent_id, page_size: 100,
+        ...(cursor ? { start_cursor: cursor } : {}),
+      });
+      allChildren.push(...(page.results as Array<Record<string, unknown>>));
+      // A truncated or malformed cursor is not proof that no duplicate exists.
+      if (page.has_more && !page.next_cursor) {
+        return { ok: false, error: { code: "incomplete_html_component_scan",
+          message: "Provider pagination ended without a continuation cursor.",
+          fix: "Reconcile the complete parent block listing before any HTML write." } };
+      }
+      cursor = page.has_more ? (page.next_cursor ?? undefined) : undefined;
+    } while (cursor);
+    const existingMatches = allChildren
       .filter((b) => b.type === "embed")
       .map(summarizeEmbedBlock)
       .filter((s) => s.component?.component_id === params.component_id);
@@ -455,7 +474,9 @@ register({
     const existing = existingMatches[0];
     if (existing) {
       const sameVersion = existing.component?.version === metadata.version;
-      const sameSha = existing.component?.sha256_prefix === metadata.sha256.slice(0, 12);
+      const sameSha = (existing.component?.content_sha256_prefix !== undefined &&
+        existing.component.content_sha256_prefix === metadata.content_sha256?.slice(0, 12)) ||
+        existing.component?.sha256_prefix === metadata.sha256.slice(0, 12);
       if (sameVersion && sameSha && !existing.component?.is_stale) {
         return {
           ok: true,

@@ -345,7 +345,7 @@ describe("P1 visual component registry, dashboard compiler, relations, and visua
     expect(notionStub.blocks.children.append).toHaveBeenCalledTimes(2);
   });
 
-  it("preserves failure-before-success ordering in the non-atomic effect ledger", async () => {
+  it("preserves failure ordering while fencing later steps after an uncertain write", async () => {
     notionStub.blocks.children.append.mockRejectedValueOnce(new Error("synthetic banner timeout"));
     const result = await dispatch("apply_dashboard_manifest", {
       manifest: {
@@ -362,9 +362,10 @@ describe("P1 visual component registry, dashboard compiler, relations, and visua
       code: "dashboard_partial_failure",
       details: { effects: [
         { step: "callout", status: "indeterminate" },
-        { step: "tabs", status: "completed" },
-      ] },
+        { step: "tabs", status: "not_attempted" },
+      ], not_attempted_count: 1 },
     } });
+    expect(notionStub.blocks.children.append).toHaveBeenCalledTimes(1);
   });
 
   it("redacts remote write failures and classifies timeout results as indeterminate", async () => {
@@ -659,5 +660,56 @@ describe("visual refresh authorization and retention", () => {
     expect(await dispatch("get_visual_refresh_status", {})).toMatchObject({
       ok: true, data: { dependency_count: 128 },
     });
+  });
+});
+
+describe("R31 fail-closed dashboard admission and uncertainty", () => {
+  it("denies widget CREATE in a manifest before its banner can mutate Notion", async () => {
+    const result = await dispatch("apply_dashboard_manifest", { manifest: {
+      dashboard_id: "r31-widget", title: "Widget", target_page_id: PAGE,
+      banner_callout: { text: "Must not publish" }, visuals: [],
+      native_views: [{ id: "widget-1", name: "Widget", data_source_id: PAGE,
+        type: "table", mode: "dashboard_widget", dashboard_view_id: PAGE }],
+    } });
+    expect(result).toMatchObject({ ok: false, error: { code: "widget_runtime_not_attested" } });
+    expect(notionStub.blocks.children.append).not.toHaveBeenCalled();
+    expect(notionStub.views.create).not.toHaveBeenCalled();
+  });
+  it("stops later writes and reports them as unattempted after an ambiguous banner append", async () => {
+    notionStub.blocks.children.append.mockRejectedValueOnce(new Error("timeout after Send"));
+    const result = await dispatch("apply_dashboard_manifest", { manifest: {
+      dashboard_id: "r31-hold", title: "Hold", target_page_id: PAGE,
+      banner_callout: { text: "First write" },
+      tabs: [{ label: "Not attempted" }], visuals: [],
+      native_views: [{ id: "table-1", name: "Table", data_source_id: PAGE,
+        type: "table", mode: "linked_database" }],
+    } });
+    expect(result).toMatchObject({ ok: false, error: {
+      code: "dashboard_partial_failure", details: {
+        indeterminate_count: 1, not_attempted_count: 2,
+      },
+    } });
+    expect((result as any).error.details.effects.map((e: any) => e.status))
+      .toEqual(["indeterminate", "not_attempted", "not_attempted"]);
+    expect(notionStub.blocks.children.append).toHaveBeenCalledTimes(1);
+    expect(notionStub.views.create).not.toHaveBeenCalled();
+  });
+  it("scans every parent block page before ensuring an HTML component", async () => {
+    notionStub.blocks.children.list
+      .mockResolvedValueOnce({ results: [], has_more: true, next_cursor: "page-two" })
+      .mockResolvedValueOnce({ results: [{
+        id: "existing-r31-embed", type: "embed", embed: {
+          caption: [{ plain_text: "[nn:id=r31-html;v=0.1.0;sha=old123456789;gen=2026-12-01T00:00:00Z]" }],
+        },
+      }], has_more: false, next_cursor: null });
+    const result = await dispatch("ensure_html_block", {
+      parent_id: PAGE, component_id: "r31-html", version: "1.0.0",
+      html: "<div>Test content</div>", dry_run: true,
+    });
+    expect(result).toMatchObject({ ok: true, data: {
+      action: "would_update", block_id: "existing-r31-embed",
+    } });
+    expect(notionStub.blocks.children.list).toHaveBeenCalledTimes(2);
+    expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
   });
 });

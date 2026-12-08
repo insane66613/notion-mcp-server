@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { stableStringify } from "../utils/stable-json.js";
 import { inspectHtmlPolicy } from "./html-policy.js";
 
 export const DEFAULT_MAX_HTML_BYTES = 4_500_000; // Safe margin beneath Notion's 5 MiB free workspace cap
@@ -11,6 +12,7 @@ export interface HtmlComponentMetadata {
   stale_after_seconds?: number;
   source_ids?: string[];
   sha256: string;
+  content_sha256?: string; // Stable semantic input digest; sha256 remains the exact HTML byte digest.
   size_bytes: number;
 }
 
@@ -113,6 +115,12 @@ const DISALLOWED_PATTERNS: ReadonlyArray<{ code: string; pattern: RegExp; messag
     code: "form_or_navigation",
     pattern: /<(?:form|meta\s+[^>]*http-equiv\s*=\s*["']?refresh)\b|\b(?:window\.(?:top|parent|opener)|document\.cookie|localStorage|sessionStorage)\b/i,
     message: "Form submission, refresh navigation, parent-frame access, cookies and browser storage are prohibited.",
+    severity: "error",
+  },
+  {
+    code: "script_driven_navigation",
+    pattern: /\b(?:window|document|globalThis|self|top|parent)\s*(?:\.\s*(?:location|open)\b|\[\s*["\x27](?:location|open)["\x27]\s*\])|\b(?:location\s*(?:=|\.\s*(?:assign|replace|reload|href)\b)|navigation\s*\.\s*navigate\b|history\s*\.\s*(?:pushState|replaceState)\b)/i,
+    message: "Direct browser navigation APIs are not permitted in standalone HTML components; static inspection cannot prove script safety.",
     severity: "error",
   },
   {
@@ -281,6 +289,13 @@ export function bundleHtmlComponent(input: BundleHtmlInput): {
   const theme = input.theme ?? "auto";
   const sourceIds = input.source_ids ?? [];
   const rawInnerHtml = input.html ?? '<div id="nn-root"></div>';
+  // Excludes rendering clock and generated metadata; stable across equivalent renders.
+  const content_sha256 = computeHtmlDigest(stableStringify({
+    component_id: input.component_id, version, title: input.title,
+    html: rawInnerHtml, css: input.css, js: input.js, data: input.data,
+    source_ids: sourceIds, stale_after_seconds: input.stale_after_seconds,
+    theme, previous_version: input.previous_version,
+  }));
 
   // If caller already supplied a full HTML document, inject metadata & CSP if absent.
   const isFullDoc = /<!doctype\s+html|<html\b/i.test(rawInnerHtml);
@@ -365,6 +380,7 @@ export function bundleHtmlComponent(input: BundleHtmlInput): {
       : {}),
     ...(sourceIds.length ? { source_ids: sourceIds } : {}),
     sha256: preHash,
+    content_sha256,
   });
   const finalHtml = `${documentHtml}\n<!-- NN_META:${metaJson} -->\n`;
   const sha256 = computeHtmlDigest(finalHtml);
@@ -379,6 +395,7 @@ export function bundleHtmlComponent(input: BundleHtmlInput): {
       : {}),
     ...(sourceIds.length ? { source_ids: sourceIds } : {}),
     sha256,
+    content_sha256,
     size_bytes,
   };
   const validation = validateHtmlBundle(finalHtml);

@@ -146,6 +146,7 @@ async function inspectPageDashboard(pageId: string) {
           component_id: parsed.component_id,
           version: parsed.version,
           sha256_prefix: parsed.sha256_prefix,
+          content_sha256_prefix: parsed.content_sha256_prefix,
           generated_at: parsed.generated_at,
           is_stale: parsed.is_stale,
           url: embed.url,
@@ -241,11 +242,13 @@ register({
         component_id: v.component_id,
         version: v.version,
         theme: manifest.theme,
+        source_ids: v.source_ids,
+        stale_after_seconds: v.stale_after_seconds,
       });
       const existing = existingById.get(v.component_id);
       if (!existing) {
         steps.push({ kind: "html_visual", id: v.component_id, action: "create", reason: `Upload & embed ${v.component_type} (${rendered.byte_size} B)` });
-      } else if (existing.sha256_prefix === rendered.sha256.slice(0, 12) && existing.version === v.version && !existing.is_stale) {
+      } else if (existing.content_sha256_prefix === rendered.metadata.content_sha256?.slice(0, 12) && existing.version === v.version && !existing.is_stale) {
         steps.push({ kind: "html_visual", id: v.component_id, action: "reuse", reason: "Existing embed SHA-256 and version match" });
       } else {
         steps.push({ kind: "html_visual", id: v.component_id, action: "update", reason: "Content/version drift or stale snapshot" });
@@ -316,6 +319,16 @@ register({
       };
     }
 
+    // A manifest is not a trusted widget creation adapter. Fail before ANY write
+    // rather than routing dashboard_widget CREATE around the durable admission ledger.
+    if (manifest.native_views.some((view) => view.mode === "dashboard_widget")) {
+      return { ok: false, error: {
+        code: "widget_runtime_not_attested",
+        message: "Dashboard widget creation requires verified runtime ledger admission, unavailable through apply_dashboard_manifest.",
+        fix: "Use a separately verified widget creation path after protected runtime attestation.",
+      } };
+    }
+
     const notion = await getClient();
     const completed: Array<{ step: string; id: string; result: unknown }> = [];
     const failed: Array<{ step: string; id: string; error: string }> = [];
@@ -339,7 +352,7 @@ register({
       }
     }
 
-    if (manifest.tabs?.length) {
+    if (!failed.length && manifest.tabs?.length) {
       try {
         const res = await appendBlockTree(notion, manifest.target_page_id, [
           {
@@ -366,6 +379,7 @@ register({
     }
 
     for (const v of manifest.visuals) {
+      if (failed.length) break; // Unknown provider outcome fences all later mutations.
       try {
         const rendered = renderVisualComponent(v.component_type, {
           ...v.props,
@@ -401,6 +415,7 @@ register({
     }
 
     for (const nv of manifest.native_views) {
+      if (failed.length) break;
       try {
         const body = {
           data_source_id: nv.data_source_id,
@@ -440,7 +455,8 @@ register({
       const done = completed.find((item) => item.step === step && item.id === id);
       if (done) return { step, id, status: "completed" as const, result: done.result };
       const problem = failed.find((item) => item.step === step && item.id === id);
-      return { step, id, status: "indeterminate" as const, reason_code: problem?.error ?? "write_outcome_unverified" };
+      if (problem) return { step, id, status: "indeterminate" as const, reason_code: problem.error };
+      return { step, id, status: "not_attempted" as const, reason_code: "blocked_by_prior_uncertain_write" };
     });
     if (failed.length > 0) {
       return {
@@ -457,6 +473,7 @@ register({
             completed_count: completed.length,
             failed_count: failed.length, // legacy field; unsuccessful API responses are not proof of non-commit
             indeterminate_count: failed.length,
+            not_attempted_count: order.length - completed.length - failed.length,
             effects,
             warnings: check.warnings,
           },
@@ -563,9 +580,11 @@ register({
         component_id: v.component_id,
         version: v.version,
         theme: manifest.theme,
+        source_ids: v.source_ids,
+        stale_after_seconds: v.stale_after_seconds,
       });
       const existing = existingById.get(v.component_id);
-      if (existing && existing.sha256_prefix === rendered.sha256.slice(0, 12) && !existing.is_stale) {
+      if (existing && existing.content_sha256_prefix === rendered.metadata.content_sha256?.slice(0, 12) && existing.version === v.version && !existing.is_stale) {
         actions.push({ component_id: v.component_id, action: "unchanged", block_id: String(existing.block_id) });
         continue;
       }
