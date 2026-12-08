@@ -207,7 +207,7 @@ Docker, health checks and protocol versions: [docs/http-transport.md](./docs/htt
 
 ## Tools and operations
 
-Three tools, across 52 registered operation names (50 canonical operations and 2 aliases): `notion_read` runs reads, `notion_write` runs writes, and `notion_describe` returns an operation's JSON Schema with a working example. Every id field also accepts a Notion URL, so paste what **Share → Copy link** gives you. Call examples, batch options and MCP resources: [docs/operations.md](./docs/operations.md).
+Three tools, across 82 registered operation names (80 canonical operations and 2 aliases): `notion_read` runs reads, `notion_write` runs writes, and `notion_describe` returns an operation's JSON Schema with a working example. Every id field also accepts a Notion URL, so paste what **Share → Copy link** gives you. Call examples, batch options and MCP resources: [docs/operations.md](./docs/operations.md). The advanced-visuals integration adds explicit HTML publication and non-atomic dashboard safety constraints; see [advanced-visuals R30 operator guidance](./docs/advanced-visuals-r30.md).
 
 ### Per-tool permissions
 

@@ -566,7 +566,7 @@ register({
   }),
 });
 
-async function uploadFile({
+export async function uploadFile({
   mode,
   filename,
   content_type,

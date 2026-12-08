@@ -6,13 +6,16 @@ beforeAll(async () => {
 });
 
 describe("operations registry", () => {
-  it("registers every name in the OperationName union (52 total, including Dashboard widget reconciliation)", () => {
+  it("registers every name in the OperationName union (82 total, including the visuals extension)", () => {
     const names = operationNames();
-    expect(names.length).toBe(52);
+    expect(names.length).toBe(82);
     expect(names).toContain("update_page");
     expect(names).toContain("ensure_dashboard_widget");
     expect(names).toContain("trash_page");
     expect(names).toContain("get_self");
+    expect(names).toContain("render_visual_component");
+    expect(names).toContain("validate_html_block");
+    expect(names).toContain("apply_dashboard_manifest");
   });
 
   it("includes the view ops", () => {
