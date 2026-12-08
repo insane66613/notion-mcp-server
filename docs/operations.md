@@ -184,23 +184,6 @@ Every id field (`page_id`, `block_id`, `database_id`, `view_id`, …) also accep
   }
 }
 
-// typed chart view configuration belongs to create_view, not update_page
-{
-  "operation": "create_view",
-  "payload": {
-    "data_source_id": "<data-source-id>",
-    "name": "Status Mix Chart",
-    "type": "chart",
-    "configuration": {
-      "type": "chart",
-      "chart_type": "donut",
-      "x_axis": { "type": "status", "property_id": "<status-prop-id>", "group_by": "option", "sort": { "type": "ascending" } },
-      "y_axis": { "aggregator": "count" },
-      "donut_labels": "name_and_value",
-      "color_theme": "colorful"
-    }
-  }
-}
 // reciprocal dual_property relation + name-only rollup on update_data_source
 // The reciprocal property name/id must be inside dual_property, never at relation top level.
 // WARNING: dual_property may create a property in the separate target data source.
@@ -231,6 +214,23 @@ Every id field (`page_id`, `block_id`, `database_id`, `view_id`, …) also accep
   }
 }
 
+// typed chart view configuration on create_view
+{
+  "operation": "create_view",
+  "payload": {
+    "data_source_id": "<data-source-id>",
+    "name": "Status Mix Chart",
+    "type": "chart",
+    "configuration": {
+      "type": "chart",
+      "chart_type": "donut",
+      "x_axis": { "type": "status", "property_id": "<status-prop-id>", "group_by": "option", "sort": { "type": "ascending" } },
+      "y_axis": { "aggregator": "count" },
+      "donut_labels": "name_and_value",
+      "color_theme": "colorful"
+    }
+  }
+}
 // upload a file and place it on a page in one call
 {
   "operation": "upload_file",
