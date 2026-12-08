@@ -537,10 +537,13 @@ async function runItems(
         } catch (error) {
           if (durable && isIdempotencyInfrastructureError(error)) throw error;
           const failure = toErrorEnvelope(error);
+          const confirmedRejected = failure.send_state === "not_sent" ||
+            (failure.send_state === "response_received" &&
+             failure.http_status !== undefined &&
+             (failure.http_status < 500 || failure.http_status === 529));
           outcomes.push({ index: item.index,
-            state: failure.send_state === "sent_outcome_unknown" ||
-              (failure.code !== "request_budget_exceeded" && failure.send_state !== "not_sent")
-              ? "outcome_unknown" : "failed", error: failure });
+            state: confirmedRejected && !failure.partly_applied ? "failed" : "outcome_unknown",
+            error: failure });
         }
       }
       return outcomes;
@@ -549,12 +552,18 @@ async function runItems(
     rollbackRequest = compensation.request;
   }
 
+  // An uncertain or unfinished rollback leaves the prior forward-successful
+  // mutation potentially applied. The main resumption manifest must include it.
+  const reconcileIndices = [...new Set([
+    ...uncertain,
+    ...(rollbackOutcomes ?? []).filter((r) => r.state !== "rolled_back").map((r) => r.index),
+  ])].sort((a, b) => a - b);
   const envelopeUnknown = Object.keys(payload).filter((k) => !BATCH_ENVELOPE_KEYS.has(k));
   const batchResult: BatchResult = {
     ok: failed === 0,
     summary: { total: results.length, succeeded, failed },
     results,
-    ...(notStarted.length || uncertain.length || preSend.length ? {
+    ...(notStarted.length || reconcileIndices.length || preSend.length ? {
       manual_resume: {
         automatic_replay: false as const,
         not_started_indices: notStarted,
@@ -562,7 +571,7 @@ async function runItems(
         // returning their potentially sensitive payloads a second time.
         not_started_sha256: notStarted.map((index) => createHash("sha256")
           .update(JSON.stringify(items[index])).digest("hex")),
-        reconcile_before_resume_indices: uncertain,
+        reconcile_before_resume_indices: reconcileIndices,
         pre_send_failed_indices: preSend,
         instruction: "Do not replay the original batch. Reconcile uncertain outcomes and any prior partial writes; retry only confirmed absent effects with a new idempotency_key.",
       },

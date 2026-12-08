@@ -79,6 +79,7 @@ export type OperationError = {
   retryable?: boolean;
   retry_after?: string;
   send_state?: "not_sent" | "sent_outcome_unknown" | "response_received";
+  http_status?: number;
   partly_applied?: boolean;
 };
 

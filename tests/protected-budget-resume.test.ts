@@ -5,7 +5,7 @@ import type { OperationDef, OperationName } from "../src/operations/types.js";
 import { dispatch } from "../src/dispatch/index.js";
 import {
   admissionError, guardedFetch, MAX_API_REQUESTS, MAX_BATCH_ITEMS,
-  REQUEST_TIMEOUT_MS, requestBudgetExhausted, withItem, withRequest,
+  REQUEST_TIMEOUT_MS, StormContainmentError, requestBudgetExhausted, withItem, withRequest,
 } from "../src/dispatch/protected-storm.js";
 
 const originalLedgerPath = process.env.NOTION_MCP_IDEMPOTENCY_STATE_PATH;
@@ -40,7 +40,7 @@ beforeAll(() => {
     batchable: true, schema, example: { value: 1 },
     handler: async (input) => {
       const value = (input as { value: number }).value;
-      if (value === 1) {
+      if (value === 1 || value === 4) {
         await budgetFetch("POST");
         return { ok: true, data: { value } };
       }
@@ -56,6 +56,11 @@ beforeAll(() => {
       return { ok: true, data: { value } };
     },
     rollback: async (value) => {
+      if ((value as { value: number }).value === 4) {
+        throw new StormContainmentError("request_outcome_unknown",
+          "Synthetic rollback transport outcome unknown.", "Reconcile before retry.",
+          undefined, "sent_outcome_unknown");
+      }
       await budgetFetch("POST");
       compensated.push((value as { value: number }).value);
     },
@@ -194,5 +199,18 @@ describe("protected batch budget resumption", () => {
     expect((result as any).rollback_request.api_attempts).toBe(1);
     expect((result as any).request.elapsed_ms).toBeGreaterThanOrEqual(REQUEST_TIMEOUT_MS);
     expect(syntheticTransport).toHaveBeenCalledTimes(2);
+  });
+
+  it("includes a forward-successful, rollback-uncertain item in reconciliation", async () => {
+    process.env.NOTION_MCP_IDEMPOTENCY_STATE_PATH = "fixture-protected-ledger-path";
+    const result = await dispatch(compensationName, {
+      items: [{ value: 4 }, { value: 2 }], atomic: true,
+    });
+    expect((result as any).rolled_back).toBe(0);
+    expect((result as any).rollback_outcomes).toMatchObject([
+      { index: 0, state: "outcome_unknown", error: { send_state: "sent_outcome_unknown" } },
+    ]);
+    expect((result as any).manual_resume.reconcile_before_resume_indices).toContain(0);
+    expect((result as any).results[0].ok).toBe(true);
   });
 });

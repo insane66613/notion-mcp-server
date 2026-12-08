@@ -171,6 +171,9 @@ export function toErrorEnvelope(error: unknown): OperationError {
     const retryAfter = rateLimited ? new Headers(error.headers as HeadersInit | undefined).get("retry-after") : null;
     return {
       code: error.code,
+      ...(protectedMode && Number.isInteger(error.status) ? {
+        send_state: "response_received" as const, http_status: error.status,
+      } : {}),
       ...(rateLimited || (protectedMode && String(error.code) === NotionErrorCode.ValidationError) ? { retryable: false } : {}),
       message: entry.message + (error.message && error.message !== entry.message ? ` (${error.message})` : ""),
       ...(entry.fix ? { fix: entry.fix } : {}),
