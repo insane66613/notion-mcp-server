@@ -95,6 +95,14 @@ export type BatchResult<T = unknown> = {
   summary: { total: number; succeeded: number; failed: number };
   results: BatchItemResult<T>[];
   rolled_back?: number;
+  /** Only present when a protected budget stopped a batch. Never an automatic write replay. */
+  manual_resume?: {
+    automatic_replay: false;
+    not_started_indices: number[];
+    not_started_sha256: string[];
+    reconcile_before_resume_indices: number[];
+    instruction: string;
+  };
   /** Additive metadata for a keyed batch; omitted for unkeyed batches. */
   idempotency_receipt?: IdempotencyReceipt;
   /** Non-fatal notes about the envelope, e.g. an unknown top-level field that was ignored. */

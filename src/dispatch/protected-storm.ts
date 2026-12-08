@@ -3,10 +3,21 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 
-export const MAX_BATCH_ITEMS = 20;
-export const MAX_API_REQUESTS = 60;
+// Defaults preserve the incumbent behavior. Invalid or oversized overrides fail closed.
+function boundedPositiveInteger(name, fallback, lower, upper) {
+    const raw = process.env[name];
+    if (raw === undefined || raw === "") return fallback;
+    if (!/^[0-9]+$/.test(raw)) throw new Error(`${name} must be an integer between ${lower} and ${upper}`);
+    const value = Number(raw);
+    if (!Number.isSafeInteger(value) || value < lower || value > upper) {
+        throw new Error(`${name} must be an integer between ${lower} and ${upper}`);
+    }
+    return value;
+}
+export const MAX_BATCH_ITEMS = boundedPositiveInteger("NOTIONNOW_MAX_BATCH_ITEMS", 20, 1, 100);
+export const MAX_API_REQUESTS = boundedPositiveInteger("NOTIONNOW_MAX_API_REQUESTS", 60, 1, 180);
 const MAX_ACTIVE_REQUESTS = 32;
-const REQUEST_TIMEOUT_MS = 30_000;
+export const REQUEST_TIMEOUT_MS = boundedPositiveInteger("NOTIONNOW_REQUEST_TIMEOUT_MS", 30_000, 1_000, 180_000);
 const MAX_METADATA_RESPONSE_BYTES = 1_000_000;
 const context = new AsyncLocalStorage();
 const inFlightReads = new Map();
@@ -47,13 +58,16 @@ export async function withRequest(operation, fn) {
         return { ok: false, error: { code: "request_capacity_exceeded", retryable: false,
             message: "Notion request capacity is full.", fix: "Wait for outstanding calls to finish; do not immediately retry." } };
     }
-    const request = { id: randomUUID(), operation, started: Date.now(), reserved: 0, attempts: 0, coalesced: 0 };
+    const request = { id: randomUUID(), operation, started: Date.now(), reserved: 0, attempts: 0, coalesced: 0, exhausted: false, startedItems: new Set() };
     activeRequests++;
     try {
         return await context.run({ request }, async () => {
             const result = await fn();
             return { ...result, request: { id: request.id, api_attempts: request.attempts,
-                coalesced_reads: request.coalesced, api_request_limit: MAX_API_REQUESTS } };
+                api_requests_reserved: request.reserved, api_request_limit: MAX_API_REQUESTS,
+                coalesced_reads: request.coalesced, elapsed_ms: Date.now() - request.started,
+                timeout_ms: REQUEST_TIMEOUT_MS, budget_exhausted: request.exhausted,
+                started_item_indices: [...request.startedItems].sort((a, b) => a - b) } };
         });
     } finally {
         activeRequests--;
@@ -62,9 +76,25 @@ export async function withRequest(operation, fn) {
     }
 }
 
-export function withItem(index, fn) {
+export async function withItem(index, fn) {
     const current = context.getStore();
-    return current ? context.run({ ...current, index }, fn) : fn();
+    if (!current) return fn();
+    current.request.startedItems.add(index);
+    try {
+        const result = await context.run({ ...current, index }, fn);
+        if (result?.error?.code === "request_budget_exceeded") current.request.exhausted = true;
+        return result;
+    } catch (error) {
+        if (error?.code === "request_budget_exceeded") current.request.exhausted = true;
+        throw error;
+    }
+}
+
+// Used by the serial protected writer to stop before starting another mutation.
+export function requestBudgetExhausted() {
+    const state = context.getStore()?.request;
+    return Boolean(state && (state.exhausted || state.reserved >= MAX_API_REQUESTS ||
+        Date.now() - state.started >= REQUEST_TIMEOUT_MS));
 }
 
 function fail(code, message, path) {
@@ -213,6 +243,7 @@ export async function guardedFetch(url, init, fetch, acquire) {
     }
     const send = async () => {
         if (current.request.reserved >= MAX_API_REQUESTS || Date.now() - current.request.started >= REQUEST_TIMEOUT_MS) {
+            current.request.exhausted = true;
             throw new StormContainmentError("request_budget_exceeded", "Notion request fan-out or time budget exhausted.",
                 "Stop automatic recovery. Inspect per-item results; prior writes may have succeeded. Reconcile before deliberately submitting remaining work.");
         }

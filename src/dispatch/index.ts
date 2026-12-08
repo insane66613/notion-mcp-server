@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import { getOperation } from "../operations/registry.js";
 import type {
@@ -12,7 +13,7 @@ import {
   attachIdempotencyReceipt, beginIdempotentRequest, completeIdempotentRequest,
   ephemeralIndeterminateReceipt, isIdempotencyInfrastructureError, markDownstreamAttempt,
 } from "./protected-idempotency.js";
-import { admissionError, withItem, withRequest } from "./protected-storm.js";
+import { admissionError, requestBudgetExhausted, withItem, withRequest } from "./protected-storm.js";
 import { protectedRuntimeEnabled } from "./protected-runtime.js";
 import { mapWithConcurrency } from "./concurrency.js";
 import { withCallContext } from "../services/call-context.js";
@@ -417,13 +418,28 @@ async function runItems(
   // already started in-flight requests, so later items execute when they
   // shouldn't. Force concurrency=1 to make the abort barrier reliable.
   const requested = payload.concurrency ?? DEFAULT_CONCURRENCY;
-  const concurrency = atomic || durable ? 1 : Math.max(1, Math.min(requested, MAX_CONCURRENCY));
+  // Protected writes stay serial, including unkeyed calls: once budget is exhausted,
+  // no later mutation may start while the caller reconciles earlier outcomes.
+  const concurrency = atomic || durable || (protectedRuntimeEnabled() && def.access === "write")
+    ? 1 : Math.max(1, Math.min(requested, MAX_CONCURRENCY));
   const items = payload.items;
   const createdForRollback: { item: BatchItemResult }[] = [];
 
   let aborted = false;
   let ran = false;
+  let budgetStopped = false;
   const results = await mapWithConcurrency(items, concurrency, async (item, index) => {
+    if (budgetStopped || (protectedRuntimeEnabled() && requestBudgetExhausted())) {
+      budgetStopped = true;
+      return {
+        index, ok: false as const,
+        error: {
+          code: "not_started_budget",
+          message: "Item was not started because the request budget was exhausted.",
+          fix: "Use manual_resume.not_started_indices with a NEW stable key. Reconcile any uncertain earlier item first.",
+        },
+      };
+    }
     if (aborted) {
       return {
         index,
@@ -469,6 +485,8 @@ async function runItems(
         ok: false,
         error: result.error,
       };
+      if (result.error.code === "request_budget_exceeded" ||
+          (protectedRuntimeEnabled() && requestBudgetExhausted())) budgetStopped = true;
       if (atomic) aborted = true;
       return failure;
     } catch (error) {
@@ -478,6 +496,8 @@ async function runItems(
         ok: false,
         error: toErrorEnvelope(error),
       };
+      if (failure.error.code === "request_budget_exceeded" ||
+          (protectedRuntimeEnabled() && requestBudgetExhausted())) budgetStopped = true;
       if (atomic) aborted = true;
       return failure;
     }
@@ -485,6 +505,12 @@ async function runItems(
 
   const succeeded = results.filter((r) => r.ok).length;
   const failed = results.length - succeeded;
+  const notStarted = results.filter((r) => !r.ok && r.error.code === "not_started_budget")
+    .map((r) => r.index);
+  const uncertain = results.filter((r) => !r.ok &&
+    (r.error.code === "request_budget_exceeded" ||
+     /already applied|may have succeeded|in-flight write/i.test(r.error.message)))
+    .map((r) => r.index);
 
   let rolledBack: number | undefined;
   if (atomic && failed > 0 && def.rollback && createdForRollback.length > 0) {
@@ -507,6 +533,18 @@ async function runItems(
     ok: failed === 0,
     summary: { total: results.length, succeeded, failed },
     results,
+    ...(notStarted.length || uncertain.length ? {
+      manual_resume: {
+        automatic_replay: false as const,
+        not_started_indices: notStarted,
+        // Item digests allow a caller to identify the exact original items without
+        // returning their potentially sensitive payloads a second time.
+        not_started_sha256: notStarted.map((index) => createHash("sha256")
+          .update(JSON.stringify(items[index])).digest("hex")),
+        reconcile_before_resume_indices: uncertain,
+        instruction: "Do not replay the original batch. Verify uncertain item outcomes in Notion; submit only confirmed missing items with a new idempotency_key.",
+      },
+    } : {}),
     ...(rolledBack !== undefined ? { rolled_back: rolledBack } : {}),
     ...(envelopeUnknown.length
       ? {
