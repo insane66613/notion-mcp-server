@@ -41,6 +41,28 @@ The same key cannot be used for a different request or a different release
 ledger. Recovery after immutable release migration requires independent
 human reconciliation; never copy the ledger to bypass the scope guard.
 
+## Read-only recovery diagnosis after a lost response
+The existing `notion_idempotency_receipt` read tool accepts a known durable
+`receipt_id` and now includes `data.recovery`. It reports the total item
+count (for new receipts), settled checkpoint indices, unresolved started
+indices, and indices with **no started checkpoint**, without returning the
+idempotency key, mutation contents, titles, credentials, or other payloads.
+Legacy receipts lacking a verified item count return
+`insufficient_history` rather than inventing untouched items.
+
+`potential_safe_suffix` means the local checkpoint inventory, owner liveness
+and immutable release *appear compatible* with a later explicit recovery.
+It is not approval for a Send: only `resume_pending: true` with the unchanged
+original batch and key invokes the full payload-digest and owner-fence checks.
+`owner_still_running`, `insufficient_history`, and
+`native_reconciliation_required` block further mutation until the
+corresponding owner or authoritative Notion state has been reconciled.
+A read-only receipt is never proof that an uncertain provider write did or
+did not commit. Do not retry a started item automatically.
+
+This addition is **read-only and backward compatible**: the seven-tool MCP
+surface and the write admission/rollback contracts are unchanged.
+
 ## Adaptive stop-early estimate
 Every completed item contributes its full wall-clock handler time and
 reserved Notion API-request count, including SDK pacing. A subsequent

@@ -488,6 +488,7 @@ export async function beginIdempotentRequest(operation, payload, rawKey) {
                 // Persist each attempted item separately before and after
                 // the handler. Missing outcome always means uncertain.
                 item_progress: {},
+                item_count: Array.isArray(payload?.items) ? payload.items.length : null,
                 owner_pid: process.pid,
                 owner_instance: RUNTIME_INSTANCE,
                 owner_epoch: 1,
@@ -747,6 +748,75 @@ export function isIdempotencyInfrastructureError(error) {
     );
 }
 
+// This is a non-authorizing recovery map, not a substitute for the original
+// payload digests or native provider state. No operation body is exposed.
+function recoveryFrom(entry) {
+    const total = Number.isSafeInteger(entry.item_count) && entry.item_count > 0 &&
+        entry.item_count <= 20 ? entry.item_count : null;
+    const raw = entry.item_progress;
+    const progress = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : null;
+    const settled = [], unresolved = [], started = new Set();
+    let invalid = !progress;
+    if (progress) {
+        for (const [key, state] of Object.entries(progress)) {
+            const index = Number(key);
+            if (!Number.isSafeInteger(index) || index < 0 ||
+                String(index) !== key || total === null || index >= total ||
+                !state || typeof state !== "object" ||
+                !/^[a-f0-9]{64}$/i.test(state.item_sha256 ?? "") ||
+                !["started", "settled"].includes(state.status)) {
+                invalid = true;
+                continue;
+            }
+            started.add(index);
+            if (state.status === "settled" && state.safe_for_resume === true &&
+                state.outcome && typeof state.outcome.ok === "boolean" &&
+                state.outcome.index === index) {
+                settled.push(index);
+            } else {
+                unresolved.push(index);
+            }
+        }
+    }
+    settled.sort((a, b) => a - b);
+    unresolved.sort((a, b) => a - b);
+    const withoutCheckpoint = !invalid && total !== null
+        ? Array.from({ length: total }, (_, index) => index).filter(index => !started.has(index))
+        : [];
+    // Read-only classification is necessarily weaker than beginIdempotentRequest:
+    // only that path verifies the full original item digests and fences the owner.
+    const sameRelease = Boolean(entry.resume_policy === BATCH_RESUME_POLICY &&
+        entry.resume_deployment_sha256 &&
+        entry.resume_deployment_sha256 === deploymentIdentity() &&
+        entry.resume_scope && entry.resume_scope === resumeScope());
+    const ownerRunning = entry.state === "pending" && Number.isInteger(entry.owner_pid) &&
+        entry.owner_pid > 0 ? isProcessAlive(entry.owner_pid) : false;
+    const incompleteHistory = invalid || total === null || !sameRelease ||
+        entry.downstream_write_count !== started.size;
+    const storedReconcile = Array.isArray(entry.stored_result?.manual_resume?.reconcile_before_resume_indices) &&
+        entry.stored_result.manual_resume.reconcile_before_resume_indices.length > 0;
+    const classification = incompleteHistory ? "insufficient_history" :
+        unresolved.length || storedReconcile ? "native_reconciliation_required" :
+        ownerRunning ? "owner_still_running" :
+        withoutCheckpoint.length ? "potential_safe_suffix" : "no_unstarted_items";
+    return {
+        classification,
+        total_items: total,
+        settled_checkpoint_indices: settled,
+        unresolved_started_indices: unresolved,
+        without_started_checkpoint_indices: withoutCheckpoint,
+        same_immutable_release: sameRelease,
+        owner_process_running: ownerRunning,
+        authoritative_resume_authorized: false,
+        limitations: [
+            "checkpoint classification does not verify the original item payload hashes",
+            "no checkpoint is not proof of a remote Notion effect or its absence",
+            "provider uncertainty requires independent Notion reconciliation; never automatically replay a started item",
+            "only a separately authorized original-key resume_pending:true request can attempt the durable owner-fencing gate",
+        ],
+    };
+}
+
 export async function getReceiptById(receiptId) {
     const path = statePath();
     const release = await acquireFileLock(path);
@@ -754,7 +824,7 @@ export async function getReceiptById(receiptId) {
         const ledger = await loadLedgerUnlocked(path);
         for (const entry of Object.values(ledger.entries)) {
             const attempt = entry.attempts.find((candidate) => candidate.receipt_id === receiptId);
-            if (attempt) return { ok: true, data: { idempotency_receipt: receiptFrom(entry, attempt) } };
+            if (attempt) return { ok: true, data: { idempotency_receipt: receiptFrom(entry, attempt), recovery: recoveryFrom(entry) } };
         }
         return { ok: false, error: { code: "receipt_not_found", message: "No durable idempotency receipt matched that receipt_id." } };
     }
@@ -772,4 +842,5 @@ export const _internal = {
     sanitizeResult,
     statePath,
     targetFingerprint,
+    recoveryFrom,
 };
