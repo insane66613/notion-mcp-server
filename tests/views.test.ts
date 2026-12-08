@@ -1380,3 +1380,47 @@ describe("registered MCP chart schema parity", () => {
     expect(notionStub.views.update).not.toHaveBeenCalled();
   });
 });
+
+
+describe("R36 integrated typed linked-view admission", () => {
+  it("requires page-write authorization even with a valid typed table configuration", async () => {
+    const previous = process.env.NOTION_ALLOWED_OPERATIONS;
+    try {
+      process.env.NOTION_ALLOWED_OPERATIONS = "views";
+      configureOperationAccess();
+      const result = await dispatch("create_view", {
+        data_source_id: "ds-typed",
+        name: "Typed linked view",
+        type: "table",
+        configuration: { type: "table", wrap_cells: true },
+        create_database: { parent: { type: "page_id", page_id: "p-typed" } },
+      });
+      expect(result).toMatchObject({ ok: false, error: { code: "operation_not_allowed" } });
+      expect(notionStub.views.create).not.toHaveBeenCalled();
+    } finally {
+      if (previous === undefined) delete process.env.NOTION_ALLOWED_OPERATIONS;
+      else process.env.NOTION_ALLOWED_OPERATIONS = previous;
+      configureOperationAccess();
+    }
+  });
+
+  it("forwards matching typed configuration and linked target together", async () => {
+    notionStub.views.create.mockResolvedValue({
+      object: "view", id: "v-typed", name: "Typed linked view", type: "table",
+      parent: { type: "database_id", database_id: "db-typed" },
+    });
+    const config = { type: "table", wrap_cells: true };
+    const result = await dispatch("create_view", {
+      data_source_id: "ds-typed", name: "Typed linked view", type: "table",
+      configuration: config,
+      create_database: { parent: { type: "page_id", page_id: "p-typed" } },
+    });
+    expect(result).toMatchObject({
+      ok: true, data: { id: "v-typed", parent: { database_id: "db-typed" } },
+    });
+    expect(notionStub.views.create).toHaveBeenCalledWith(expect.objectContaining({
+      configuration: config,
+      create_database: { parent: { type: "page_id", page_id: "p-typed" } },
+    }));
+  });
+});

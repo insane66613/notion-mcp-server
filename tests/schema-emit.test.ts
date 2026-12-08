@@ -10,6 +10,7 @@ import {
 import { describe, it, expect, vi } from "vitest";
 import { z } from "zod";
 import { emitJsonSchema, registerSharedRef } from "../src/schema/emit.js";
+import { VIEW_CONFIGURATION_SCHEMA } from "../src/schema/view-config.js";
 
 describe("emitJsonSchema", () => {
   it("emits draft-7 JSON Schema for a flat object", () => {
@@ -339,8 +340,6 @@ describe("nested block request safety", () => {
     }).success).toBe(false);
   });
 });
-
-import { VIEW_CONFIGURATION_SCHEMA } from "../src/schema/view-config.js";
 
 describe("chart mutation schema parity", () => {
   it("advertises closed typed chart objects and a distinct discriminator-free legacy alternative", () => {
