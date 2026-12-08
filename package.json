@@ -7,7 +7,7 @@
     "notion-mcp-server": "build/index.js"
   },
   "scripts": {
-    "build": "shx rm -rf build && tsc && shx chmod +x build/*.js",
+    "build": "shx rm -rf build && tsc && node scripts/build-html-policy.mjs && shx chmod +x build/*.js",
     "prepare": "npm run build",
     "watch": "tsc --watch",
     "test": "vitest run",
@@ -67,6 +67,8 @@
     "@modelcontextprotocol/client": "2.4.0",
     "@types/mdast": "^4.0.4",
     "@types/node": "^26.0.0",
+    "esbuild": "0.28.2",
+    "parse5": "8.1.1",
     "shx": "^0.4.0",
     "typescript": "^7.0.2",
     "vitest": "^5.0.0"
