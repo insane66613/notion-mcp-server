@@ -18,6 +18,8 @@ export const MAX_BATCH_ITEMS = boundedPositiveInteger("NOTIONNOW_MAX_BATCH_ITEMS
 export const MAX_API_REQUESTS = boundedPositiveInteger("NOTIONNOW_MAX_API_REQUESTS", 60, 1, 180);
 const MAX_ACTIVE_REQUESTS = 32;
 export const REQUEST_TIMEOUT_MS = boundedPositiveInteger("NOTIONNOW_REQUEST_TIMEOUT_MS", 30_000, 1_000, 180_000);
+const ROLLBACK_API_LIMIT = boundedPositiveInteger("NOTIONNOW_ROLLBACK_MAX_API_REQUESTS", 20, 1, 60);
+const ROLLBACK_TIMEOUT_MS = boundedPositiveInteger("NOTIONNOW_ROLLBACK_TIMEOUT_MS", 15_000, 1_000, 60_000);
 const MAX_METADATA_RESPONSE_BYTES = 1_000_000;
 const context = new AsyncLocalStorage();
 const inFlightReads = new Map();
@@ -25,12 +27,13 @@ let activeRequests = 0;
 let pacing = Promise.resolve();
 
 export class StormContainmentError extends Error {
-    constructor(code, message, fix, path) {
+    constructor(code, message, fix, path, sendState) {
         super(message);
         this.name = "StormContainmentError";
         this.code = code;
         this.fix = fix;
         this.path = path;
+        this.send_state = sendState;
         this.retryable = false;
     }
 }
@@ -58,15 +61,15 @@ export async function withRequest(operation, fn) {
         return { ok: false, error: { code: "request_capacity_exceeded", retryable: false,
             message: "Notion request capacity is full.", fix: "Wait for outstanding calls to finish; do not immediately retry." } };
     }
-    const request = { id: randomUUID(), operation, started: Date.now(), reserved: 0, attempts: 0, coalesced: 0, exhausted: false, startedItems: new Set() };
+    const request = { id: randomUUID(), operation, started: Date.now(), reserved: 0, attempts: 0, coalesced: 0, exhausted: false, startedItems: new Set(), apiLimit: MAX_API_REQUESTS, timeoutMs: REQUEST_TIMEOUT_MS };
     activeRequests++;
     try {
         return await context.run({ request }, async () => {
             const result = await fn();
             return { ...result, request: { id: request.id, api_attempts: request.attempts,
-                api_requests_reserved: request.reserved, api_request_limit: MAX_API_REQUESTS,
+                api_requests_reserved: request.reserved, api_request_limit: request.apiLimit,
                 coalesced_reads: request.coalesced, elapsed_ms: Date.now() - request.started,
-                timeout_ms: REQUEST_TIMEOUT_MS, budget_exhausted: request.exhausted,
+                timeout_ms: request.timeoutMs, budget_exhausted: request.exhausted,
                 started_item_indices: [...request.startedItems].sort((a, b) => a - b) } };
         });
     } finally {
@@ -93,8 +96,26 @@ export async function withItem(index, fn) {
 // Used by the serial protected writer to stop before starting another mutation.
 export function requestBudgetExhausted() {
     const state = context.getStore()?.request;
-    return Boolean(state && (state.exhausted || state.reserved >= MAX_API_REQUESTS ||
-        Date.now() - state.started >= REQUEST_TIMEOUT_MS));
+    return Boolean(state && (state.exhausted || state.reserved >= state.apiLimit ||
+        Date.now() - state.started >= state.timeoutMs));
+}
+
+// Compensation is bounded independently; never reset the forward budget or grant
+// one fresh allowance per rollback item. It cannot bypass its own hard ceilings.
+export async function withCompensationBudget(fn) {
+    const owner = context.getStore();
+    if (!owner) return { result: await fn(), request: null };
+    const request = { id: randomUUID(), operation: `${owner.request.operation}:rollback`,
+        started: Date.now(), reserved: 0, attempts: 0, coalesced: 0,
+        exhausted: false, startedItems: new Set(),
+        apiLimit: ROLLBACK_API_LIMIT, timeoutMs: ROLLBACK_TIMEOUT_MS };
+    return context.run({ ...owner, request }, async () => {
+        const result = await fn();
+        return { result, request: { id: request.id, api_attempts: request.attempts,
+            api_requests_reserved: request.reserved, api_request_limit: request.apiLimit,
+            elapsed_ms: Date.now() - request.started, timeout_ms: request.timeoutMs,
+            budget_exhausted: requestBudgetExhausted() } };
+    });
 }
 
 function fail(code, message, path) {
@@ -228,7 +249,7 @@ export async function guardedFetch(url, init, fetch, acquire) {
         const owner = inFlightReads.get(key);
         console.error(JSON.stringify({ event: "notion_read_coalesced", request_id: current.request.id,
             owner_request_id: owner.requestId, operation: current.request.operation, item_index: current.index ?? null }));
-        const remaining = REQUEST_TIMEOUT_MS - (Date.now() - current.request.started);
+        const remaining = current.request.timeoutMs - (Date.now() - current.request.started);
         if (remaining <= 0) throw new StormContainmentError("request_budget_exceeded", "Coalesced read deadline expired.",
             "Stop immediate retries and reduce the requested work.");
         try { return (await waitWithSignal(owner.pending, AbortSignal.timeout(remaining))).clone(); }
@@ -242,24 +263,24 @@ export async function guardedFetch(url, init, fetch, acquire) {
         for (const readKey of inFlightReads.keys()) if (readKey.startsWith(`${scope}:`)) inFlightReads.delete(readKey);
     }
     const send = async () => {
-        if (current.request.reserved >= MAX_API_REQUESTS || Date.now() - current.request.started >= REQUEST_TIMEOUT_MS) {
+        if (current.request.reserved >= current.request.apiLimit || Date.now() - current.request.started >= current.request.timeoutMs) {
             current.request.exhausted = true;
             throw new StormContainmentError("request_budget_exceeded", "Notion request fan-out or time budget exhausted.",
-                "Stop automatic recovery. Inspect per-item results; prior writes may have succeeded. Reconcile before deliberately submitting remaining work.");
+                "Stop automatic recovery. Inspect per-item results; prior writes may have succeeded. Reconcile before deliberately submitting remaining work.", undefined, "not_sent");
         }
         // Reserve before awaiting pacing so concurrent workers share the same hard budget.
         current.request.reserved++;
-        const timeout = AbortSignal.timeout(Math.max(1, REQUEST_TIMEOUT_MS - (Date.now() - current.request.started)));
+        const timeout = AbortSignal.timeout(Math.max(1, current.request.timeoutMs - (Date.now() - current.request.started)));
         const signal = init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
         try { await waitForPacing(acquire, signal); }
         catch (error) {
             if (timeout.aborted) throw new StormContainmentError("request_budget_exceeded", "Notion pacing deadline expired before sending.",
-                "Stop automatic recovery and reconcile any earlier writes before resubmitting remaining work.");
+                "Stop automatic recovery and reconcile any earlier writes before resubmitting remaining work.", undefined, "not_sent");
             throw error;
         }
-        if (Date.now() - current.request.started >= REQUEST_TIMEOUT_MS) {
+        if (Date.now() - current.request.started >= current.request.timeoutMs) {
             throw new StormContainmentError("request_budget_exceeded", "Notion request time budget exhausted before sending.",
-                "Stop automatic recovery and reconcile any earlier writes before resubmitting remaining work.");
+                "Stop automatic recovery and reconcile any earlier writes before resubmitting remaining work.", undefined, "not_sent");
         }
         const attempt = ++current.request.attempts;
         let status = "network_error";
@@ -270,7 +291,10 @@ export async function guardedFetch(url, init, fetch, acquire) {
         } catch (error) {
             if (timeout.aborted) throw new StormContainmentError("request_budget_exceeded",
                 "Notion request deadline expired; an in-flight write may have succeeded.",
-                "Do not retry automatically. Reconcile authoritative state before deliberately submitting remaining work.");
+                "Do not retry automatically. Reconcile authoritative state before deliberately submitting remaining work.", undefined, "sent_outcome_unknown");
+            if (method !== "GET") throw new StormContainmentError("request_outcome_unknown",
+                "Notion write transport failed after dispatch; the server may have applied the write.",
+                "Read the Notion target before any manual retry.", undefined, "sent_outcome_unknown");
             throw error;
         } finally {
             console.error(JSON.stringify({ event: "notion_api_attempt", request_id: current.request.id,

@@ -13,7 +13,7 @@ import {
   attachIdempotencyReceipt, beginIdempotentRequest, completeIdempotentRequest,
   ephemeralIndeterminateReceipt, isIdempotencyInfrastructureError, markDownstreamAttempt,
 } from "./protected-idempotency.js";
-import { admissionError, requestBudgetExhausted, withItem, withRequest } from "./protected-storm.js";
+import { admissionError, requestBudgetExhausted, withCompensationBudget, withItem, withRequest } from "./protected-storm.js";
 import { protectedRuntimeEnabled } from "./protected-runtime.js";
 import { mapWithConcurrency } from "./concurrency.js";
 import { withCallContext } from "../services/call-context.js";
@@ -507,25 +507,46 @@ async function runItems(
   const failed = results.length - succeeded;
   const notStarted = results.filter((r) => !r.ok && r.error.code === "not_started_budget")
     .map((r) => r.index);
+  const preSend = results.filter((r) => !r.ok &&
+    r.error.send_state === "not_sent" && !r.error.partly_applied).map((r) => r.index);
   const uncertain = results.filter((r) => !r.ok &&
-    (r.error.code === "request_budget_exceeded" ||
-     /already applied|may have succeeded|in-flight write/i.test(r.error.message)))
+    (r.error.partly_applied || r.error.send_state === "sent_outcome_unknown" ||
+     (r.error.code === "request_budget_exceeded" && r.error.send_state !== "not_sent")))
     .map((r) => r.index);
 
   let rolledBack: number | undefined;
+  let rollbackOutcomes: NonNullable<BatchResult["rollback_outcomes"]> | undefined;
+  let rollbackRequest: BatchResult["rollback_request"] | undefined;
   if (atomic && failed > 0 && def.rollback && createdForRollback.length > 0) {
     rolledBack = 0;
-    for (const { item } of createdForRollback) {
-      if (!item.ok) continue;
-      try {
-        if (durable) await markDownstreamAttempt(durable);
-        await def.rollback(item.data);
-        rolledBack++;
-      } catch (error) {
-        if (durable && isIdempotencyInfrastructureError(error)) throw error;
-        // best-effort: swallow rollback errors so we still return the original failure
+    // The original budget may already be exhausted. Compensation gets one
+    // separate, shared, hard-bounded request allowance, never one per item.
+    const compensation = await withCompensationBudget(async () => {
+      const outcomes: NonNullable<BatchResult["rollback_outcomes"]> = [];
+      for (const { item } of [...createdForRollback].reverse()) {
+        if (!item.ok) continue;
+        if (protectedRuntimeEnabled() && requestBudgetExhausted()) {
+          outcomes.push({ index: item.index, state: "not_started_budget" });
+          continue;
+        }
+        try {
+          if (durable) await markDownstreamAttempt(durable);
+          await withItem(item.index, () => def.rollback!(item.data));
+          rolledBack = (rolledBack ?? 0) + 1;
+          outcomes.push({ index: item.index, state: "rolled_back" });
+        } catch (error) {
+          if (durable && isIdempotencyInfrastructureError(error)) throw error;
+          const failure = toErrorEnvelope(error);
+          outcomes.push({ index: item.index,
+            state: failure.send_state === "sent_outcome_unknown" ||
+              (failure.code !== "request_budget_exceeded" && failure.send_state !== "not_sent")
+              ? "outcome_unknown" : "failed", error: failure });
+        }
       }
-    }
+      return outcomes;
+    });
+    rollbackOutcomes = compensation.result;
+    rollbackRequest = compensation.request;
   }
 
   const envelopeUnknown = Object.keys(payload).filter((k) => !BATCH_ENVELOPE_KEYS.has(k));
@@ -533,7 +554,7 @@ async function runItems(
     ok: failed === 0,
     summary: { total: results.length, succeeded, failed },
     results,
-    ...(notStarted.length || uncertain.length ? {
+    ...(notStarted.length || uncertain.length || preSend.length ? {
       manual_resume: {
         automatic_replay: false as const,
         not_started_indices: notStarted,
@@ -542,10 +563,13 @@ async function runItems(
         not_started_sha256: notStarted.map((index) => createHash("sha256")
           .update(JSON.stringify(items[index])).digest("hex")),
         reconcile_before_resume_indices: uncertain,
-        instruction: "Do not replay the original batch. Verify uncertain item outcomes in Notion; submit only confirmed missing items with a new idempotency_key.",
+        pre_send_failed_indices: preSend,
+        instruction: "Do not replay the original batch. Reconcile uncertain outcomes and any prior partial writes; retry only confirmed absent effects with a new idempotency_key.",
       },
     } : {}),
     ...(rolledBack !== undefined ? { rolled_back: rolledBack } : {}),
+    ...(rollbackOutcomes ? { rollback_outcomes: rollbackOutcomes,
+      rollback_request: rollbackRequest ?? null } : {}),
     ...(envelopeUnknown.length
       ? {
           warnings: [

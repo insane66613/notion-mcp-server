@@ -10,7 +10,15 @@ import {
 
 const originalLedgerPath = process.env.NOTION_MCP_IDEMPOTENCY_STATE_PATH;
 const fakeName = "set_page_title" as OperationName;
+const compensationName = "update_page" as OperationName;
 const called: number[] = [];
+const compensated: number[] = [];
+let deadlineOffsetMs = 0;
+const syntheticTransport = vi.fn(async () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }));
+const budgetFetch = (method: "GET" | "POST") => guardedFetch(
+  "https://api.notion.com/v1/pages", { method, ...(method === "POST" ? { body: "{}" } : {}) },
+  syntheticTransport, async () => undefined,
+);
 beforeAll(() => {
   const schema = z.object({ value: z.number() });
   const fake: OperationDef = {
@@ -26,11 +34,41 @@ beforeAll(() => {
     },
   };
   register(fake);
+  register({
+    name: compensationName, access: "write", domain: "pages",
+    description: "synthetic atomic compensation with exhausted forward budget",
+    batchable: true, schema, example: { value: 1 },
+    handler: async (input) => {
+      const value = (input as { value: number }).value;
+      if (value === 1) {
+        await budgetFetch("POST");
+        return { ok: true, data: { value } };
+      }
+      if (value === 3) {
+        deadlineOffsetMs = REQUEST_TIMEOUT_MS + 2_000;
+        await budgetFetch("POST");
+        return { ok: true, data: { value } };
+      }
+      // Consume the rest of the *forward* allowance without a mutation; the
+      // next POST must fail before send, leaving the prior item to roll back.
+      for (let i = 0; i < MAX_API_REQUESTS - 1; i++) await budgetFetch("GET");
+      await budgetFetch("POST");
+      return { ok: true, data: { value } };
+    },
+    rollback: async (value) => {
+      await budgetFetch("POST");
+      compensated.push((value as { value: number }).value);
+    },
+  } as OperationDef);
 });
 afterEach(() => {
   if (originalLedgerPath === undefined) delete process.env.NOTION_MCP_IDEMPOTENCY_STATE_PATH;
   else process.env.NOTION_MCP_IDEMPOTENCY_STATE_PATH = originalLedgerPath;
   called.length = 0;
+  compensated.length = 0;
+  deadlineOffsetMs = 0;
+  vi.restoreAllMocks();
+  syntheticTransport.mockClear();
 });
 
 describe("protected NotionAwkoy budget defaults and admission", () => {
@@ -114,5 +152,47 @@ describe("protected batch budget resumption", () => {
     });
     expect((result as any).manual_resume.not_started_sha256).toHaveLength(2);
     expect((result as any).request.started_item_indices).toEqual([0, 1]);
+  });
+
+  it("compensates a successful atomic write with a separate bounded budget", async () => {
+    process.env.NOTION_MCP_IDEMPOTENCY_STATE_PATH = "fixture-protected-ledger-path";
+    const result = await dispatch(compensationName, {
+      items: [{ value: 1 }, { value: 2 }], atomic: true, concurrency: 10,
+    });
+    expect((result as any).ok).toBe(false);
+    expect((result as any).rolled_back).toBe(1);
+    expect(compensated).toEqual([1]);
+    expect((result as any).rollback_outcomes).toMatchObject([
+      { index: 0, state: "rolled_back" },
+    ]);
+    expect((result as any).rollback_request).toMatchObject({
+      api_attempts: 1, api_requests_reserved: 1, api_request_limit: 20,
+      timeout_ms: 15000,
+    });
+    expect((result as any).request.api_attempts).toBe(MAX_API_REQUESTS);
+    expect(syntheticTransport).toHaveBeenCalledTimes(MAX_API_REQUESTS + 1);
+    expect((result as any).manual_resume).toMatchObject({
+      pre_send_failed_indices: [1], reconcile_before_resume_indices: [],
+    });
+    expect((result as any).results[1].error.send_state).toBe("not_sent");
+  });
+
+  it("still compensates after the forward request deadline expires", async () => {
+    process.env.NOTION_MCP_IDEMPOTENCY_STATE_PATH = "fixture-protected-ledger-path";
+    const clock = Date.now.bind(Date);
+    vi.spyOn(Date, "now").mockImplementation(() => clock() + deadlineOffsetMs);
+    const result = await dispatch(compensationName, {
+      items: [{ value: 1 }, { value: 3 }], atomic: true,
+    });
+    expect((result as any).ok).toBe(false);
+    expect((result as any).results[1].error.send_state).toBe("not_sent");
+    expect(compensated).toEqual([1]);
+    expect((result as any).rolled_back).toBe(1);
+    expect((result as any).rollback_outcomes).toMatchObject([
+      { index: 0, state: "rolled_back" },
+    ]);
+    expect((result as any).rollback_request.api_attempts).toBe(1);
+    expect((result as any).request.elapsed_ms).toBeGreaterThanOrEqual(REQUEST_TIMEOUT_MS);
+    expect(syntheticTransport).toHaveBeenCalledTimes(2);
   });
 });
