@@ -147,7 +147,8 @@ type Client = Awaited<ReturnType<typeof getClient>>;
 type Target = { id: string; limit: number; originalText?: string };
 type ScopeResolution = Target | { hold: BudgetError };
 async function targetFor(
-  name: string, payload: Dict, budgets: BudgetPolicy, notion: Client
+  name: string, payload: Dict, budgets: BudgetPolicy, notion: Client,
+  captureOriginalText = false
 ): Promise<ScopeResolution | undefined> {
   let id = normalize(name === "update_page_markdown" ? payload.page_id : payload.block_id);
   if (!id) return undefined;
@@ -167,7 +168,7 @@ async function targetFor(
     let block: Dict;
     try { block = await notion.blocks.retrieve({ block_id: id }) as unknown as Dict; }
     catch { throw new Error("Unable to establish page ancestry before guarded write"); }
-    if (depth === 0 && name === "update_block") {
+    if (depth === 0 && name === "update_block" && captureOriginalText) {
       const typed = record(block[block.type as string]);
       const rich = typed?.rich_text;
       if (Array.isArray(rich)) originalText = rich.map((item) => {
@@ -217,7 +218,13 @@ export async function withContextBudget(
   if (operation === "batch_mixed_blocks" && Array.isArray(payload.operations)) {
     for (const item of payload.operations) {
       const op = record(item);
-      if (!op) continue;
+      if (!op || !["append", "update", "delete"].includes(String(op.op)) ||
+          !normalize(op.block_id)) {
+        return { ok: false, error: error("context_mixed_batch_invalid_op_hold",
+          "A mixed batch has an unrecognized operation or unresolved target.",
+          "Validate every operation kind and native block ID before any write.") };
+      }
+      // Deletions require the same ancestry guard as updates.
       const mapped = op.op === "append" ? "append_blocks" : "update_block";
       const resolved = await targetFor(mapped, op, budgets, notion);
       if (resolved && "hold" in resolved) return { ok: false, error: resolved.hold };
@@ -233,6 +240,25 @@ export async function withContextBudget(
   if (target && "hold" in target) return { ok: false, error: target.hold };
   if (!target) return handler();
   return withPageQueue(target.id, async () => {
+    // The first ancestry lookup selects the queue only. For update_block, read
+    // its text AGAIN after the preceding write has completed, inside the queue.
+    // Otherwise the page readback is fresh but originalText can be stale.
+    let snapshotTarget = target;
+    if (operation === "update_block") {
+      let fresh: ScopeResolution | undefined;
+      try { fresh = await targetFor(operation, payload, budgets, notion, true); }
+      catch (cause) {
+        return { ok: false, error: error("context_ancestry_readback_hold",
+          String(cause), "Reconcile the native block's current ancestry before mutation.") };
+      }
+      if (fresh && "hold" in fresh) return { ok: false, error: fresh.hold };
+      if (!fresh || fresh.id !== target.id) {
+        return { ok: false, error: error("context_ancestry_changed_hold",
+          "The target block no longer resolves to the same guarded page.",
+          "Read the current native ancestry and retry only as a distinct authorized write.") };
+      }
+      snapshotTarget = fresh;
+    }
     let current: string;
     try { current = await completeMarkdown(notion, target.id); }
     catch (cause) {
@@ -240,7 +266,7 @@ export async function withContextBudget(
         String(cause), "Do not mutate until the complete source can be retrieved.") };
     }
     const assessment = contextBudgetDecision(
-      current, operation, payload, target.limit, target.originalText
+      current, operation, payload, target.limit, snapshotTarget.originalText
     );
     if (assessment.reason) return { ok: false, error: assessment.reason };
     const result = await handler();

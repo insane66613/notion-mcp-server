@@ -253,6 +253,55 @@ describe("context budget admission", () => {
     expect(first).toHaveBeenCalledOnce();
     expect(second).not.toHaveBeenCalled();
   });
+  it("re-reads update_block text inside the page queue before measuring", async () => {
+    let nativeText = "a".repeat(900);
+    mocks.page.mockImplementation(async () => complete(nativeText));
+    mocks.block.mockImplementation(async () => ({
+      type: "paragraph",
+      paragraph: { rich_text: [{ type: "text", plain_text: nativeText }] },
+      parent: { type: "page_id", page_id: ID },
+    }));
+    let finishFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => { finishFirst = resolve; });
+    const firstHandler = vi.fn(async () => {
+      await firstGate;
+      nativeText = "b".repeat(400);
+      return { ok: true };
+    });
+    const secondHandler = vi.fn(async () => {
+      nativeText = "c".repeat(1001);
+      return { ok: true };
+    });
+    const first = withContextBudget("update_block",
+      { block_id: UNTRACKED, markdown: "b".repeat(400) }, firstHandler);
+    const second = withContextBudget("update_block",
+      { block_id: UNTRACKED, markdown: "c".repeat(1001) }, secondHandler);
+    // Both callers have already read the original pre-queue text.
+    await vi.waitFor(() => expect(mocks.block.mock.calls.length).toBeGreaterThanOrEqual(3));
+    finishFirst();
+    const [one, two] = await Promise.all([first, second]);
+    expect(one.ok).toBe(true);
+    expect(two).toMatchObject({ ok: false, error: { code: "context_budget_exceeded" } });
+    expect(firstHandler).toHaveBeenCalledOnce();
+    expect(secondHandler).not.toHaveBeenCalled();
+    expect(mocks.block).toHaveBeenCalledTimes(4);
+  });
+  it("holds an unknown mixed batch operation before any side effect", async () => {
+    const handler = vi.fn(async () => ({ ok: true }));
+    const result = await withContextBudget("batch_mixed_blocks", {
+      operations: [{ op: "future_mutation", block_id: UNTRACKED }],
+    }, handler);
+    expect(result).toMatchObject({ ok: false, error: { code: "context_mixed_batch_invalid_op_hold" } });
+    expect(handler).not.toHaveBeenCalled();
+  });
+  it("holds a malformed mixed batch entry before any side effect", async () => {
+    const handler = vi.fn(async () => ({ ok: true }));
+    const result = await withContextBudget("batch_mixed_blocks", {
+      operations: [null, { op: "append", block_id: UNTRACKED, markdown: "new" }],
+    }, handler);
+    expect(result).toMatchObject({ ok: false, error: { code: "context_mixed_batch_invalid_op_hold" } });
+    expect(handler).not.toHaveBeenCalled();
+  });
   it("does not alter a proven unregistered workspace-root page", async () => {
     mocks.block.mockResolvedValue({ parent: { type: "workspace", workspace: true } });
     const handler = vi.fn(async () => ({ ok: true }));

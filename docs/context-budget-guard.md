@@ -41,6 +41,9 @@ not inferred automatically from a page title.
   missing parent metadata and parent cycles fail closed with explicit hold
   codes. The guard does not silently downgrade an unknown target to unguarded.
 - The per-page queue serializes eligible writes within one Node process only.
+  update_block refreshes its current block text and confirms ancestry **inside**
+  that queue before measuring against complete native page Markdown. Unknown
+  mixed-batch kinds or malformed targets fail closed before any batch mutation.
   It is NOT a distributed lock. Separate hosts and direct Notion clients can race;
   native post-write verification is necessary but not proof of global exclusivity.
 - Other mutation surfaces, rich formatting expansion, and semantically duplicated
