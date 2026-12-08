@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { register } from "./registry.js";
+import { isOperationAllowed } from "./access.js";
 import type { OperationResult } from "./types.js";
 import { getClient } from "../services/notion.js";
 import { tryHandler } from "../utils/handler.js";
@@ -9,7 +10,8 @@ import { appendBlockTree } from "../utils/write-blocks.js";
 import { stableStringify } from "../utils/stable-json.js";
 import { renderVisualComponent, VISUAL_COMPONENT_IDS } from "../visuals/component-registry.js";
 import { formatComponentCaption, parseComponentCaption } from "./html-blocks.js";
-import { uploadFile } from "./files.js";
+import { uploadFile, renderTrustedVisualUpload } from "./files.js";
+import { beginProtectedMutationPhase, settleProtectedMutationPhase } from "../dispatch/protected-idempotency.js";
 import { VIEW_CONFIGURATION_SCHEMA, VIEW_TYPES } from "../schema/view-config.js";
 
 const READ_ONLY_LIMITATIONS = [
@@ -86,7 +88,7 @@ function validateManifestLogic(manifest: DashboardManifest) {
       errors.push(`Duplicate visual component_id "${v.component_id}".`);
     }
     compIds.add(v.component_id);
-    const rendered = renderVisualComponent(v.component_type, {
+    const { rendered, source } = renderTrustedVisualUpload(v.component_type, {
       ...v.props,
       component_id: v.component_id,
       version: v.version,
@@ -264,7 +266,7 @@ register({
       steps.push({ kind: "tabs", id: "tab_container", action: "create", reason: `Append ${manifest.tabs.length}-panel native tab container` });
     }
     for (const v of manifest.visuals) {
-      const rendered = renderVisualComponent(v.component_type, {
+      const { rendered, source } = renderTrustedVisualUpload(v.component_type, {
         ...v.props,
         component_id: v.component_id,
         version: v.version,
@@ -356,6 +358,19 @@ register({
       } };
     }
 
+    // A composite grant does not authorize its nested primitive writes.
+    // Evaluate the complete dependency set before the first provider mutation.
+    const required = new Set<string>();
+    if (manifest.banner_callout || manifest.tabs?.length || manifest.visuals.length || manifest.native_views.length) required.add("append_blocks");
+    if (manifest.visuals.length) required.add("upload_file");
+    if (manifest.native_views.length) required.add("create_view");
+    const denied = [...required].find((operation) => !isOperationAllowed(operation));
+    if (denied) return { ok: false, error: {
+      code: "operation_not_allowed",
+      message: "Dashboard application requires a disabled primitive operation.",
+      fix: `Enable ${denied} explicitly or use dry_run.`,
+    } };
+
     const notion = await getClient();
     const completed: Array<{ step: string; id: string; result: unknown }> = [];
     const failed: Array<{ step: string; id: string; error: string }> = [];
@@ -408,7 +423,7 @@ register({
     for (const v of manifest.visuals) {
       if (failed.length) break; // Unknown provider outcome fences all later mutations.
       try {
-        const rendered = renderVisualComponent(v.component_type, {
+        const { rendered, source } = renderTrustedVisualUpload(v.component_type, {
           ...v.props,
           component_id: v.component_id,
           version: v.version,
@@ -423,7 +438,7 @@ register({
         const up = await uploadFile({
           filename: `${v.component_id}-v${v.version}.html`,
           content_type: "text/html",
-          source: { type: "base64", data: Buffer.from(rendered.html, "utf8").toString("base64") },
+          source,
           attach_to: { block_id: manifest.target_page_id, attach_as: "embed", caption },
         });
         if (!up.ok) {
@@ -593,6 +608,22 @@ register({
     dry_run: true,
   },
   handler: tryHandler(async ({ manifest, dry_run }): Promise<OperationResult<unknown>> => {
+    // A reconcile write must not bypass the same manifest validation used by
+    // plan/apply. Invalid or duplicate component identities are never writes.
+    const check = validateManifestLogic(manifest);
+    if (!check.valid) return { ok: false, error: {
+      code: "manifest_validation_failed",
+      message: check.errors.join("; "),
+      fix: "Correct the manifest before dashboard reconciliation.",
+    } };
+    if (!dry_run && manifest.visuals.length) {
+      const denied = ["upload_file", "append_blocks", "update_block"].find((op) => !isOperationAllowed(op));
+      if (denied) return { ok: false, error: {
+        code: "operation_not_allowed",
+        message: "Dashboard reconciliation requires a disabled primitive operation.",
+        fix: `Enable ${denied} explicitly or use dry_run.`,
+      } };
+    }
     const inspection = await inspectPageDashboard(manifest.target_page_id);
     if (!inspection.ok) return inspection;
     const live = inspection.data;
@@ -608,7 +639,7 @@ register({
         actions.push({ component_id: v.component_id, action: "not_attempted", reason_code: "blocked_by_prior_uncertain_write" });
         continue;
       }
-      const rendered = renderVisualComponent(v.component_type, {
+      const { rendered, source } = renderTrustedVisualUpload(v.component_type, {
         ...v.props,
         component_id: v.component_id,
         version: v.version,
@@ -616,6 +647,11 @@ register({
         source_ids: v.source_ids,
         stale_after_seconds: v.stale_after_seconds,
       });
+      if (!rendered.valid) return { ok: false, error: {
+        code: "rendered_html_invalid",
+        message: "Dashboard reconciliation refused an invalid visual component.",
+        fix: "Validate the component props before another attempt.",
+      } };
       const existing = existingById.get(v.component_id);
       if (existing && existing.content_sha256_prefix === rendered.metadata.content_sha256?.slice(0, 12) && existing.version === v.version && !existing.is_stale) {
         actions.push({ component_id: v.component_id, action: "unchanged", block_id: String(existing.block_id) });
@@ -637,7 +673,7 @@ register({
       const uploaded = await uploadFile({
         filename: `${v.component_id}-v${v.version}.html`,
         content_type: "text/html",
-        source: { type: "base64", data: Buffer.from(rendered.html, "utf8").toString("base64") },
+        source,
         ...(existing ? {} : { attach_to: { block_id: manifest.target_page_id, attach_as: "embed" as const, caption } }),
       });
       if (!uploaded.ok) {
@@ -651,15 +687,29 @@ register({
       if (existing) {
         try {
           const notion = await getClient();
-          await notion.blocks.update({
-            block_id: String(existing.block_id),
+          const blockId = String(existing.block_id);
+          // START is fsynced before the remote block mutation; an uncertain
+          // response leaves the phase unresolved for native reconciliation.
+          const updatePhase = await beginProtectedMutationPhase("dashboard.embed_update", {
+            block_id: blockId, file_upload_id: artifact.file_upload_id,
+          });
+          const response = await notion.blocks.update({
+            block_id: blockId,
             embed: {
               type: "file_upload",
               file_upload: { id: artifact.file_upload_id },
               caption: [{ type: "text", text: { content: caption } }],
             },
           } as any);
-          actions.push({ component_id: v.component_id, action: "updated", block_id: String(existing.block_id), file_upload_id: artifact.file_upload_id });
+          const saved = response as { id?: unknown; type?: unknown } | null;
+          if (!saved || saved.type !== "embed" || typeof saved.id !== "string" ||
+              saved.id.replace(/-/g, "").toLowerCase() !== blockId.replace(/-/g, "").toLowerCase()) {
+            throw new Error("Dashboard embed update response identity unverified");
+          }
+          await settleProtectedMutationPhase(updatePhase, {
+            block_id: blockId, file_upload_id: artifact.file_upload_id,
+          });
+          actions.push({ component_id: v.component_id, action: "updated", block_id: blockId, file_upload_id: artifact.file_upload_id });
         } catch {
           // Timeout-after-send is not proof of failure. Fence every following write.
           uncertain = true;

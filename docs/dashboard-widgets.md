@@ -82,3 +82,51 @@ geometry. Retrieve views with `verbose:true` to inspect full rows.
 Ordinary `get_view` exposes a small `layout` summary for Dashboard
 views and `dashboard_view_id` on widget views. Live Notion subscription
 and connection permissions may still reject Dashboard API writes.
+
+## Protected dashboard widget ledger: release gates
+
+The SQLite receipt ledger and one-shot widget protocol are repository components,
+not an active production write path. A configured JSON request-idempotency
+ledger and a healthy read-only MCP session do not attest widget storage.
+Do not enable the durable widget boundary using a request field, environment
+flag/path, generated receipt, or a test's path verifier.
+
+### Required owner-controller binding
+
+- Bind the approved immutable launcher's exact release, runtime principal, and
+  live process generation to the controller's exclusive writer authority.
+  The existing JSON journal reservation alone does not grant widget authority.
+- Provision the widget SQLite database separately with the expected application
+  schema on a fixed local volume under owner-only write permissions. Verify
+  canonical path, current runtime-token access, owner-controlled ancestors,
+  ordinary file identities, sidecars and native lock ownership. Refuse a missing
+  or replaced ledger; a serving process must open it in `open` mode, not
+  initialize or rebuild it. No network/share or directory redirection.
+- Bind every accepted workspace/principal pair from the exact account used for
+  the operation, using an independently pinned allowlist. `users.me` from the
+  same live client must match. A caller workspace, alias, or default is not
+  proof of provider scope. Never put authorization values or credentials in
+  the receipt or user-visible diagnostics.
+- The controller must retain and verify exclusion across handoff, drift,
+  close, and rollback. Include the dedicated SQLite resource and its durable
+  uncertain receipts in backup/restore procedures. A previously prepared or
+  started attempt is not authority to replay. Reconciliation of a known
+  provider ID is read-only unless the controller independently proves the
+  previous owner is gone and grants the separate recovery operation.
+
+### Operation and acceptance
+
+Both widget creation entrypoints must use one guarded adapter only after
+operation-specific request validation and policy checks. Supply the resolved
+immutable create intent and verifier for exact widget ID, parent membership,
+workspace/data source, type and configuration. An uncertain send or a stale
+authorization must not fall back to the existing legacy write route.
+Read-only actions, including widget listing and dry-run, need no create
+admission. Do not claim native success from local ledger tests.
+
+Exercise the exact launcher in a disposable scope before production. Require:
+correct owner and credential succeed, wrong principal or path refuse before
+provider mutation, same-key and different-key concurrent requests create at
+most one object, lost responses remain held across restart, and rollback
+preserves pre-existing uncertain receipts. Verify the external native object
+and ledger independently before considering the feature live.

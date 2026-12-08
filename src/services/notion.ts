@@ -5,11 +5,19 @@ import nodeFetch from "node-fetch";
 import type { RequestInfo, RequestInit, Response } from "node-fetch";
 import { HttpsProxyAgent } from "https-proxy-agent";
 import { Readable } from "node:stream";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { authProvider } from "./auth.js";
 import { bindClientAuthorization } from "./client-partition.js";
 import { currentCall, markWrite } from "./call-context.js";
 import { rateLimiter } from "../dispatch/rate-limit.js";
 import { requestRetryOpts, withRetry } from "../dispatch/retry.js";
+
+// A widget CREATE callback must correspond to at most one actual Notion write.
+const singleAttemptWrite = new AsyncLocalStorage<boolean>();
+
+export function withSingleAttemptNotionWrite<T>(create: () => Promise<T>): Promise<T> {
+  return singleAttemptWrite.run(true, create);
+}
 
 let cachedClient: Client | null = null;
 let cachedToken: string | null = null;
@@ -110,7 +118,7 @@ class PacedClient extends Client {
     args: Parameters<Client["request"]>[0]
   ): Promise<ResponseBody> {
     const retry = requestRetryOpts(args.method, currentCall());
-    if (protectedRuntimeEnabled() && args.method.toUpperCase() !== "GET") retry.attempts = 1;
+    if ((protectedRuntimeEnabled() || singleAttemptWrite.getStore() === true) && args.method.toUpperCase() !== "GET") retry.attempts = 1;
     // A linked database creates both a page block and a view. The SDK's
     // overload retry policy is not proof that this compound write did not run.
     // Preserve the original 529 for native reconciliation; do not repeat it.
