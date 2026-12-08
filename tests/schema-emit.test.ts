@@ -1,7 +1,8 @@
-import { BLOCK_INPUT_SCHEMA } from "../src/schema/blocks.js";
-import { describe, it, expect } from "vitest";
+import { BLOCK_INPUT_SCHEMA, EMBED_BLOCK_REQUEST_SCHEMA } from "../src/schema/blocks.js";
+import { describe, it, expect, vi } from "vitest";
 import { z } from "zod";
 import { emitJsonSchema, registerSharedRef } from "../src/schema/emit.js";
+import { VIEW_CONFIGURATION_SCHEMA } from "../src/schema/view-config.js";
 
 describe("emitJsonSchema", () => {
   it("emits draft-7 JSON Schema for a flat object", () => {
@@ -79,8 +80,6 @@ describe("BLOCK_INPUT_SCHEMA", () => {
   });
 });
 
-import { VIEW_CONFIGURATION_SCHEMA } from "../src/schema/view-config.js";
-
 describe("chart mutation schema parity", () => {
   it("advertises closed typed chart objects and a distinct discriminator-free legacy alternative", () => {
     const schema = emitJsonSchema(VIEW_CONFIGURATION_SCHEMA);
@@ -99,5 +98,23 @@ describe("chart mutation schema parity", () => {
     expect(legacy.properties.type).toBeDefined();
     expect(VIEW_CONFIGURATION_SCHEMA.safeParse({ type: "chart", chart_type: "bad" }).success).toBe(false);
     expect(VIEW_CONFIGURATION_SCHEMA.safeParse({ chart_type: "donut", provider_extension: true }).success).toBe(true);
+  });
+});
+
+describe("uploaded embed canonical input and permission", () => {
+  const uploaded = { type: "embed", embed: { type: "file_upload", file_upload: { id: "fu" } } };
+  it("requires operator enablement even in a nested structured block", () => {
+    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "");
+    try {
+      expect(BLOCK_INPUT_SCHEMA.safeParse(uploaded).success).toBe(false);
+      expect(BLOCK_INPUT_SCHEMA.safeParse({type:"paragraph",paragraph:{rich_text:[],children:[uploaded]}}).success).toBe(false);
+      expect(BLOCK_INPUT_SCHEMA.safeParse({type:"paragraph",paragraph:{rich_text:[],children:[{embed:uploaded.embed}]}}).success).toBe(false);
+      expect(BLOCK_INPUT_SCHEMA.safeParse({type:"paragraph",paragraph:{rich_text:[],children:[{paragraph:{rich_text:[],children:[{embed:uploaded.embed}]}}]}}).success).toBe(false);
+      expect(BLOCK_INPUT_SCHEMA.safeParse({type:"embed",embed:{url:"https://example.com"}}).success).toBe(true);
+      vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS","true");
+      expect(BLOCK_INPUT_SCHEMA.safeParse(uploaded).success).toBe(true);
+      expect(EMBED_BLOCK_REQUEST_SCHEMA.safeParse({...uploaded,embed:{...uploaded.embed,url:"https://example.com"}}).success).toBe(false);
+      expect(BLOCK_INPUT_SCHEMA.safeParse({...uploaded,embed:{...uploaded.embed,url:"https://example.com"}}).success).toBe(false);
+    } finally { vi.unstubAllEnvs(); }
   });
 });
