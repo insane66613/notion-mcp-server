@@ -883,3 +883,121 @@ describe("R40 nested HTML permission and uncertainty", () => {
     expect(JSON.stringify(result)).not.toContain("fake-secret-in-upstream-response");
   });
 });
+
+describe("R41 review repairs adverse write outcomes", () => {
+  const existingCaption = "[nn:id=existing;v=0.1.0;sha=deadbeef1234;gen=2026-12-01T00:00:00Z]";
+  const existing = { id: "existing-embed", type: "embed",
+    embed: { caption: [{ plain_text: existingCaption }] } };
+
+  it("denies append_blocks before an attaching upload creates bytes", async () => {
+    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
+    vi.stubEnv("NOTION_BLOCKED_OPERATIONS", "append_blocks");
+    configureOperationAccess();
+    const result = await dispatch("render_visual_component", {
+      component_type: "kpi_card", props: { cards: [{ label: "Metric", value: 1 }] },
+      attach_to_page_id: PAGE,
+    });
+    expect(result).toMatchObject({ ok: false, error: { code: "operation_not_allowed" } });
+    expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
+    expect(notionStub.fileUploads.send).not.toHaveBeenCalled();
+    expect(notionStub.blocks.children.append).not.toHaveBeenCalled();
+  });
+
+  it("holds and redacts unknown preserve_previous append after one upload", async () => {
+    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
+    notionStub.blocks.retrieve.mockResolvedValue(existing);
+    notionStub.blocks.children.append.mockRejectedValueOnce(
+      new Error("Bearer append-secret-dont-disclose https://signed.example/test")
+    );
+    const result = await dispatch("update_html_block", {
+      block_id: PAGE, parent_id: PAGE, preserve_previous: true,
+      component_id: "existing", version: "1.1.0", html: "<p>Content</p>",
+    });
+    expect(result).toMatchObject({ ok: false, error: {
+      code: "html_block_append_outcome_unknown", send_state: "sent_outcome_unknown",
+      details: { block_id: PAGE, parent_id: PAGE, reconciliation_required: true },
+    } });
+    expect(notionStub.fileUploads.create).toHaveBeenCalledTimes(1);
+    expect(notionStub.blocks.children.append).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(result)).not.toContain("append-secret-dont-disclose");
+    expect(JSON.stringify(result)).not.toContain("signed.example");
+  });
+
+  it("does not call an ensure-created block independently verified from its ID", async () => {
+    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
+    notionStub.blocks.children.list.mockResolvedValue({ results: [], has_more: false, next_cursor: null });
+    const result = await dispatch("ensure_html_block", {
+      parent_id: PAGE, component_id: "new-component", version: "1.0.0", html: "<p>Content</p>",
+    });
+    expect(result).toMatchObject({ ok: true, data: {
+      action: "created", verified: false, verification_required: true,
+    } });
+    expect(notionStub.blocks.retrieve).not.toHaveBeenCalled();
+  });
+
+  it("denies an ensure-update before uploading when update_block is forbidden", async () => {
+    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
+    vi.stubEnv("NOTION_BLOCKED_OPERATIONS", "update_block");
+    configureOperationAccess();
+    notionStub.blocks.children.list.mockResolvedValue({ results: [existing], has_more: false, next_cursor: null });
+    const result = await dispatch("ensure_html_block", {
+      parent_id: PAGE, component_id: "existing", version: "1.1.0", html: "<p>Content</p>",
+    });
+    expect(result).toMatchObject({ ok: false, error: { code: "operation_not_allowed" } });
+    expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
+    expect(notionStub.blocks.update).not.toHaveBeenCalled();
+  });
+
+  it("holds and redacts an uncertain ensure-update after upload", async () => {
+    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
+    notionStub.blocks.children.list.mockResolvedValue({ results: [existing], has_more: false, next_cursor: null });
+    notionStub.blocks.update.mockRejectedValueOnce(new Error("Bearer ensure-secret"));
+    const result = await dispatch("ensure_html_block", {
+      parent_id: PAGE, component_id: "existing", version: "1.1.0", html: "<p>Content</p>",
+    });
+    expect(result).toMatchObject({ ok: false, error: {
+      code: "html_block_update_outcome_unknown", send_state: "sent_outcome_unknown",
+      details: { block_id: "existing-embed", reconciliation_required: true },
+    } });
+    expect(JSON.stringify(result)).not.toContain("ensure-secret");
+    expect(notionStub.fileUploads.create).toHaveBeenCalledTimes(1);
+    expect(notionStub.blocks.update).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not claim an ensure-update independently verified from its immediate response", async () => {
+    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
+    notionStub.blocks.children.list.mockResolvedValue({ results: [existing], has_more: false, next_cursor: null });
+    notionStub.blocks.update.mockResolvedValue({ id: "existing-embed", type: "embed" });
+    const result = await dispatch("ensure_html_block", {
+      parent_id: PAGE, component_id: "existing", version: "1.1.0", html: "<p>Content</p>",
+    });
+    expect(result).toMatchObject({ ok: true, data: {
+      action: "updated", verified: false, verification_required: true,
+    } });
+  });
+
+  it("fences later visual uploads when an earlier replacement response is lost", async () => {
+    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
+    notionStub.pages.retrieve.mockResolvedValue({ id: PAGE, is_locked: false, icon: null });
+    notionStub.blocks.children.list.mockResolvedValue({ results: [existing], has_more: false, next_cursor: null });
+    notionStub.blocks.update.mockRejectedValueOnce(new Error("Bearer dashboard-secret"));
+    const result = await dispatch("reconcile_dashboard", { manifest: {
+      dashboard_id: "reconcile-race", title: "Repair", target_page_id: PAGE,
+      visuals: [
+        { component_id: "existing", component_type: "kpi_card", version: "1.1.0",
+          props: { cards: [{ label: "Metric", value: 1 }] } },
+        { component_id: "second", component_type: "kpi_card", version: "1.0.0",
+          props: { cards: [{ label: "Second", value: 2 }] } },
+      ],
+      native_views: [],
+    }, dry_run: false });
+    expect(result).toMatchObject({ ok: false, error: {
+      code: "dashboard_component_update_outcome_unknown", send_state: "sent_outcome_unknown",
+      details: { component_id: "existing", block_id: "existing-embed", reconciliation_required: true },
+    } });
+    expect(JSON.stringify(result)).not.toContain("dashboard-secret");
+    expect(notionStub.fileUploads.create).toHaveBeenCalledTimes(1);
+    expect(notionStub.blocks.update).toHaveBeenCalledTimes(1);
+    expect(notionStub.blocks.children.append).not.toHaveBeenCalled();
+  });
+});

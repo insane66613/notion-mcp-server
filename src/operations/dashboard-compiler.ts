@@ -673,14 +673,29 @@ register({
       if (!uploaded.ok) return uploaded;
       if (existing) {
         const notion = await getClient();
-        await notion.blocks.update({
-          block_id: String(existing.block_id),
-          embed: {
-            type: "file_upload",
-            file_upload: { id: (uploaded.data as { file_upload_id: string }).file_upload_id },
-            caption: [{ type: "text", text: { content: caption } }],
-          },
-        } as any);
+        const fileUploadId = (uploaded.data as { file_upload_id: string }).file_upload_id;
+        try {
+          await notion.blocks.update({
+            block_id: String(existing.block_id),
+            embed: {
+              type: "file_upload",
+              file_upload: { id: fileUploadId },
+              caption: [{ type: "text", text: { content: caption } }],
+            },
+          } as any);
+        } catch {
+          // Upload already happened; a lost update acknowledgment cannot be
+          // converted into a retryable error or followed by another visual.
+          return { ok: false, error: {
+            code: "dashboard_component_update_outcome_unknown",
+            message: "A component upload completed, but its block update outcome is unknown.",
+            fix: "Reconcile the exact block and file before any further manifest mutation; do not replay.",
+            send_state: "sent_outcome_unknown",
+            details: { dashboard_id: manifest.dashboard_id, component_id: v.component_id,
+              block_id: String(existing.block_id), file_upload_id: fileUploadId,
+              prior_actions: actions, reconciliation_required: true, non_atomic: true },
+          } };
+        }
         actions.push({ component_id: v.component_id, action: "updated", block_id: String(existing.block_id) });
       } else {
         actions.push({

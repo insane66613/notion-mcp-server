@@ -350,34 +350,49 @@ register({
     const fileUploadId = (uploadRes.data as { file_upload_id: string }).file_upload_id;
 
     if (params.preserve_previous && params.parent_id) {
-      const appended = await notion.blocks.children.append(
-        asSdk<AppendBlockBody>({
-          block_id: params.parent_id,
-          position: { type: "after_block", after_block: { id: params.block_id } },
-          children: asSdk<AppendBlockChildren>([
-            {
-              object: "block",
-              type: "embed",
-              embed: {
-                type: "file_upload",
-                file_upload: { id: fileUploadId },
-                caption: [{ type: "text", text: { content: captionText } }],
+      try {
+        const appended = await notion.blocks.children.append(
+          asSdk<AppendBlockBody>({
+            block_id: params.parent_id,
+            position: { type: "after_block", after_block: { id: params.block_id } },
+            children: asSdk<AppendBlockChildren>([
+              {
+                object: "block",
+                type: "embed",
+                embed: {
+                  type: "file_upload",
+                  file_upload: { id: fileUploadId },
+                  caption: [{ type: "text", text: { content: captionText } }],
+                },
               },
-            },
-          ]),
-        })
-      );
-      return {
-        ok: true,
-        data: {
-          action: "versioned_append",
-          block_id: appended.results[0]?.id,
-          previous_block_id: params.block_id,
-          previous_version,
-          file_upload_id: fileUploadId,
-          metadata,
-        },
-      };
+            ]),
+          })
+        );
+        return {
+          ok: true,
+          data: {
+            action: "versioned_append",
+            block_id: appended.results[0]?.id,
+            previous_block_id: params.block_id,
+            previous_version,
+            file_upload_id: fileUploadId,
+            metadata,
+            verified: false,
+            verification_required: true,
+          },
+        };
+      } catch {
+        // The provider may have appended before its acknowledgment was lost.
+        // Never disclose the exception or automatically append a second time.
+        return { ok: false, error: {
+          code: "html_block_append_outcome_unknown",
+          message: "The HTML upload completed, but the versioned append outcome is unknown.",
+          fix: "Read back the parent blocks and uploaded file before another mutation; do not retry blindly.",
+          send_state: "sent_outcome_unknown",
+          details: { block_id: params.block_id, parent_id: params.parent_id,
+            file_upload_id: fileUploadId, reconciliation_required: true },
+        } };
+      }
     }
 
     try {
@@ -577,7 +592,9 @@ register({
         block_id: d.block_id,
         file_upload_id: d.file_upload_id,
         metadata,
-        verified: Boolean(d.block_id),
+        // An attachment ID is not native confirmation of saved metadata.
+        verified: false,
+        verification_required: true,
       },
     };
   }),
