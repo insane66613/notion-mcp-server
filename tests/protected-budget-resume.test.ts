@@ -1,4 +1,8 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { register } from "../src/operations/registry.js";
 import type { OperationDef, OperationName } from "../src/operations/types.js";
@@ -14,6 +18,7 @@ const compensationName = "update_page" as OperationName;
 const called: number[] = [];
 const compensated: number[] = [];
 let deadlineOffsetMs = 0;
+let breakLedgerAfterRollback = false;
 const syntheticTransport = vi.fn(async () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }));
 const budgetFetch = (method: "GET" | "POST") => guardedFetch(
   "https://api.notion.com/v1/pages", { method, ...(method === "POST" ? { body: "{}" } : {}) },
@@ -40,7 +45,7 @@ beforeAll(() => {
     batchable: true, schema, example: { value: 1 },
     handler: async (input) => {
       const value = (input as { value: number }).value;
-      if (value === 1 || value === 4) {
+      if (value === 1 || value === 4 || value === 7 || value === 9) {
         await budgetFetch("POST");
         return { ok: true, data: { value } };
       }
@@ -56,6 +61,9 @@ beforeAll(() => {
       return { ok: true, data: { value } };
     },
     rollback: async (value) => {
+      if ((value as { value: number }).value === 7) {
+        throw Object.assign(new Error("Synthetic durable ledger failure"), { code: "idempotency_state_corrupt" });
+      }
       if ((value as { value: number }).value === 4) {
         throw new StormContainmentError("request_outcome_unknown",
           "Synthetic rollback transport outcome unknown.", "Reconcile before retry.",
@@ -63,6 +71,11 @@ beforeAll(() => {
       }
       await budgetFetch("POST");
       compensated.push((value as { value: number }).value);
+      if (breakLedgerAfterRollback && (value as { value: number }).value === 1) {
+        // Force the next pre-compensation ledger reservation to read a
+        // different ledger. This injects a genuine infrastructure error.
+        process.env.NOTION_MCP_IDEMPOTENCY_STATE_PATH += ".mismatched";
+      }
     },
   } as OperationDef);
 });
@@ -72,6 +85,7 @@ afterEach(() => {
   called.length = 0;
   compensated.length = 0;
   deadlineOffsetMs = 0;
+  breakLedgerAfterRollback = false;
   vi.restoreAllMocks();
   syntheticTransport.mockClear();
 });
@@ -212,5 +226,85 @@ describe("protected batch budget resumption", () => {
     ]);
     expect((result as any).manual_resume.reconcile_before_resume_indices).toContain(0);
     expect((result as any).results[0].ok).toBe(true);
+  });
+
+  it.each([
+    { label: "before any rollback success", values: [7, 2], expected: [
+      { index: 0, state: "outcome_unknown" },
+    ], reconcile: [0], rollbackCount: 0 },
+    { label: "after prior compensation, preserving untouched originals",
+      values: [9, 7, 1, 2], expected: [
+        { index: 2, state: "rolled_back" },
+        { index: 1, state: "outcome_unknown" },
+        { index: 0, state: "not_started_infrastructure" },
+      ], reconcile: [0, 1], rollbackCount: 1 },
+  ])("durable rollback failure $label is structured and never replayed", async (caseData) => {
+    const root = await mkdtemp(join(tmpdir(), "notionnow-budget-infra-"));
+    const key = `synthetic-infra-${randomUUID()}`;
+    try {
+      process.env.NOTION_MCP_IDEMPOTENCY_STATE_PATH = join(root, "ledger.json");
+      const input = {
+        items: caseData.values.map((value) => ({ value })), atomic: true,
+        idempotency_key: key,
+      };
+      const result = await dispatch(compensationName, input);
+      expect(result).toMatchObject({ ok: false,
+        error: { code: "idempotency_indeterminate" },
+        fatal_error: { code: "idempotency_infrastructure_error" },
+        rollback_outcomes: caseData.expected,
+        rolled_back: caseData.rollbackCount,
+        idempotency_receipt: { durable: false, decision: "indeterminate" },
+      });
+      const partial = result as any;
+      expect(partial.manual_resume.reconcile_before_resume_indices).toEqual(caseData.reconcile);
+      expect(partial.rollback_request).toMatchObject({
+        api_attempts: caseData.rollbackCount,
+        api_request_limit: 20,
+      });
+      expect(partial.rollback_outcomes).toHaveLength(caseData.expected.length);
+      const previousCalls = syntheticTransport.mock.calls.length;
+      const repeated = await dispatch(compensationName, input);
+      expect(repeated).toMatchObject({ok:false,
+        error: { code: "idempotency_indeterminate" },
+      });
+      expect(syntheticTransport).toHaveBeenCalledTimes(previousCalls);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves prior rollback receipts when the next durable ledger reservation fails", async () => {
+    const root = await mkdtemp(join(tmpdir(), "notionnow-budget-ledger-fence-"));
+    const originalPath = join(root, "ledger.json");
+    try {
+      process.env.NOTION_MCP_IDEMPOTENCY_STATE_PATH = originalPath;
+      breakLedgerAfterRollback = true;
+      const input = {
+        items: [{ value: 9 }, { value: 1 }, { value: 2 }],
+        atomic: true, idempotency_key: `ledger-failure-${randomUUID()}`,
+      };
+      const result = await dispatch(compensationName, input);
+      expect(result).toMatchObject({ ok: false,
+        error: { code: "idempotency_indeterminate" },
+        fatal_error: { code: "idempotency_infrastructure_error" },
+        rollback_outcomes: [
+          { index: 1, state: "rolled_back" },
+          { index: 0, state: "outcome_unknown" },
+        ],
+        rolled_back: 1,
+        idempotency_receipt: { durable: false },
+      });
+      expect((result as any).manual_resume.reconcile_before_resume_indices).toEqual([0]);
+      expect((result as any).rollback_request).toMatchObject({ api_attempts: 1, api_request_limit: 20 });
+      expect(compensated).toEqual([1]);
+      const transportCount = syntheticTransport.mock.calls.length;
+      process.env.NOTION_MCP_IDEMPOTENCY_STATE_PATH = originalPath;
+      const replay = await dispatch(compensationName, input);
+      expect(replay).toMatchObject({ ok: false, error: { code: "idempotency_indeterminate" } });
+      expect(syntheticTransport).toHaveBeenCalledTimes(transportCount);
+    } finally {
+      breakLedgerAfterRollback = false;
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

@@ -383,6 +383,7 @@ async function runProtectedBatch(
     } };
   }
   let context: DurableContext | undefined;
+  let partialBatch: BatchResult | undefined;
   try {
     const admission = await beginIdempotentRequest(def.name, payload, key);
     if (admission.action === "deduplicated") {
@@ -393,15 +394,26 @@ async function runProtectedBatch(
     }
     context = admission.context;
     const { result } = await runItems(def, payload, atomic, context);
+    partialBatch = result;
+    // An infrastructure failure during compensation means the durable ledger
+    // cannot certify completion. Return the observed item outcomes, but keep
+    // the key pending so that a retry is blocked until native reconciliation.
+    if (result.fatal_error) {
+      return attachIdempotencyReceipt({ ...result, ok: false,
+        error: { code: "idempotency_indeterminate",
+          message: "Rollback durability failed; consult rollback_outcomes and manual_resume before any further write.",
+          fix: "Verify every unresolved target in Notion. Never replay this key automatically." } },
+        ephemeralIndeterminateReceipt(def.name, payload, result.fatal_error.code, context));
+    }
     const receipt = await completeIdempotentRequest(context, result);
     return attachIdempotencyReceipt(result, receipt);
   } catch (error) {
     const reason = error && typeof error === "object" && "code" in error
       ? String(error.code) : "idempotency_infrastructure_error";
-    return attachIdempotencyReceipt({ ok: false, error: {
+    return attachIdempotencyReceipt({ ...(partialBatch ?? {}), ok: false, error: {
       code: "idempotency_indeterminate",
       message: "The durable idempotency outcome could not be verified. Automatic replay is blocked.",
-      fix: "Reconcile authoritative Notion state before submitting any further mutation.",
+      fix: "Reconcile authoritative Notion state, including any recorded rollback outcomes, before any further mutation.",
     } }, ephemeralIndeterminateReceipt(def.name, payload, reason, context ?? {}));
   }
 }
@@ -516,6 +528,7 @@ async function runItems(
 
   let rolledBack: number | undefined;
   let rollbackOutcomes: NonNullable<BatchResult["rollback_outcomes"]> | undefined;
+  let fatalCompensation: BatchResult["fatal_error"] | undefined;
   let rollbackRequest: BatchResult["rollback_request"] | undefined;
   if (atomic && failed > 0 && def.rollback && createdForRollback.length > 0) {
     rolledBack = 0;
@@ -523,8 +536,13 @@ async function runItems(
     // separate, shared, hard-bounded request allowance, never one per item.
     const compensation = await withCompensationBudget(async () => {
       const outcomes: NonNullable<BatchResult["rollback_outcomes"]> = [];
+      let infrastructureStopped = false;
       for (const { item } of [...createdForRollback].reverse()) {
         if (!item.ok) continue;
+        if (infrastructureStopped) {
+          outcomes.push({ index: item.index, state: "not_started_infrastructure" });
+          continue;
+        }
         if (protectedRuntimeEnabled() && requestBudgetExhausted()) {
           outcomes.push({ index: item.index, state: "not_started_budget" });
           continue;
@@ -535,7 +553,18 @@ async function runItems(
           rolledBack = (rolledBack ?? 0) + 1;
           outcomes.push({ index: item.index, state: "rolled_back" });
         } catch (error) {
-          if (durable && isIdempotencyInfrastructureError(error)) throw error;
+          if (durable && isIdempotencyInfrastructureError(error)) {
+            // Do not discard prior rollback receipts by propagating through
+            // the compensation callback. Still stop immediately, and never
+            // call completeIdempotentRequest for this pending key.
+            fatalCompensation = { code: "idempotency_infrastructure_error",
+              message: "The durable rollback ledger failed; completed compensation cannot be certified.",
+              fix: "Reconcile all forward successes not confirmed rolled back; do not retry this key." };
+            outcomes.push({ index: item.index, state: "outcome_unknown",
+              error: fatalCompensation });
+            infrastructureStopped = true;
+            continue;
+          }
           const failure = toErrorEnvelope(error);
           const confirmedRejected = failure.send_state === "not_sent" ||
             (failure.send_state === "response_received" &&
@@ -579,6 +608,7 @@ async function runItems(
     ...(rolledBack !== undefined ? { rolled_back: rolledBack } : {}),
     ...(rollbackOutcomes ? { rollback_outcomes: rollbackOutcomes,
       rollback_request: rollbackRequest ?? null } : {}),
+    ...(fatalCompensation ? { fatal_error: fatalCompensation } : {}),
     ...(envelopeUnknown.length
       ? {
           warnings: [
