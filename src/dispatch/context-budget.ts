@@ -145,16 +145,25 @@ async function withPageQueue<T>(id: string, action: () => Promise<T>): Promise<T
 
 type Client = Awaited<ReturnType<typeof getClient>>;
 type Target = { id: string; limit: number; originalText?: string };
+type ScopeResolution = Target | { hold: BudgetError };
 async function targetFor(
   name: string, payload: Dict, budgets: BudgetPolicy, notion: Client
-): Promise<Target | undefined> {
+): Promise<ScopeResolution | undefined> {
   let id = normalize(name === "update_page_markdown" ? payload.page_id : payload.block_id);
   if (!id) return undefined;
   let originalText: string | undefined;
-  for (let depth = 0; depth < 12; depth++) {
+  const visited = new Set<string>();
+  // A registered ancestor exactly 12 parent edges away is still in scope.
+  for (let depth = 0; depth <= 12; depth++) {
+    if (visited.has(id)) return { hold: error("context_ancestry_cycle_hold",
+      "Cycle in the target block's parent chain.", "Resolve native block ancestry before mutation.") };
+    visited.add(id);
     const limit = budgets.get(id);
     if (limit !== undefined) return { id, limit, originalText };
     if (name === "update_page_markdown") return undefined;
+    if (depth === 12) return { hold: error("context_ancestry_depth_hold",
+      "Ancestry did not resolve within 12 parent edges.",
+      "Reconcile the native parent chain before any write; never infer an unguarded page.") };
     let block: Dict;
     try { block = await notion.blocks.retrieve({ block_id: id }) as unknown as Dict; }
     catch { throw new Error("Unable to establish page ancestry before guarded write"); }
@@ -168,10 +177,16 @@ async function targetFor(
     }
     const parent = record(block.parent);
     const next = normalize(parent?.page_id ?? parent?.block_id);
-    if (!next || next === id) return undefined;
+    if (!next) {
+      if (parent?.type === "workspace") return undefined;
+      return { hold: error("context_ancestry_unresolved_hold",
+        "The native block parent is incomplete or not a supported page/block ancestor.",
+        "Resolve native ownership before mutation.") };
+    }
     id = next;
   }
-  return undefined;
+  return { hold: error("context_ancestry_depth_hold",
+    "Ancestry remained unresolved.", "Reconcile native ancestry before mutation.") };
 }
 
 async function completeMarkdown(notion: Client, pageId: string): Promise<string> {
@@ -204,7 +219,9 @@ export async function withContextBudget(
       const op = record(item);
       if (!op) continue;
       const mapped = op.op === "append" ? "append_blocks" : "update_block";
-      if (await targetFor(mapped, op, budgets, notion)) {
+      const resolved = await targetFor(mapped, op, budgets, notion);
+      if (resolved && "hold" in resolved) return { ok: false, error: resolved.hold };
+      if (resolved) {
         return { ok: false, error: error("context_mixed_batch_hold",
           "A mixed block batch touches a budgeted page; its cumulative size cannot be proved.",
           "Use individually guarded writes with native readback instead.") };
@@ -213,6 +230,7 @@ export async function withContextBudget(
     return handler();
   }
   const target = await targetFor(operation, payload, budgets, notion);
+  if (target && "hold" in target) return { ok: false, error: target.hold };
   if (!target) return handler();
   return withPageQueue(target.id, async () => {
     let current: string;

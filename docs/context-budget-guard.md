@@ -36,6 +36,10 @@ not inferred automatically from a page title.
   synchronous writes it rereads persisted Markdown; unverified/over-budget results
   report possible partial application.
   Never auto-replay an unknown-outcome write.
+- Descendant writes must have a provable native parent chain: exactly twelve
+  parent edges may resolve to a configured page; deeper unresolved ancestry,
+  missing parent metadata and parent cycles fail closed with explicit hold
+  codes. The guard does not silently downgrade an unknown target to unguarded.
 - The per-page queue serializes eligible writes within one Node process only.
   It is NOT a distributed lock. Separate hosts and direct Notion clients can race;
   native post-write verification is necessary but not proof of global exclusivity.

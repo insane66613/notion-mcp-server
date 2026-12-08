@@ -171,7 +171,90 @@ describe("context budget admission", () => {
     expect(result).toMatchObject({ ok: false, error: { code: "context_mixed_batch_hold" } });
     expect(handler).not.toHaveBeenCalled();
   });
-  it("does not alter unregistered page behavior", async () => {
+  it("guards a configured ancestor exactly twelve parent edges away", async () => {
+    const chain = Array.from({ length: 12 }, (_, i) => (100 + i).toString(16).padStart(32, "0"));
+    mocks.block.mockImplementation(async ({ block_id }: { block_id: string }) => {
+      const index = chain.indexOf(block_id);
+      return { parent: { type: "block_id", block_id: chain[index + 1] ?? ID } };
+    });
+    const handler = vi.fn(async () => ({ ok: true }));
+    const result = await withContextBudget("append_blocks",
+      { block_id: chain[0], markdown: "bounded" }, handler);
+    expect(result.ok).toBe(true);
+    expect(handler).toHaveBeenCalledOnce();
+    expect(mocks.block).toHaveBeenCalledTimes(12);
+    expect(mocks.page).toHaveBeenCalledTimes(2);
+  });
+  it("holds ancestry one level beyond the maximum, before any write", async () => {
+    const chain = Array.from({ length: 13 }, (_, i) => (200 + i).toString(16).padStart(32, "0"));
+    mocks.block.mockImplementation(async ({ block_id }: { block_id: string }) => {
+      const index = chain.indexOf(block_id);
+      return { parent: { type: "block_id", block_id: chain[index + 1] ?? ID } };
+    });
+    const handler = vi.fn(async () => ({ ok: true }));
+    const result = await withContextBudget("append_blocks",
+      { block_id: chain[0], markdown: "bounded" }, handler);
+    expect(result).toMatchObject({ ok: false, error: { code: "context_ancestry_depth_hold" } });
+    expect(mocks.block).toHaveBeenCalledTimes(12);
+    expect(handler).not.toHaveBeenCalled();
+  });
+  it("holds twelve valid parent responses when the ancestor remains unknown", async () => {
+    const chain = Array.from({ length: 13 }, (_, i) => (300 + i).toString(16).padStart(32, "0"));
+    mocks.block.mockImplementation(async ({ block_id }: { block_id: string }) => {
+      const index = chain.indexOf(block_id);
+      return { parent: { type: "block_id", block_id: chain[index + 1] ?? UNTRACKED } };
+    });
+    const handler = vi.fn(async () => ({ ok: true }));
+    const result = await withContextBudget("update_block",
+      { block_id: chain[0], markdown: "changed" }, handler);
+    expect(result).toMatchObject({ ok: false, error: { code: "context_ancestry_depth_hold" } });
+    expect(handler).not.toHaveBeenCalled();
+  });
+  it("holds a multi-node ancestry cycle and never invokes the writer", async () => {
+    const a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    mocks.block.mockImplementation(async ({ block_id }: { block_id: string }) => ({
+      parent: { type: "block_id", block_id: block_id === a ? b : a },
+    }));
+    const handler = vi.fn(async () => ({ ok: true }));
+    const result = await withContextBudget("append_blocks",
+      { block_id: a, markdown: "bounded" }, handler);
+    expect(result).toMatchObject({ ok: false, error: { code: "context_ancestry_cycle_hold" } });
+    expect(handler).not.toHaveBeenCalled();
+  });
+  it("also holds unresolved ancestry in a mixed batch", async () => {
+    const cycle = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    mocks.block.mockResolvedValue({ parent: { type: "block_id", block_id: cycle } });
+    const handler = vi.fn(async () => ({ ok: true }));
+    const result = await withContextBudget("batch_mixed_blocks", {
+      operations: [{ op: "append", block_id: cycle, markdown: "bounded" }],
+    }, handler);
+    expect(result).toMatchObject({ ok: false, error: { code: "context_ancestry_cycle_hold" } });
+    expect(handler).not.toHaveBeenCalled();
+  });
+  it("serializes two same-page appends and rejects the second duplicate", async () => {
+    const receipt = "RCP-20261208-SCCTX-R13-QUEUE";
+    let persisted = "baseline";
+    mocks.page.mockImplementation(async () => complete(persisted));
+    const first = vi.fn(async () => {
+      persisted += "\n" + receipt;
+      return { ok: true };
+    });
+    const second = vi.fn(async () => {
+      persisted += "\n" + receipt;
+      return { ok: true };
+    });
+    const [one, two] = await Promise.all([
+      withContextBudget("append_blocks", { block_id: ID, markdown: receipt }, first),
+      withContextBudget("append_blocks", { block_id: ID, markdown: receipt }, second),
+    ]);
+    expect(one.ok).toBe(true);
+    expect(two).toMatchObject({ ok: false, error: { code: "duplicate_receipt_id" } });
+    expect(first).toHaveBeenCalledOnce();
+    expect(second).not.toHaveBeenCalled();
+  });
+  it("does not alter a proven unregistered workspace-root page", async () => {
+    mocks.block.mockResolvedValue({ parent: { type: "workspace", workspace: true } });
     const handler = vi.fn(async () => ({ ok: true }));
     const result = await withContextBudget("append_blocks", {
       block_id: UNTRACKED, markdown: "new",
