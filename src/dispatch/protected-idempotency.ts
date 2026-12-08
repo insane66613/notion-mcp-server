@@ -14,6 +14,9 @@ const WRITE_RETRIES = 6;
 const RETRY_BASE_MS = 40;
 const ENFORCING_LAYER = "sanity-cloud-portal:notion-awkoy:dispatch-v1";
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
+// Process identity supplements PID to detect a restarted process generation.
+const RUNTIME_INSTANCE = randomUUID();
+const BATCH_RESUME_POLICY = "notionnow-crashsafe-v1";
 let mutationQueue = Promise.resolve();
 
 function sleep(ms) {
@@ -35,6 +38,13 @@ function statePath() {
     return resolve(MODULE_DIR, "../../../../state/notion-idempotency-ledger.json");
 }
 
+// A deployment's protected ledger path is a local account/service boundary.
+// A copied ledger in a different immutable release is NOT automatically
+// authorized for crash recovery, even if its keyed content matches.
+function resumeScope() {
+    return sha256(stableJson({ ledger: statePath(), policy: BATCH_RESUME_POLICY }));
+}
+
 function canonicalize(value) {
     if (value === null || typeof value === "boolean" || typeof value === "string") return value;
     if (typeof value === "number") {
@@ -47,7 +57,7 @@ function canonicalize(value) {
     if (typeof value === "object") {
         const out = {};
         for (const key of Object.keys(value).sort()) {
-            if (key === "idempotency_key") continue;
+            if (key === "idempotency_key" || key === "resume_pending") continue;
             const member = value[key];
             if (member === undefined || typeof member === "function" || typeof member === "symbol") continue;
             out[key] = canonicalize(member);
@@ -76,7 +86,7 @@ function collectTargets(value, out = []) {
     }
     if (value === null || typeof value !== "object") return out;
     for (const [key, member] of Object.entries(value)) {
-        if (key === "idempotency_key") continue;
+        if (key === "idempotency_key" || key === "resume_pending") continue;
         if (/^(id|page_id|block_id|database_id|data_source_id|parent_id|target_id)$/i.test(key)) {
             out.push([key, canonicalize(member)]);
         }
@@ -386,6 +396,7 @@ function receiptFrom(entry, attempt) {
             "cross-process coordination uses a local lock file and does not coordinate separate hosts",
             "completed entries may expire or be evicted under configured retention limits; key protection is not indefinite",
             "downstream_write_count includes handler retries and rollback attempts and may conservatively overcount a crash between ledger reservation and invocation",
+            "explicit recovery is scoped to the same protected ledger path and deployment; a copied ledger never grants automatic cross-release replay",
         ],
     };
 }
@@ -414,6 +425,22 @@ export async function beginIdempotentRequest(operation, payload, rawKey) {
         const fingerprint = requestFingerprint(operation, payload);
         const target = targetFingerprint(operation, payload);
         let entry = ledger.entries[fullKeyHash];
+        if (!entry && payload?.resume_pending === true) {
+            // A recovery marker cannot authorize the FIRST invocation of
+            // an unknown key. Reject without creating a pending ledger entry.
+            return {
+                action: "rejected",
+                receipt: ephemeralIndeterminateReceipt(operation, payload,
+                    "resume_key_not_found", {
+                        key_hash: fullKeyHash, request_fingerprint: fingerprint,
+                    }),
+                error: {
+                    code: "resume_key_not_found",
+                    message: "No prior durable batch exists for this recovery key.",
+                    fix: "Do not use resume_pending for first submissions. Start a new request only after verifying Notion state.",
+                },
+            };
+        }
         if (!entry) {
             const attempt = {
                 receipt_id: randomUUID(),
@@ -433,6 +460,14 @@ export async function beginIdempotentRequest(operation, payload, rawKey) {
                 downstream_write_attempted: false,
                 downstream_write_count: 0,
                 effect_identifiers: [],
+                // Persist each attempted item separately before and after
+                // the handler. Missing outcome always means uncertain.
+                item_progress: {},
+                owner_pid: process.pid,
+                owner_instance: RUNTIME_INSTANCE,
+                owner_epoch: 1,
+                resume_policy: BATCH_RESUME_POLICY,
+                resume_scope: resumeScope(),
                 attempts: [attempt],
                 created_at: nowIso(),
                 updated_at: nowIso(),
@@ -440,7 +475,8 @@ export async function beginIdempotentRequest(operation, payload, rawKey) {
             ledger.entries[fullKeyHash] = entry;
             return {
                 action: "execute",
-                context: { key_hash: fullKeyHash, receipt_id: attempt.receipt_id, request_fingerprint: fingerprint },
+                context: { key_hash: fullKeyHash, receipt_id: attempt.receipt_id,
+                    request_fingerprint: fingerprint, owner_epoch: 1 },
                 receipt: receiptFrom(entry, attempt),
             };
         }
@@ -457,7 +493,7 @@ export async function beginIdempotentRequest(operation, payload, rawKey) {
                 },
             };
         }
-        if (entry.state === "completed") {
+        if (entry.state === "completed" && payload?.resume_pending !== true) {
             const attempt = appendAttempt(entry, "deduplicated", firstReceiptId);
             return {
                 action: "deduplicated",
@@ -465,7 +501,68 @@ export async function beginIdempotentRequest(operation, payload, rawKey) {
                 stored_result: sanitizeResult(entry.stored_result),
             };
         }
-        entry.state = "indeterminate";
+        // A recovered batch may skip known-settled items, but ONLY if the old
+        // owner is dead and every previously started item has a safe durable
+        // checkpoint. The payload, target and operation must match the key.
+        if (payload?.resume_pending === true &&
+            (entry.state === "pending" || entry.state === "completed")) {
+            const items = Array.isArray(payload.items) ? payload.items : [];
+            const checkpoints = entry.item_progress;
+            const oldGenerationGone = entry.state === "completed" ||
+                (Number.isInteger(entry.owner_pid) && entry.owner_pid > 0 &&
+                    entry.owner_instance && entry.owner_instance !== RUNTIME_INSTANCE &&
+                    !isProcessAlive(entry.owner_pid));
+            const records = checkpoints && typeof checkpoints === "object" && !Array.isArray(checkpoints)
+                ? Object.entries(checkpoints) : [];
+            const wellFormed = records.every(([rawIndex, progress]) => {
+                const index = Number(rawIndex);
+                return Number.isSafeInteger(index) && index >= 0 && index < items.length &&
+                    progress?.status === "settled" && progress?.safe_for_resume === true &&
+                    progress.item_sha256 === sha256(stableJson(items[index])) &&
+                    progress.outcome && typeof progress.outcome.ok === "boolean" &&
+                    progress.outcome.index === index;
+            });
+            const fullyAccounted = entry.downstream_write_count === records.length;
+            const legacyUnaccountedAttempt = entry.downstream_write_attempted && records.length === 0;
+            const priorCompleted = entry.state === "completed";
+            const partial = entry.stored_result?.manual_resume;
+            const completedHasSafeSuffix = !priorCompleted ||
+                (Array.isArray(partial?.not_started_indices) && partial.not_started_indices.length > 0 &&
+                    Array.isArray(partial?.reconcile_before_resume_indices) &&
+                    partial.reconcile_before_resume_indices.length === 0);
+            // No automatic replay of a completed result, an uncertain item, a
+            // legacy pre-checkpoint write, or an unowned process generation.
+            if (!payload.atomic && oldGenerationGone && wellFormed && !legacyUnaccountedAttempt &&
+                entry.resume_policy === BATCH_RESUME_POLICY &&
+                entry.resume_scope === resumeScope() && fullyAccounted &&
+                Number.isSafeInteger(entry.owner_epoch) && entry.owner_epoch > 0 &&
+                completedHasSafeSuffix) {
+                const attempt = appendAttempt(entry, "resumed", firstReceiptId);
+                entry.state = "pending";
+                entry.owner_pid = process.pid;
+                entry.owner_instance = RUNTIME_INSTANCE;
+                entry.owner_epoch += 1;
+                return {
+                    action: "resume",
+                    context: { key_hash: fullKeyHash, receipt_id: attempt.receipt_id,
+                        request_fingerprint: fingerprint,
+                        owner_epoch: entry.owner_epoch },
+                    resume_items: Object.fromEntries(records.map(([index, state]) =>
+                        [index, state.outcome])),
+                    receipt: receiptFrom(entry, attempt),
+                };
+            }
+            const attempt = appendAttempt(entry, "indeterminate", firstReceiptId);
+            return {
+                action: "indeterminate", receipt: receiptFrom(entry, attempt),
+                error: {
+                    code: "resume_reconciliation_required",
+                    message: "The previous generation may be alive or an item lacks a safe durable outcome. Automatic replay is blocked.",
+                    fix: "Verify the previous owner is gone and reconcile started or uncertain items in Notion.",
+                },
+            };
+        }
+        // Observing a pending key must not poison the original generation.
         const attempt = appendAttempt(entry, "indeterminate", firstReceiptId);
         return {
             action: "indeterminate",
@@ -479,7 +576,7 @@ export async function beginIdempotentRequest(operation, payload, rawKey) {
     });
 }
 
-export async function markDownstreamAttempt(context) {
+export async function markDownstreamAttempt(context, itemIndex: number | undefined = undefined, itemPayload: unknown = undefined) {
     return withLedgerMutation(async (ledger) => {
         const entry = ledger.entries[context.key_hash];
         if (!entry || entry.request_fingerprint !== context.request_fingerprint) {
@@ -494,12 +591,66 @@ export async function markDownstreamAttempt(context) {
         }
         const attempt = entry.attempts.find((candidate) => candidate.receipt_id === context.receipt_id);
         if (!attempt) throw Object.assign(new Error("The originating idempotency attempt is missing."), { code: "idempotency_attempt_missing" });
+        if (entry.owner_instance !== RUNTIME_INSTANCE || entry.owner_pid !== process.pid ||
+            entry.owner_epoch !== context.owner_epoch) {
+            throw Object.assign(new Error("Durable owner generation changed."), {
+                code: "idempotency_owner_changed",
+            });
+        }
+        if (itemIndex !== undefined) {
+            if (!Number.isSafeInteger(itemIndex) || itemIndex < 0) {
+                throw Object.assign(new Error("Invalid durable item checkpoint."), {
+                    code: "idempotency_item_index_invalid",
+                });
+            }
+            entry.item_progress ??= {};
+            if (entry.item_progress[itemIndex]) {
+                throw Object.assign(new Error("Cannot re-invoke an item with a prior durable attempt."), {
+                    code: "idempotency_item_already_started",
+                });
+            }
+            entry.item_progress[itemIndex] = {
+                status: "started", item_sha256: sha256(stableJson(itemPayload)),
+                started_at: nowIso(),
+            };
+        }
         attempt.downstream_write_attempted = true;
         attempt.downstream_write_count = (attempt.downstream_write_count ?? 0) + 1;
         entry.downstream_write_attempted = true;
         entry.downstream_write_count += 1;
         entry.updated_at = nowIso();
         return entry.downstream_write_count;
+    });
+}
+
+// Persist the observation before allowing the batch to proceed to another item.
+// If this write fails, the ledger still says "started", so crash recovery HOLDS.
+export async function recordItemOutcome(context, index, result) {
+    return withLedgerMutation(async (ledger) => {
+        const entry = ledger.entries[context.key_hash];
+        const progress = entry?.item_progress?.[index];
+        if (!entry || entry.request_fingerprint !== context.request_fingerprint ||
+            entry.state !== "pending" || entry.owner_pid !== process.pid ||
+            entry.owner_instance !== RUNTIME_INSTANCE ||
+            entry.owner_epoch !== context.owner_epoch || !progress ||
+            progress.status !== "started") {
+            throw Object.assign(new Error("Durable item checkpoint is not pending in this owner generation."), {
+                code: "idempotency_item_checkpoint_invalid",
+            });
+        }
+        const error = result?.ok === false ? result.error : undefined;
+        const safeForResume = result?.ok === true ||
+            (result?.ok === false && error?.partly_applied !== true &&
+                (error?.send_state === "not_sent" ||
+                    (error?.send_state === "response_received" &&
+                        Number.isInteger(error?.http_status) &&
+                        (error.http_status < 500 || error.http_status === 529))));
+        entry.item_progress[index] = {
+            ...progress, status: "settled", safe_for_resume: safeForResume,
+            outcome: sanitizeResult(result), settled_at: nowIso(),
+        };
+        entry.updated_at = nowIso();
+        return safeForResume;
     });
 }
 
@@ -512,7 +663,12 @@ export async function completeIdempotentRequest(context, result) {
             });
         }
         const attempt = entry.attempts.find((candidate) => candidate.receipt_id === context.receipt_id);
-        if (!attempt) throw Object.assign(new Error("The originating idempotency attempt is missing."), { code: "idempotency_attempt_missing" });
+        if (!attempt || entry.owner_epoch !== context.owner_epoch ||
+            entry.owner_instance !== RUNTIME_INSTANCE || entry.owner_pid !== process.pid) {
+            throw Object.assign(new Error("The completing idempotency owner generation has changed."), {
+                code: "idempotency_owner_changed",
+            });
+        }
         attempt.decision = "accepted";
         entry.state = "completed";
         entry.operation_result_ok = result?.ok === true;

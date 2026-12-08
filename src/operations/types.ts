@@ -105,7 +105,7 @@ export type BatchResult<T = unknown> = {
   /** Per-item best-effort compensation, with a separate bounded rollback request budget. */
   rollback_outcomes?: Array<{ index: number; state: "rolled_back" | "not_started_budget" | "not_started_infrastructure" | "failed" | "outcome_unknown"; error?: OperationError }>;
   rollback_request?: { id: string; api_attempts: number; api_requests_reserved: number; api_request_limit: number; elapsed_ms: number; timeout_ms: number; budget_exhausted: boolean } | null;
-  /** Only present when a protected budget stopped a batch. Never an automatic write replay. */
+  /** Protected forecast, hard-budget, or uncertainty stop. No blind replay of a previously sent item. */
   manual_resume?: {
     automatic_replay: false;
     not_started_indices: number[];
@@ -124,6 +124,8 @@ export type BatchEnvelope<T> = {
   items: T[];
   atomic?: boolean;
   idempotency_key?: string;
+  /** Explicit same-key recovery, with durable safety checks and no uncertain-item replay. */
+  resume_pending?: true;
 };
 
 export type RollbackFn = (createdData: unknown) => Promise<void>;
