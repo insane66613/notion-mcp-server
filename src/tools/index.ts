@@ -344,7 +344,7 @@ export function registerAllTools(server: McpServer): void {
       "notion_idempotency_receipt",
       {
         title: "Notion Idempotency Receipt",
-        description: "Retrieve a sanitized durable receipt by ID; never returns the raw key or mutation payload.",
+        description: "Read a sanitized durable receipt and non-authorizing per-item recovery classification by receipt_id. Includes settled, unresolved-started and no-checkpoint indexes where history is complete. Does not return mutation payloads or authorize replay; started/uncertain items require native reconciliation.",
         inputSchema: z.object({ receipt_id: z.string().uuid() }),
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       },
