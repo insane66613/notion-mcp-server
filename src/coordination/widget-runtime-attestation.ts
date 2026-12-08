@@ -3,6 +3,7 @@ import type { Client } from "../utils/notion-sdk-runtime.js";
 import { withSingleAttemptNotionWrite } from "../services/notion.js";
 import type { DashboardWidgetReceipts } from "./dashboard-widget-receipts.js";
 import { executeWidgetCreate, type WidgetCreateResult } from "./widget-create-protocol.js";
+import { fingerprintWidgetIntent } from "./widget-identity.js";
 
 // Runtime integration contract. Neither env vars nor a caller-supplied path
 // establish Windows local-volume, effective-token ACL, protected directory,
@@ -28,20 +29,31 @@ export type GuardedWidgetCreate<T> = {
 export async function guardedDashboardWidgetCreate<T>(
   options: GuardedWidgetCreate<T>
 ): Promise<WidgetCreateResult> {
-  if (!options.ledger) return { kind: "hold", reason: "ledger_unavailable" };
+  const { client, ledger, create, verify, timeoutMs } = options;
+  if (!ledger) return { kind: "hold", reason: "ledger_unavailable" };
   let authenticatedIdentity: unknown;
+  let intent: T;
   try {
-    authenticatedIdentity = await options.client.users.me({});
+    // Bind the exact resolved intent and callbacks before yielding to the
+    // identity lookup. A caller changing its input during users.me must not
+    // change the fingerprint, owner ledger or provider the guard admits.
+    const original = options.intent;
+    const before = fingerprintWidgetIntent(original);
+    intent = structuredClone(original);
+    const after = fingerprintWidgetIntent(intent);
+    if (before.fingerprint.sha256 !== after.fingerprint.sha256)
+      return { kind: "hold", reason: "invalid_input" };
+    authenticatedIdentity = await client.users.me({});
   } catch {
     return { kind: "hold", reason: "invalid_input" };
   }
   return executeWidgetCreate({
-    ledger: options.ledger,
+    ledger,
     authenticatedIdentity,
-    intent: options.intent,
+    intent,
     owner: randomUUID(),
-    timeoutMs: options.timeoutMs ?? 20_000,
-    create: intent => withSingleAttemptNotionWrite(() => Promise.resolve(options.create(intent))),
-    verify: options.verify,
+    timeoutMs: timeoutMs ?? 20_000,
+    create: frozenIntent => withSingleAttemptNotionWrite(() => Promise.resolve(create(frozenIntent))),
+    verify,
   });
 }

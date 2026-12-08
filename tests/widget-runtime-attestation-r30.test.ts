@@ -1,3 +1,9 @@
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { DashboardWidgetReceipts } from "../src/coordination/dashboard-widget-receipts.js";
+import { parseWidgetReceiptScope } from "../src/coordination/widget-identity.js";
 import { describe, expect, it, vi } from "vitest";
 import {
   getProtectedDashboardWidgetLedger,
@@ -13,6 +19,46 @@ describe("R30 protected widget runtime admission", () => {
     } finally {
       if (prior === undefined) delete process.env.NOTION_WIDGET_LEDGER_PATH;
       else process.env.NOTION_WIDGET_LEDGER_PATH = prior;
+    }
+  });
+
+  it("does not let an in-flight identity lookup retarget a write", async () => {
+    const dir = realpathSync.native(mkdtempSync(path.join(tmpdir(), "widget-guard-")));
+    const databasePath = path.join(dir, "receipts.sqlite");
+    const principal = { object: "user", type: "bot", id: randomUUID(),
+      bot: { workspace_id: randomUUID() } };
+    const scope = parseWidgetReceiptScope(principal);
+    const opened = DashboardWidgetReceipts.open({
+      databasePath, mode: "initialize",
+      verifyLocalPath: exact => exact === databasePath,
+      verifyScope: actual => actual.workspaceId === scope.workspaceId && actual.principalId === scope.principalId,
+    });
+    try {
+      if (opened.kind !== "opened") throw new Error("fixture ledger failed to open");
+      const widgetId = randomUUID();
+      let resolve!: (value: typeof principal) => void;
+      const me = vi.fn(() => new Promise<typeof principal>(done => { resolve = done; }));
+      const create = vi.fn(async () => widgetId);
+      const verify = vi.fn(async () => true);
+      const replacement = vi.fn(async () => randomUUID());
+      const initial = { view_id: randomUUID(), data_source_id: randomUUID(), type: "table",
+        name: "Original", filter: { property: "Status", value: "Open" } };
+      const original = structuredClone(initial);
+      const request = { client: { users: { me } } as never, ledger: opened.ledger,
+        intent: initial, create, verify };
+      const pending = guardedDashboardWidgetCreate(request);
+      expect(me).toHaveBeenCalledTimes(1);
+      initial.name = "Retargeted";
+      initial.filter.value = "Closed";
+      request.create = replacement;
+      resolve(principal);
+      expect(await pending).toMatchObject({ kind: "verified" });
+      expect(create).toHaveBeenCalledExactlyOnceWith(original);
+      expect(verify).toHaveBeenCalledTimes(1);
+      expect(replacement).not.toHaveBeenCalled();
+    } finally {
+      if (opened.kind === "opened") opened.ledger.close();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 
