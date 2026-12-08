@@ -3,12 +3,11 @@ import { register } from "./registry.js";
 import type { OperationResult } from "./types.js";
 import { tryHandler } from "../utils/handler.js";
 import { notionId } from "../schema/id.js";
-import { uploadFile } from "./files.js";
+import { uploadFile, renderTrustedVisualUpload } from "./files.js";
 import { formatComponentCaption } from "./html-blocks.js";
 import {
   getVisualComponent,
   listVisualComponents,
-  renderVisualComponent,
   VISUAL_COMPONENT_IDS,
 } from "../visuals/component-registry.js";
 
@@ -74,7 +73,7 @@ register({
     props: { title: "Case Metrics", cards: [{ label: "Verified", value: 14, status: "ok" }] },
   },
   handler: tryHandler(async ({ component_type, props, attach_to_page_id, caption }): Promise<OperationResult<unknown>> => {
-    const rendered = renderVisualComponent(component_type, props);
+    const { rendered, source } = renderTrustedVisualUpload(component_type, props);
     if (!rendered.valid) {
       return {
         ok: false,
@@ -95,7 +94,7 @@ register({
     const uploaded = await uploadFile({
       filename: `${rendered.metadata.component_id}-v${rendered.metadata.version}.html`,
       content_type: "text/html",
-      source: { type: "base64", data: Buffer.from(rendered.html, "utf8").toString("base64") },
+      source,
       attach_to: {
         block_id: attach_to_page_id,
         attach_as: "embed",

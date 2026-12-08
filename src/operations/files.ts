@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { constants, lstat, open, realpath } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { getClient, proxyAwareFetch } from "../services/notion.js";
@@ -22,6 +23,8 @@ import type {
   UpdatePageBody,
 } from "../utils/notion-types.js";
 import { FILE_REF_PREFIX, blockFileRef, parseFileRef } from "../utils/file-ref.js";
+import { renderVisualComponent } from "../visuals/component-registry.js";
+import { beginProtectedMutationPhase, settleProtectedMutationPhase } from "../dispatch/protected-idempotency.js";
 import { notionId } from "../schema/id.js";
 import type { OperationError, OperationResult } from "./types.js";
 
@@ -522,6 +525,24 @@ const AttachToSchema = z
     message: "Pass at most one of `after` or `position`.",
   });
 
+// Only server-owned registered renderers can mint an executable HTML upload.
+// A WeakMap identity cannot be supplied through JSON/MCP and is tied to the
+// exact immutable base64 bytes, not caller assertions or HTML metadata.
+const TRUSTED_VISUAL_UPLOADS = new WeakMap<object, string>();
+export function renderTrustedVisualUpload(
+  componentType: string, props: Record<string, unknown>
+) {
+  const rendered = renderVisualComponent(componentType, props);
+  const source = Object.freeze({
+    type: "base64" as const,
+    data: Buffer.from(rendered.html, "utf8").toString("base64"),
+  });
+  if (rendered.valid) {
+    TRUSTED_VISUAL_UPLOADS.set(source, createHash("sha256").update(source.data).digest("hex"));
+  }
+  return { rendered, source };
+}
+
 const UploadFileParams = z.object({
   mode: z
     .enum(["single", "multi"])
@@ -573,6 +594,18 @@ export async function uploadFile({
   source,
   attach_to,
 }: z.infer<typeof UploadFileParams>): Promise<OperationResult> {
+  // Nested visual/composite calls must honor the same primitive access rule
+  // as direct upload_file dispatch. A visuals grant cannot escalate it.
+  if (!isOperationAllowed("upload_file")) return { ok: false, error: {
+    code: "operation_not_allowed",
+    message: "File uploads are disabled by the configured operation policy.",
+    fix: "Enable upload_file explicitly before persisting uploaded bytes.",
+  } };
+  if (attach_to && !isOperationAllowed("append_blocks")) return { ok: false, error: {
+    code: "operation_not_allowed",
+    message: "File attachment requires append_blocks permission.",
+    fix: "Enable append_blocks or request upload without attachment.",
+  } };
   // A remote URL is not authorization to persist executable HTML in a
   // workspace. Refuse this combination before DNS, network or file upload.
   if (attach_to?.attach_as === "embed" && source.type === "url") {
@@ -638,6 +671,20 @@ export async function uploadFile({
         fix: "Use a .html or .htm filename with content_type 'text/html', or remove attach_as:'embed'.",
       },
     };
+  }
+
+  // The upload_file MCP schema cannot mint the server-owned, object-identity
+  // trust proof. Refuse caller HTML before file reads, DNS or provider writes.
+  // Invalid embed type errors are reported first, with no mutation either way.
+  if (hasHtmlExtension || normalizedEffectiveType === "text/html") {
+    const expected = source.type === "base64" ? TRUSTED_VISUAL_UPLOADS.get(source) : undefined;
+    const observed = source.type === "base64"
+      ? createHash("sha256").update(source.data).digest("hex") : undefined;
+    if (!expected || expected !== observed) return { ok: false, error: {
+      code: "untrusted_html_publication_refused",
+      message: "Executable HTML upload requires registered server-generated visual content.",
+      fix: "Use render_visual_component with a registered component_type and data props; validate_html_block is read-only.",
+    } };
   }
 
   // An explicit "single" is held to Notion's single-part limit; otherwise
@@ -731,6 +778,7 @@ export async function uploadFile({
       : attach_to.after
         ? { type: "after_block" as const, after_block: { id: attach_to.after } }
         : undefined;
+    const appendPhase = await beginProtectedMutationPhase("file_upload.embed_append", { file_upload_id: uploaded.id });
     try {
       const appended = await notion.blocks.children.append(
         asSdk<AppendBlockBody>({
@@ -756,6 +804,7 @@ export async function uploadFile({
           fix: `Do not append again and do not re-upload. Inspect child blocks of ${attach_to.block_id} read-only; native embeds read back as signed URLs, not original upload IDs. Automatic exact identity recovery is unsupported. Keep on HOLD without independent proof.`,
         },
       };
+      await settleProtectedMutationPhase(appendPhase, { file_upload_id: uploaded.id, block_id: blockId });
       return {
         ok: true,
         data: { ...data, block_id: blockId, block_type: kind },
@@ -823,11 +872,13 @@ export async function uploadFile({
     content_type: effectiveType,
     ...(effectiveMode === "multi" ? { number_of_parts: parts.length } : {}),
   };
+  const createPhase = await beginProtectedMutationPhase("file_upload.create");
   let created: Awaited<ReturnType<typeof notion.fileUploads.create>>;
   try { created = await notion.fileUploads.create(createBody); }
   catch (err) { return phaseError("create", err); }
   if (typeof created?.id !== "string" || !created.id.trim())
     return phaseError("create", new Error("Missing upload identity"));
+  await settleProtectedMutationPhase(createPhase, { file_upload_id: created.id });
   for (const [index, part] of parts.entries()) {
     const partNumber = effectiveMode === "multi" ? index + 1 : undefined;
     const sendBody: SendFileUploadBody = {
@@ -835,6 +886,7 @@ export async function uploadFile({
       file: { filename: effectiveFilename, data: new Blob([part], { type: effectiveType }) },
       ...(partNumber === undefined ? {} : { part_number: String(partNumber) }),
     };
+    const sendPhase = await beginProtectedMutationPhase("file_upload.send", { file_upload_id: created.id, part_number: partNumber });
     let sent: Awaited<ReturnType<typeof notion.fileUploads.send>>;
     try { sent = await notion.fileUploads.send(sendBody); }
     catch (err) { return phaseError("send", err, created.id, partNumber, parts.length); }
@@ -843,13 +895,16 @@ export async function uploadFile({
     const expectedStatus = effectiveMode === "single" ? "uploaded" : "pending";
     if (sent?.id !== created.id || sent.status !== expectedStatus)
       return phaseError("send", new Error("Unverified upload identity or status"), created.id, partNumber, parts.length);
+    await settleProtectedMutationPhase(sendPhase, { file_upload_id: created.id });
     if (effectiveMode === "single") return finish(sent);
   }
+  const completePhase = await beginProtectedMutationPhase("file_upload.complete", { file_upload_id: created.id });
   let completed: Awaited<ReturnType<typeof notion.fileUploads.complete>>;
   try { completed = await notion.fileUploads.complete({ file_upload_id: created.id }); }
   catch (err) { return phaseError("complete", err, created.id); }
   if (completed?.id !== created.id || completed.status !== "uploaded")
     return phaseError("complete", new Error("Unverified completed upload identity or status"), created.id);
+  await settleProtectedMutationPhase(completePhase, { file_upload_id: created.id });
   return finish(completed);
 }
 

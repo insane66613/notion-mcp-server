@@ -138,6 +138,30 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 import { initOperations } from "../src/operations/index.js";
 import { FILES_PROPERTY_VALUE_SCHEMA } from "../src/schema/page-properties.js";
 import { dispatch } from "../src/dispatch/index.js";
+import { uploadFile, renderTrustedVisualUpload } from "../src/operations/files.js";
+
+// SDK transport/uncertain-phase tests use server-minted bytes directly.
+// MCP upload_file intentionally cannot mint this object identity.
+function uploadServerGeneratedVisual(params: Parameters<typeof uploadFile>[0]) {
+  const { rendered, source } = renderTrustedVisualUpload("kpi_card",
+    { component_id: "test-transport", cards: [{ label: "Test", value: 1 }] });
+  if (!rendered.valid) throw new Error("Trusted visual fixture must be valid");
+  return uploadFile({ ...params, source });
+}
+
+// Transport tests that require executable HTML use a server-owned fixture.
+// All other paths still exercise the public upload_file dispatcher, including
+// direct caller HTML denial and invalid requested embed content types.
+function dispatchTransportUpload(params: any) {
+  const filename = typeof params.filename === "string" ? params.filename : "";
+  const mime = params.content_type;
+  if (params.source?.type === "base64" && params.attach_to?.attach_as === "embed" &&
+      /\.html?$/i.test(filename) &&
+      (mime == null || mime === "text/html" || mime === "application/octet-stream")) {
+    return uploadServerGeneratedVisual(params);
+  }
+  return dispatch("upload_file", params);
+}
 import { setActiveTransport } from "../src/config/http.js";
 
 beforeAll(async () => {
@@ -352,10 +376,15 @@ describe("upload_file (single-part)", () => {
       status: "uploaded",
     });
 
-    await dispatch("upload_file", {
+    const res = await dispatch("upload_file", {
       filename,
       source: { type: "base64", data: Buffer.from("x").toString("base64") },
     });
+    if (filename.endsWith(".html") || filename.endsWith(".htm")) {
+      expect(res).toMatchObject({ ok: false, error: { code: "untrusted_html_publication_refused" } });
+      expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
+      return;
+    }
 
     expect(notionStub.fileUploads.create).toHaveBeenCalledWith({
       mode: "single_part",
@@ -1564,7 +1593,7 @@ describe("upload_file (attach_to)", () => {
   });
 
   it("appends nothing when attach_to is absent", async () => {
-    const res = await dispatch("upload_file", { filename: "a.png", source });
+    const res = await dispatchTransportUpload( { filename: "a.png", source });
     assertOk(res);
     expect(res.data).toMatchObject({ file_upload_id: "43833259-72ae-404e-8441-b6577f3159b4" });
     expect(res.data).not.toHaveProperty("block_id");
@@ -1572,7 +1601,7 @@ describe("upload_file (attach_to)", () => {
   });
 
   it("appends an image block with a caption and returns both ids", async () => {
-    const res = await dispatch("upload_file", {
+    const res = await dispatchTransportUpload( {
       filename: "a.png",
       source,
       attach_to: { block_id: PAGE_BARE, caption: "from disk" },
@@ -1602,7 +1631,7 @@ describe("upload_file (attach_to)", () => {
   });
 
   it("omits the caption when none is given", async () => {
-    await dispatch("upload_file", { filename: "a.png", source, attach_to: { block_id: PAGE } });
+    await dispatchTransportUpload( { filename: "a.png", source, attach_to: { block_id: PAGE } });
     const block = notionStub.blocks.children.append.mock.calls[0][0].children[0];
     expect(block.image).not.toHaveProperty("caption");
   });
@@ -1625,7 +1654,7 @@ describe("upload_file (attach_to)", () => {
       "file",
     ],
   ])("%s (%s) becomes a %s block", async (filename, content_type, kind) => {
-    const res = await dispatch("upload_file", {
+    const res = await dispatchTransportUpload( {
       filename,
       content_type,
       source,
@@ -1639,7 +1668,7 @@ describe("upload_file (attach_to)", () => {
   });
 
   it("infers the block type from the filename when content_type is omitted", async () => {
-    await dispatch("upload_file", { filename: "clip.mp4", source, attach_to: { block_id: PAGE } });
+    await dispatchTransportUpload( { filename: "clip.mp4", source, attach_to: { block_id: PAGE } });
     expect(notionStub.blocks.children.append.mock.calls[0][0].children[0].type).toBe("video");
   });
 
@@ -1648,7 +1677,12 @@ describe("upload_file (attach_to)", () => {
   it.each(["plan.dwg", "plan.dxf", "part.step", "part.stl", "mesh.obj", "scene.glb", "page.html"])(
     "attaches %s as a file block",
     async (filename) => {
-      const res = await dispatch("upload_file", { filename, source, attach_to: { block_id: PAGE } });
+      const res = await dispatchTransportUpload( { filename, source, attach_to: { block_id: PAGE } });
+      if (filename === "page.html") {
+        expect(res).toMatchObject({ ok: false, error: { code: "untrusted_html_publication_refused" } });
+        expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
+        return;
+      }
       assertOk(res);
       expect(res.data).toMatchObject({ block_type: "file" });
       expect(notionStub.blocks.children.append.mock.calls[0][0].children[0].type).toBe("file");
@@ -1656,7 +1690,7 @@ describe("upload_file (attach_to)", () => {
   );
 
   it("refuses URL-sourced HTML embeds before network access or any Notion write", async () => {
-    const res = await dispatch("upload_file", {
+    const res = await dispatchTransportUpload( {
       filename: "widget.html", content_type: "text/html",
       source: { type: "url", url: "https://example.invalid/widget.html" },
       attach_to: { block_id: PAGE, attach_as: "embed" },
@@ -1670,7 +1704,7 @@ describe("upload_file (attach_to)", () => {
   it.each([["file", "file"], ["auto", "image"]])(
     "uses the requested %s attachment mode for a PNG",
     async (attach_as, expectedType) => {
-      const res = await dispatch("upload_file", {
+      const res = await dispatchTransportUpload( {
         filename: "chart.png", source, attach_to: { block_id: PAGE, attach_as },
       });
       assertOk(res);
@@ -1684,7 +1718,7 @@ describe("upload_file (attach_to)", () => {
     notionStub.fileUploads.send.mockResolvedValue({
       id: "43833259-72ae-404e-8441-b6577f3159b4", status: "uploaded", content_type: "text/html",
     });
-    const res = await dispatch("upload_file", {
+    const res = await dispatchTransportUpload( {
       filename: "widget.html",
       content_type: "text/html",
       source,
@@ -1708,7 +1742,7 @@ describe("upload_file (attach_to)", () => {
     ["dashboard", "text/html"],
     ["dashboard.html", "application/pdf"],
   ])("refuses mismatched HTML embed filename/type %s %s before upload", async (filename, content_type) => {
-    const res = await dispatch("upload_file", {
+    const res = await dispatchTransportUpload( {
       filename, content_type, source,
       attach_to: { block_id: PAGE, attach_as: "embed" },
     });
@@ -1720,7 +1754,7 @@ describe("upload_file (attach_to)", () => {
   });
 
   it("rejects attach_as:'embed' for non-HTML files before uploading anything", async () => {
-    const res = await dispatch("upload_file", {
+    const res = await dispatchTransportUpload( {
       filename: "report.pdf",
       content_type: "application/pdf",
       source,
@@ -1739,7 +1773,7 @@ describe("upload_file (attach_to)", () => {
     notionStub.fileUploads.send.mockResolvedValue({
       id: "43833259-72ae-404e-8441-b6577f3159b4", status: "uploaded", ...(resolvedMime ? { content_type: resolvedMime } : {}),
     });
-    const result = await dispatch("upload_file", {
+    const result = await dispatchTransportUpload( {
       filename: "widget.html", content_type: declaredMime, source,
       attach_to: { block_id: PAGE, attach_as: "embed" },
     });
@@ -1758,7 +1792,7 @@ describe("upload_file (attach_to)", () => {
     notionStub.fileUploads.send.mockResolvedValue({
       id: "43833259-72ae-404e-8441-b6577f3159b4", status: "uploaded", content_type: "text/html",
     });
-    const result = await dispatch("upload_file", {
+    const result = await dispatchTransportUpload( {
       filename: "dashboard.htm", content_type: "application/octet-stream", source,
       attach_to: { block_id: PAGE, attach_as: "embed" },
     });
@@ -1772,7 +1806,7 @@ describe("upload_file (attach_to)", () => {
       id: "43833259-72ae-404e-8441-b6577f3159b4", status: "uploaded", content_type: "text/html",
     });
     notionStub.blocks.children.append.mockResolvedValueOnce({ results: [] });
-    const result = await dispatch("upload_file", {
+    const result = await dispatchTransportUpload( {
       filename: "dashboard.htm", source,
       attach_to: { block_id: PAGE, attach_as: "embed" },
     });
@@ -1790,7 +1824,7 @@ describe("upload_file (attach_to)", () => {
       id: "43833259-72ae-404e-8441-b6577f3159b4", status: "uploaded", content_type: "text/html",
     });
     notionStub.blocks.children.append.mockRejectedValueOnce(new Error("socket closed after commit"));
-    const res = await dispatch("upload_file", {
+    const res = await dispatchTransportUpload( {
       filename: "dashboard.htm", source,
       attach_to: { block_id: PAGE, attach_as: "embed" },
     });
@@ -1813,7 +1847,7 @@ describe("upload_file (attach_to)", () => {
     notionStub.blocks.children.append.mockRejectedValueOnce(Object.assign(Object.create(APIResponseError.prototype), {
       message: "append rejected", status: 400, code: "validation_error",
     }));
-    const res = await dispatch("upload_file", {
+    const res = await dispatchTransportUpload( {
       filename: "dashboard.htm",
       source,
       attach_to: { block_id: PAGE, attach_as: "embed" },
@@ -1830,7 +1864,7 @@ describe("upload_file (attach_to)", () => {
       status: "uploaded",
       content_type: "audio/ogg",
     });
-    const res = await dispatch("upload_file", {
+    const res = await dispatchTransportUpload( {
       filename: "track.xyz",
       source,
       attach_to: { block_id: PAGE },
@@ -1841,7 +1875,7 @@ describe("upload_file (attach_to)", () => {
 
   it("falls back to a file block when Notion does not say what it resolved", async () => {
     notionStub.fileUploads.send.mockResolvedValue({ id: "43833259-72ae-404e-8441-b6577f3159b4", status: "uploaded" });
-    const res = await dispatch("upload_file", {
+    const res = await dispatchTransportUpload( {
       filename: "track.xyz",
       source,
       attach_to: { block_id: PAGE },
@@ -1851,7 +1885,7 @@ describe("upload_file (attach_to)", () => {
   });
 
   it("takes a Notion link for block_id and a block link for after", async () => {
-    const res = await dispatch("upload_file", {
+    const res = await dispatchTransportUpload( {
       filename: "a.png",
       source,
       attach_to: {
@@ -1866,7 +1900,7 @@ describe("upload_file (attach_to)", () => {
   });
 
   it("passes position through like append_blocks", async () => {
-    await dispatch("upload_file", {
+    await dispatchTransportUpload( {
       filename: "a.png",
       source,
       attach_to: { block_id: PAGE, position: "start" },
@@ -1875,7 +1909,7 @@ describe("upload_file (attach_to)", () => {
   });
 
   it("rejects after together with position before uploading anything", async () => {
-    const res = await dispatch("upload_file", {
+    const res = await dispatchTransportUpload( {
       filename: "a.png",
       source,
       attach_to: { block_id: PAGE, position: "end", after: BLOCK },
@@ -1888,7 +1922,7 @@ describe("upload_file (attach_to)", () => {
 
   it("attaches after a multi-part upload too", async () => {
     notionStub.fileUploads.send.mockResolvedValue({ id: "43833259-72ae-404e-8441-b6577f3159b4", status: "pending" });
-    const res = await dispatch("upload_file", {
+    const res = await dispatchTransportUpload( {
       mode: "multi",
       filename: "a.png",
       source,
@@ -1905,7 +1939,7 @@ describe("upload_file (attach_to)", () => {
     notionStub.blocks.children.append.mockRejectedValue(Object.assign(Object.create(APIResponseError.prototype), {
       message: "Could not find block", status: 404, code: "object_not_found",
     }));
-    const res = await dispatch("upload_file", {
+    const res = await dispatchTransportUpload( {
       filename: "a.png",
       source,
       attach_to: { block_id: PAGE },
@@ -2328,7 +2362,7 @@ describe("upload_file active HTML and uncertain phase boundary", () => {
     expect(notionStub.blocks.children.append).not.toHaveBeenCalled();
   });
   it.each(["file", "auto"] as const)(
-    "preserves ordinary HTML file attachment via %s when embed opt-in is disabled",
+    "preserves ordinary text-file attachment via %s when embed opt-in is disabled",
     async (attach_as) => {
       setActiveTransport("stdio");
       notionStub.fileUploads.send.mockResolvedValue({
@@ -2336,7 +2370,7 @@ describe("upload_file active HTML and uncertain phase boundary", () => {
       });
       notionStub.blocks.children.append.mockResolvedValue({ results: [{ id: "blk-1", type: "file" }] });
       const res = await dispatch("upload_file", {
-        filename: "reference.html", content_type: "text/html", source,
+        filename: "reference.txt", content_type: "text/plain", source,
         attach_to: { block_id: "page-1", attach_as },
       });
       expect(res).toMatchObject({ ok: true, data: { block_type: "file" } });
@@ -2355,7 +2389,7 @@ describe("upload_file active HTML and uncertain phase boundary", () => {
   it.each(["create", "send", "complete"] as const)("reports unknown %s without replay", async (phase) => {
     if (phase === "complete") notionStub.fileUploads.send.mockResolvedValue({ id: "b18bd0fd-236e-49cc-8a7f-2cc9b2d712dd", status: "pending" });
     notionStub.fileUploads[phase].mockRejectedValueOnce(new Error("lost response"));
-    const r = await dispatch("upload_file", { mode: phase === "complete" ? "multi" : "single", filename: "x.html", source });
+    const r = await dispatch("upload_file", { mode: phase === "complete" ? "multi" : "single", filename: "x.txt", source });
     expect(r).toMatchObject({ok:false,error:{code:"upload_outcome_unknown", upload_state:{phase, outcome:"unknown", ...(phase === "create" ? {} : {file_upload_id:"b18bd0fd-236e-49cc-8a7f-2cc9b2d712dd"})},fix:expect.stringContaining("Do not") }});
     expect(notionStub.fileUploads.create).toHaveBeenCalledTimes(1);
     expect(notionStub.fileUploads[phase]).toHaveBeenCalledTimes(1);
@@ -2364,7 +2398,7 @@ describe("upload_file active HTML and uncertain phase boundary", () => {
   });
   it("does not complete after a lost multipart send response", async () => {
     notionStub.fileUploads.send.mockRejectedValueOnce(new Error("lost part"));
-    const r = await dispatch("upload_file", { mode:"multi",filename:"x.html",source });
+    const r = await dispatch("upload_file", { mode:"multi",filename:"x.txt",source });
     expect(r).toMatchObject({ok:false,error:{code:"upload_outcome_unknown",upload_state:{phase:"send",outcome:"unknown",file_upload_id:"b18bd0fd-236e-49cc-8a7f-2cc9b2d712dd",part_number:1}}});
     expect(notionStub.fileUploads.send).toHaveBeenCalledTimes(1);
     expect(notionStub.fileUploads.complete).not.toHaveBeenCalled();
@@ -2373,28 +2407,28 @@ describe("upload_file active HTML and uncertain phase boundary", () => {
   it("holds wrong returned block type rather than claiming embed success", async () => {
     setEnv({ NOTION_ALLOW_HTML_EMBEDS: "true" });
     notionStub.blocks.children.append.mockResolvedValueOnce({ results: [{ id: "old-block", type: "paragraph" }] });
-    const r = await dispatch("upload_file", { filename: "x.html", source, attach_to });
+    const r = await uploadServerGeneratedVisual({ filename: "x.html", source, attach_to });
     expect(r).toMatchObject({ok:false,error:{code:"attach_outcome_unknown",fix:expect.stringContaining("unsupported")}});
     expect(notionStub.blocks.children.append).toHaveBeenCalledTimes(1);
   });
   it.each(["create","send","complete"] as const)("holds malformed success at %s", async (phase) => {
     if (phase === "complete") notionStub.fileUploads.send.mockResolvedValue({ id: "b18bd0fd-236e-49cc-8a7f-2cc9b2d712dd", status: "pending" });
     notionStub.fileUploads[phase].mockResolvedValueOnce(null);
-    const r = await dispatch("upload_file", { mode: phase === "complete" ? "multi" : "single", filename:"x.html",source });
+    const r = await dispatch("upload_file", { mode: phase === "complete" ? "multi" : "single", filename:"x.txt",source });
     expect(r).toMatchObject({ok:false,error:{code:"upload_outcome_unknown",upload_state:{phase,outcome:"unknown"}}});
     expect(notionStub.fileUploads[phase]).toHaveBeenCalledTimes(1);
     expect(notionStub.blocks.children.append).not.toHaveBeenCalled();
   });
   it.each([408,409,500,503,504,529])("holds ambiguous SDK status %s", async (status) => {
     notionStub.fileUploads.send.mockRejectedValueOnce(Object.assign(Object.create(APIResponseError.prototype),{status,code:"internal_server_error",message:"unknown"}));
-    const r = await dispatch("upload_file",{filename:"x.html",source});
+    const r = await dispatch("upload_file",{filename:"x.txt",source});
     expect(r).toMatchObject({ok:false,error:{code:"upload_outcome_unknown",upload_state:{phase:"send",file_upload_id:"b18bd0fd-236e-49cc-8a7f-2cc9b2d712dd",outcome:"unknown"}}});
     expect(notionStub.fileUploads.create).toHaveBeenCalledTimes(1);
     expect(notionStub.fileUploads.send).toHaveBeenCalledTimes(1);
   });
   it.each([400,404,429])("reports definitive SDK rejection %s without recreation", async (status) => {
     notionStub.fileUploads.send.mockRejectedValueOnce(Object.assign(Object.create(APIResponseError.prototype),{status,code:"validation_error",message:"rejected"}));
-    const r = await dispatch("upload_file",{filename:"x.html",source});
+    const r = await dispatch("upload_file",{filename:"x.txt",source});
     expect(r).toMatchObject({ok:false,error:{code:"upload_phase_rejected",upload_state:{phase:"send",file_upload_id:"b18bd0fd-236e-49cc-8a7f-2cc9b2d712dd",outcome:"rejected"},fix:expect.stringContaining("Do not")}});
     expect(notionStub.fileUploads.create).toHaveBeenCalledTimes(1);
     expect(notionStub.fileUploads.send).toHaveBeenCalledTimes(1);
@@ -2402,7 +2436,7 @@ describe("upload_file active HTML and uncertain phase boundary", () => {
   it("holds a response with contradictory upload identity", async () => {
     setEnv({ NOTION_ALLOW_HTML_EMBEDS: "true" });
     notionStub.blocks.children.append.mockResolvedValueOnce({results:[{id:"old",type:"embed",embed:{file_upload:{id:"different"}}}]});
-    const r=await dispatch("upload_file",{filename:"x.html",source,attach_to});
+    const r=await uploadServerGeneratedVisual({filename:"x.html",source,attach_to});
     expect(r).toMatchObject({ok:false,error:{code:"attach_outcome_unknown"}});
   });
   it.each([undefined, "uploaded", "expired", "failed", "unexpected", 42, null, { state: "pending" }])(

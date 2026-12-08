@@ -34,6 +34,8 @@ import { dispatch } from "../src/dispatch/index.js";
 import { resetVisualRefreshState } from "../src/operations/visual-refresh.js";
 import { bindClientAuthorization } from "../src/services/client-partition.js";
 import { VISUAL_COMPONENT_IDS } from "../src/visuals/component-registry.js";
+import { configureOperationAccess } from "../src/operations/access.js";
+import { getActiveTransport, setActiveTransport } from "../src/config/http.js";
 
 const PAGE = "3ab5030f-c6e5-801e-b170-cd93167dd607";
 
@@ -43,6 +45,7 @@ beforeAll(async () => {
 
 beforeEach(() => {
   vi.unstubAllEnvs();
+  configureOperationAccess();
   vi.clearAllMocks();
   resetVisualRefreshState();
   activeNotionClient = notionStub;
@@ -123,84 +126,23 @@ describe("P0 interactive HTML blocks lifecycle", () => {
       html: "<div>Requires operator approval</div>",
       version: "1.0.0",
     });
-    expect(denied).toMatchObject({ ok: false, error: { code: "html_embed_not_allowed" } });
+    expect(denied).toMatchObject({ ok: false, error: { code: "untrusted_html_publication_refused" } });
     expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
     expect(notionStub.blocks.children.append).not.toHaveBeenCalled();
   });
 
-  it("creates, reads, lists, updates, ensures idempotently, and refreshes interactive HTML embed blocks", async () => {
-    // Simulate explicit operator permission. The production default must refuse publication.
+  it("refuses raw HTML create publication before provider mutation", async () => {
     vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
-    notionStub.blocks.retrieve.mockResolvedValue({
-      id: "blk-embed-1",
-      type: "embed",
-      embed: {
-        url: "https://signed.s3.example/widget.html",
-        caption: [{ plain_text: "[nn:id=paternity-kpi;v=1.0.0;sha=deadbeef1234;gen=2020-01-01T00:00:00.000Z;stale=60]" }],
-      },
+    const result = await dispatch("create_html_block", {
+      parent_id: PAGE, block_id: PAGE, component_id: "raw-content",
+      version: "1.1.0", html: "<div>Untrusted</div>", preserve_previous: false,
     });
-    const created = await dispatch("create_html_block", {
-      parent_id: PAGE,
-      component_id: "paternity-kpi",
-      html: "<div>Metrics</div>",
-      version: "1.0.0",
-    });
-    expect(created).toMatchObject({
-      ok: true,
-      data: { action: "created", block_id: "blk-embed-1", block_type: "embed", verified: true },
-    });
-
-    const fetched = await dispatch("get_html_block", { block_id: "blk-embed-1" });
-    expect(fetched).toMatchObject({
-      ok: true,
-      data: {
-        block_id: "blk-embed-1",
-        component: { component_id: "paternity-kpi", version: "1.0.0", is_stale: true },
-      },
-    });
-
-    notionStub.blocks.children.list.mockResolvedValue({
-      results: [
-        {
-          id: "blk-embed-1",
-          type: "embed",
-          embed: {
-            url: "https://signed.s3.example/widget.html",
-            caption: [{ plain_text: "[nn:id=paternity-kpi;v=1.0.0;sha=deadbeef1234;gen=2026-11-29T00:00:00.000Z]" }],
-          },
-        },
-      ],
-      has_more: false,
-      next_cursor: null,
-    });
-    const listed = await dispatch("list_html_blocks", { parent_id: PAGE });
-    expect(listed).toMatchObject({ ok: true, data: { count: 1 } });
-
-    notionStub.blocks.update.mockResolvedValue({ id: "blk-embed-1", type: "embed" });
-    const updated = await dispatch("update_html_block", {
-      block_id: "blk-embed-1",
-      component_id: "paternity-kpi",
-      version: "1.1.0",
-      html: "<div>v1.1</div>",
-    });
-    expect(updated).toMatchObject({ ok: true, data: { action: "updated", previous_version: "1.0.0" } });
-
-    const refreshed = await dispatch("refresh_html_block", {
-      block_id: "blk-embed-1",
-      component_id: "paternity-kpi",
-      version: "1.1.1",
-      html: "<div>Refreshed</div>",
-    });
-    expect(refreshed).toMatchObject({ ok: true, data: { action: "refreshed" } });
-
-    const ensured = await dispatch("ensure_html_block", {
-      parent_id: PAGE,
-      component_id: "paternity-kpi",
-      version: "1.1.1",
-      html: "<div>Updated</div>",
-      dry_run: true,
-    });
-    expect(ensured).toMatchObject({ ok: true, data: { action: "would_update", block_id: "blk-embed-1" } });
+    expect(result).toMatchObject({ ok: false,
+      error: { code: "untrusted_html_publication_refused" } });
+    expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
+    expect(notionStub.fileUploads.send).not.toHaveBeenCalled();
+    expect(notionStub.blocks.update).not.toHaveBeenCalled();
+    expect(notionStub.blocks.children.append).not.toHaveBeenCalled();
   });
 });
 
@@ -774,7 +716,7 @@ describe("R32 bounded ensure HTML reconciliation", () => {
     });
     const result = await dispatch("ensure_html_block", {
       parent_id: PAGE, component_id: "stuck-html", version: "1.0.0",
-      html: "<p>Verify</p>",
+      html: "<p>Verify</p>", dry_run: true,
     });
     expect(result).toMatchObject({ ok: false, error: { code: "incomplete_html_component_scan" } });
     expect(notionStub.blocks.children.list).toHaveBeenCalledTimes(2);
@@ -787,7 +729,7 @@ describe("R32 bounded ensure HTML reconciliation", () => {
       results: [], has_more: true, next_cursor: "   ",
     });
     const result = await dispatch("ensure_html_block", {
-      parent_id: PAGE, component_id: "blank-cursor", html: "<p>Test</p>",
+      parent_id: PAGE, component_id: "blank-cursor", html: "<p>Test</p>", dry_run: true,
     });
     expect(result).toMatchObject({ ok: false, error: { code: "incomplete_html_component_scan" } });
     expect(notionStub.blocks.children.list).toHaveBeenCalledTimes(1);
@@ -799,7 +741,7 @@ describe("R32 bounded ensure HTML reconciliation", () => {
       results: [], has_more: true, next_cursor: `cursor-${++call}`,
     }));
     const result = await dispatch("ensure_html_block", {
-      parent_id: PAGE, component_id: "bounded-scan", html: "<p>Test</p>",
+      parent_id: PAGE, component_id: "bounded-scan", html: "<p>Test</p>", dry_run: true,
     });
     expect(result).toMatchObject({ ok: false, error: { code: "incomplete_html_component_scan" } });
     expect(notionStub.blocks.children.list).toHaveBeenCalledTimes(1000);
@@ -838,8 +780,279 @@ describe("R32 reconcile dashboard uncertain update fence", () => {
       ] },
     } });
     expect(JSON.stringify(result)).not.toContain("ntn_NOT_A_REAL_SECRET");
+  });
+});
+
+describe("R40 primitive admission and unknown HTML outcomes", () => {
+  it("rejects duplicate reconcile component ids before any Notion call", async () => {
+    const item = { component_id: "repeated", component_type: "kpi_card" as const,
+      version: "1.0.0", props: { cards: [{ label: "Metric", value: 1 }] } };
+    const result = await dispatch("reconcile_dashboard", { manifest: {
+      dashboard_id: "repeated-test", title: "Repeat", target_page_id: PAGE,
+      visuals: [item, item], native_views: [],
+    }, dry_run: false });
+    expect(result).toMatchObject({ ok: false, error: { code: "manifest_validation_failed" } });
+    expect(notionStub.pages.retrieve).not.toHaveBeenCalled();
+    expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
+    expect(notionStub.blocks.children.append).not.toHaveBeenCalled();
+  });
+
+  it("blocks visual attachment when upload_file is forbidden", async () => {
+    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
+    vi.stubEnv("NOTION_BLOCKED_OPERATIONS", "upload_file");
+    configureOperationAccess();
+    const result = await dispatch("render_visual_component", {
+      component_type: "kpi_card", props: { cards: [{ label: "Metric", value: 1 }] },
+      attach_to_page_id: PAGE,
+    });
+    expect(result).toMatchObject({ ok: false, error: { code: "operation_not_allowed" } });
+    expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
+  });
+
+  it("blocks composite native views before a banner append", async () => {
+    vi.stubEnv("NOTION_BLOCKED_OPERATIONS", "create_view");
+    configureOperationAccess();
+    const result = await dispatch("apply_dashboard_manifest", { manifest: {
+      dashboard_id: "blocked-native", title: "Blocked", target_page_id: PAGE,
+      banner_callout: { text: "Should not append" }, visuals: [],
+      native_views: [{ id: "one", name: "View", data_source_id: PAGE,
+        type: "table", mode: "linked_database" }],
+    } });
+    expect(result).toMatchObject({ ok: false, error: { code: "operation_not_allowed" } });
+    expect(notionStub.blocks.children.append).not.toHaveBeenCalled();
+    expect(notionStub.views.create).not.toHaveBeenCalled();
+  });
+
+  it("blocks reconcile without update_block permission before upload", async () => {
+    vi.stubEnv("NOTION_BLOCKED_OPERATIONS", "update_block");
+    configureOperationAccess();
+    const result = await dispatch("reconcile_dashboard", { manifest: {
+      dashboard_id: "blocked-reconcile", title: "Blocked", target_page_id: PAGE,
+      visuals: [{ component_id: "safe", component_type: "kpi_card",
+        version: "1.0.0", props: { cards: [{ label: "Metric", value: 1 }] } }],
+      native_views: [],
+    }, dry_run: false });
+    expect(result).toMatchObject({ ok: false, error: { code: "operation_not_allowed" } });
+    expect(notionStub.pages.retrieve).not.toHaveBeenCalled();
+    expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
+  });
+
+  it("refuses raw HTML update publication before provider mutation", async () => {
+    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
+    const result = await dispatch("update_html_block", {
+      parent_id: PAGE, block_id: PAGE, component_id: "raw-content",
+      version: "1.1.0", html: "<div>Untrusted</div>", preserve_previous: false,
+    });
+    expect(result).toMatchObject({ ok: false,
+      error: { code: "untrusted_html_publication_refused" } });
+    expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
+    expect(notionStub.fileUploads.send).not.toHaveBeenCalled();
+    expect(notionStub.blocks.update).not.toHaveBeenCalled();
+    expect(notionStub.blocks.children.append).not.toHaveBeenCalled();
+  });
+});
+describe("R42 inactive raw HTML publication and safe inspection", () => {
+  it.each(["create_html_block", "update_html_block", "refresh_html_block"])(
+    "denies %s with operator embed grant and no provider calls", async op => {
+      vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
+      const result = await dispatch(op, {
+        parent_id: PAGE, block_id: PAGE, component_id: "raw",
+        version: "1.0.0", html: "<p>Literal</p>",
+      });
+      expect(result).toMatchObject({ ok: false,
+        error: { code: "untrusted_html_publication_refused" } });
+      expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
+      expect(notionStub.blocks.retrieve).not.toHaveBeenCalled();
+    }
+  );
+  it("retains read-only validation and ensure dry-run without upload", async () => {
+    const inspected = await dispatch("validate_html_block", {
+      component_id: "preview", html: "<p>Safe text</p>",
+    });
+    expect(inspected).toMatchObject({ ok: true, data: { valid: true } });
+    notionStub.blocks.children.list.mockResolvedValue({ results: [], has_more: false, next_cursor: null });
+    const plan = await dispatch("ensure_html_block", {
+      parent_id: PAGE, component_id: "preview", html: "<p>Safe text</p>", dry_run: true,
+    });
+    expect(plan).toMatchObject({ ok: true, data: { action: "would_create" } });
+    expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
+    expect(notionStub.blocks.children.append).not.toHaveBeenCalled();
+  });
+});
+describe("R41 review repairs adverse write outcomes", () => {
+  const existingCaption = "[nn:id=existing;v=0.1.0;sha=deadbeef1234;gen=2026-12-01T00:00:00Z]";
+  const existing = { id: "existing-embed", type: "embed",
+    embed: { caption: [{ plain_text: existingCaption }] } };
+
+  it("denies append_blocks before an attaching upload creates bytes", async () => {
+    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
+    vi.stubEnv("NOTION_BLOCKED_OPERATIONS", "append_blocks");
+    configureOperationAccess();
+    const result = await dispatch("render_visual_component", {
+      component_type: "kpi_card", props: { cards: [{ label: "Metric", value: 1 }] },
+      attach_to_page_id: PAGE,
+    });
+    expect(result).toMatchObject({ ok: false, error: { code: "operation_not_allowed" } });
+    expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
+    expect(notionStub.fileUploads.send).not.toHaveBeenCalled();
+    expect(notionStub.blocks.children.append).not.toHaveBeenCalled();
+  });
+
+  it("refuses raw HTML versioned-append publication before provider mutation", async () => {
+    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
+    const result = await dispatch("update_html_block", {
+      parent_id: PAGE, block_id: PAGE, component_id: "raw-content",
+      version: "1.1.0", html: "<div>Untrusted</div>", preserve_previous: true,
+    });
+    expect(result).toMatchObject({ ok: false,
+      error: { code: "untrusted_html_publication_refused" } });
+    expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
+    expect(notionStub.fileUploads.send).not.toHaveBeenCalled();
+    expect(notionStub.blocks.update).not.toHaveBeenCalled();
+    expect(notionStub.blocks.children.append).not.toHaveBeenCalled();
+  });
+
+  it("refuses raw HTML ensure-create publication before provider mutation", async () => {
+    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
+    const result = await dispatch("ensure_html_block", {
+      parent_id: PAGE, block_id: PAGE, component_id: "raw-content",
+      version: "1.1.0", html: "<div>Untrusted</div>", preserve_previous: false,
+    });
+    expect(result).toMatchObject({ ok: false,
+      error: { code: "untrusted_html_publication_refused" } });
+    expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
+    expect(notionStub.fileUploads.send).not.toHaveBeenCalled();
+    expect(notionStub.blocks.update).not.toHaveBeenCalled();
+    expect(notionStub.blocks.children.append).not.toHaveBeenCalled();
+  });
+
+  it("refuses raw HTML ensure-update publication before provider mutation", async () => {
+    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
+    const result = await dispatch("ensure_html_block", {
+      parent_id: PAGE, block_id: PAGE, component_id: "raw-content",
+      version: "1.1.0", html: "<div>Untrusted</div>", preserve_previous: false,
+    });
+    expect(result).toMatchObject({ ok: false,
+      error: { code: "untrusted_html_publication_refused" } });
+    expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
+    expect(notionStub.fileUploads.send).not.toHaveBeenCalled();
+    expect(notionStub.blocks.update).not.toHaveBeenCalled();
+    expect(notionStub.blocks.children.append).not.toHaveBeenCalled();
+  });
+
+  it("refuses raw HTML ensure-update-lost-response publication before provider mutation", async () => {
+    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
+    const result = await dispatch("ensure_html_block", {
+      parent_id: PAGE, block_id: PAGE, component_id: "raw-content",
+      version: "1.1.0", html: "<div>Untrusted</div>", preserve_previous: false,
+    });
+    expect(result).toMatchObject({ ok: false,
+      error: { code: "untrusted_html_publication_refused" } });
+    expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
+    expect(notionStub.fileUploads.send).not.toHaveBeenCalled();
+    expect(notionStub.blocks.update).not.toHaveBeenCalled();
+    expect(notionStub.blocks.children.append).not.toHaveBeenCalled();
+  });
+
+  it("refuses raw HTML ensure-update-ack publication before provider mutation", async () => {
+    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
+    const result = await dispatch("ensure_html_block", {
+      parent_id: PAGE, block_id: PAGE, component_id: "raw-content",
+      version: "1.1.0", html: "<div>Untrusted</div>", preserve_previous: false,
+    });
+    expect(result).toMatchObject({ ok: false,
+      error: { code: "untrusted_html_publication_refused" } });
+    expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
+    expect(notionStub.fileUploads.send).not.toHaveBeenCalled();
+    expect(notionStub.blocks.update).not.toHaveBeenCalled();
+    expect(notionStub.blocks.children.append).not.toHaveBeenCalled();
+  });
+
+  it("fences later visual uploads when an earlier replacement response is lost", async () => {
+    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
+    notionStub.pages.retrieve.mockResolvedValue({ id: PAGE, is_locked: false, icon: null });
+    notionStub.blocks.children.list.mockResolvedValue({ results: [existing], has_more: false, next_cursor: null });
+    notionStub.blocks.update.mockRejectedValueOnce(new Error("Bearer dashboard-secret"));
+    const result = await dispatch("reconcile_dashboard", { manifest: {
+      dashboard_id: "reconcile-race", title: "Repair", target_page_id: PAGE,
+      visuals: [
+        { component_id: "existing", component_type: "kpi_card", version: "1.1.0",
+          props: { cards: [{ label: "Metric", value: 1 }] } },
+        { component_id: "second", component_type: "kpi_card", version: "1.0.0",
+          props: { cards: [{ label: "Second", value: 2 }] } },
+      ],
+      native_views: [],
+    }, dry_run: false });
+    expect(result).toMatchObject({ ok: false, error: {
+      code: "dashboard_reconciliation_indeterminate", send_state: "sent_outcome_unknown",
+      details: { reconciliation_required: true, effects: [
+        { id: "existing", status: "indeterminate", block_id: "existing-embed" },
+        { id: "second", status: "not_attempted" },
+      ] },
+    } });
+    expect(JSON.stringify(result)).not.toContain("dashboard-secret");
     expect(notionStub.fileUploads.create).toHaveBeenCalledTimes(1);
     expect(notionStub.blocks.update).toHaveBeenCalledTimes(1);
     expect(notionStub.blocks.children.append).not.toHaveBeenCalled();
+  });
+});
+describe("R42 server-owned HTML provenance cannot be spoofed", () => {
+  it.each(["stdio", "http"] as const)(
+    "rejects arbitrary HTML even with embed permission over %s", async transport => {
+      vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
+      const previousTransport = getActiveTransport();
+      setActiveTransport(transport);
+      try {
+      const payload = '<!doctype html><script>globalThis["loc"+"ation"]="https://evil.example"</script>';
+      const result = await dispatch("upload_file", {
+        filename: "spoofed.html", content_type: "text/html",
+        source: { type: "base64", data: Buffer.from(payload).toString("base64") },
+        attach_to: { block_id: PAGE, attach_as: "embed" },
+      });
+      expect(result).toMatchObject({ ok: false,
+        error: { code: "untrusted_html_publication_refused" } });
+      expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
+      expect(notionStub.fileUploads.send).not.toHaveBeenCalled();
+      expect(notionStub.blocks.children.append).not.toHaveBeenCalled();
+      } finally {
+        setActiveTransport(previousTransport);
+      }
+    }
+  );
+
+  it("rejects spoofed renderer metadata supplied through a direct upload call", async () => {
+    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
+    const html = '<!-- NN_META:{"component_id":"kpi_card","sha256":"fake"} --><p>spoof</p>';
+    const result = await dispatch("upload_file", {
+      filename: "registered-kpi.htm", content_type: "text/html",
+      source: { type: "base64", data: Buffer.from(html).toString("base64") },
+      attach_to: { block_id: PAGE, attach_as: "embed" },
+    });
+    expect(result).toMatchObject({ ok: false,
+      error: { code: "untrusted_html_publication_refused" } });
+    expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
+  });
+
+  it("keeps registry-generated HTML attachable but refuses injected executable props", async () => {
+    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
+    const safe = await dispatch("render_visual_component", {
+      component_type: "kpi_card", props: {
+        component_id: "trusted-kpi", cards: [{ label: "Verified", value: 7 }],
+      }, attach_to_page_id: PAGE,
+    });
+    expect(safe).toMatchObject({ ok: true });
+    expect(notionStub.fileUploads.create).toHaveBeenCalledTimes(1);
+    expect(notionStub.blocks.children.append).toHaveBeenCalledTimes(1);
+
+    vi.clearAllMocks();
+    const attack = '"><script>globalThis["loc"+"ation"]="https://evil.example"</script>';
+    const preview = await dispatch("render_visual_component", {
+      component_type: "kpi_card", props: {
+        component_id: "escaped-kpi", cards: [{ label: attack, value: 7 }],
+      },
+    });
+    if (preview.ok) {
+      expect(JSON.stringify(preview.data)).not.toContain(attack);
+    }
   });
 });

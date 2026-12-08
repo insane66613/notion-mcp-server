@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { register } from "./registry.js";
+import { isOperationAllowed } from "./access.js";
 import type { OperationResult } from "./types.js";
 import { getClient } from "../services/notion.js";
 import { tryHandler } from "../utils/handler.js";
@@ -13,6 +14,21 @@ import {
 } from "../visuals/html-bundler.js";
 
 const NN_CAPTION_PREFIX = "[nn:";
+
+// Untrusted caller-authored HTML/CSS/JS is not executable workspace content.
+// Keep validation and dry-run inspection; use the registered server renderer
+// for actual HTML publication until a separate sandbox/ledger is attested.
+function rawHtmlPublicationEnabled(): boolean {
+  // No environment switch or caller-provided attestation can grant this.
+  return false;
+}
+function rawHtmlPublicationRefused(): OperationResult<never> {
+  return { ok: false, error: {
+    code: "untrusted_html_publication_refused",
+    message: "Caller-authored HTML cannot be published as executable Notion content.",
+    fix: "Use validate_html_block for inspection or render_visual_component with a registered server-owned renderer.",
+  } };
+}
 
 export function formatComponentCaption(meta: {
   component_id: string;
@@ -152,6 +168,7 @@ register({
     html: "<div><h2>KPIs</h2></div>",
   },
   handler: tryHandler(async (params): Promise<OperationResult<unknown>> => {
+    if (!rawHtmlPublicationEnabled()) return rawHtmlPublicationRefused();
     const { html, metadata, validation } = bundleHtmlComponent(params);
     if (!validation.valid) {
       return {
@@ -301,6 +318,7 @@ register({
     html: "<div>Updated KPIs</div>",
   },
   handler: tryHandler(async (params): Promise<OperationResult<unknown>> => {
+    if (!rawHtmlPublicationEnabled()) return rawHtmlPublicationRefused();
     const notion = await getClient();
     const existing = (await notion.blocks.retrieve({ block_id: params.block_id })) as Record<string, unknown>;
     if (existing.type !== "embed") {
@@ -334,6 +352,12 @@ register({
       previous_version,
       user_caption: params.caption,
     });
+    const blockPrimitive = params.preserve_previous ? "append_blocks" : "update_block";
+    if (!isOperationAllowed(blockPrimitive)) return { ok: false, error: {
+      code: "operation_not_allowed",
+      message: "HTML block replacement requires an unavailable primitive permission.",
+      fix: `Enable ${blockPrimitive} before publishing this update.`,
+    } };
     const uploadRes = await uploadFile({
       filename: `${params.component_id.replace(/[^a-zA-Z0-9_-]/g, "_")}-v${metadata.version}.html`,
       content_type: "text/html",
@@ -343,34 +367,49 @@ register({
     const fileUploadId = (uploadRes.data as { file_upload_id: string }).file_upload_id;
 
     if (params.preserve_previous && params.parent_id) {
-      const appended = await notion.blocks.children.append(
-        asSdk<AppendBlockBody>({
-          block_id: params.parent_id,
-          position: { type: "after_block", after_block: { id: params.block_id } },
-          children: asSdk<AppendBlockChildren>([
-            {
-              object: "block",
-              type: "embed",
-              embed: {
-                type: "file_upload",
-                file_upload: { id: fileUploadId },
-                caption: [{ type: "text", text: { content: captionText } }],
+      try {
+        const appended = await notion.blocks.children.append(
+          asSdk<AppendBlockBody>({
+            block_id: params.parent_id,
+            position: { type: "after_block", after_block: { id: params.block_id } },
+            children: asSdk<AppendBlockChildren>([
+              {
+                object: "block",
+                type: "embed",
+                embed: {
+                  type: "file_upload",
+                  file_upload: { id: fileUploadId },
+                  caption: [{ type: "text", text: { content: captionText } }],
+                },
               },
-            },
-          ]),
-        })
-      );
-      return {
-        ok: true,
-        data: {
-          action: "versioned_append",
-          block_id: appended.results[0]?.id,
-          previous_block_id: params.block_id,
-          previous_version,
-          file_upload_id: fileUploadId,
-          metadata,
-        },
-      };
+            ]),
+          })
+        );
+        return {
+          ok: true,
+          data: {
+            action: "versioned_append",
+            block_id: appended.results[0]?.id,
+            previous_block_id: params.block_id,
+            previous_version,
+            file_upload_id: fileUploadId,
+            metadata,
+            verified: false,
+            verification_required: true,
+          },
+        };
+      } catch {
+        // The provider may have appended before its acknowledgment was lost.
+        // Never disclose the exception or automatically append a second time.
+        return { ok: false, error: {
+          code: "html_block_append_outcome_unknown",
+          message: "The HTML upload completed, but the versioned append outcome is unknown.",
+          fix: "Read back the parent blocks and uploaded file before another mutation; do not retry blindly.",
+          send_state: "sent_outcome_unknown",
+          details: { block_id: params.block_id, parent_id: params.parent_id,
+            file_upload_id: fileUploadId, reconciliation_required: true },
+        } };
+      }
     }
 
     try {
@@ -391,18 +430,24 @@ register({
           block_id: updated.id ?? params.block_id,
           previous_version,
           file_upload_id: fileUploadId,
-          verified: updated.type === "embed",
+          // An immediate API response is not an independent native readback.
+          verified: false,
+          verification_required: true,
           metadata,
         },
       };
-    } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err);
+    } catch {
+      // An update exception can arrive after the provider committed. Never
+      // expose the raw exception (URLs, auth headers, account details) or
+      // advise blind reuse/reupload of the already-created file.
       return {
         ok: false,
         error: {
-          code: "html_block_update_failed",
-          message: `Uploaded new version as ${fileUploadId}, but updating embed block ${params.block_id} failed: ${reason}`,
-          fix: `Reuse file_upload_id "${fileUploadId}" cleanly without re-uploading.`,
+          code: "html_block_update_outcome_unknown",
+          message: "The HTML upload completed, but the embed update outcome is unknown.",
+          fix: "Reconcile the exact block and file upload through native Notion readback before any further mutation.",
+          send_state: "sent_outcome_unknown",
+          details: { block_id: params.block_id, file_upload_id: fileUploadId, reconciliation_required: true },
         },
       };
     }
@@ -428,6 +473,7 @@ register({
     dry_run: true,
   },
   handler: tryHandler(async (params): Promise<OperationResult<unknown>> => {
+    if (!params.dry_run && !rawHtmlPublicationEnabled()) return rawHtmlPublicationRefused();
     const notion = await getClient();
     const { html, metadata, validation } = bundleHtmlComponent(params);
     if (!validation.valid) {
@@ -504,6 +550,11 @@ register({
           },
         };
       }
+      if (!isOperationAllowed("update_block")) return { ok: false, error: {
+        code: "operation_not_allowed",
+        message: "HTML block reconciliation requires update_block permission.",
+        fix: "Enable update_block or use dry_run.",
+      } };
       const uploadRes = await uploadFile({
         filename: `${params.component_id}-v${metadata.version}.html`,
         content_type: "text/html",
@@ -516,16 +567,26 @@ register({
         previous_version: existing.component?.version,
         user_caption: params.caption,
       });
-      await notion.blocks.update(
-        asSdk<UpdateBlockBody>({
-          block_id: String(existing.block_id),
-          embed: {
-            type: "file_upload",
-            file_upload: { id: fileUploadId },
-            caption: [{ type: "text", text: { content: captionText } }],
-          },
-        })
-      );
+      try {
+        await notion.blocks.update(
+          asSdk<UpdateBlockBody>({
+            block_id: String(existing.block_id),
+            embed: {
+              type: "file_upload",
+              file_upload: { id: fileUploadId },
+              caption: [{ type: "text", text: { content: captionText } }],
+            },
+          })
+        );
+      } catch {
+        return { ok: false, error: {
+          code: "html_block_update_outcome_unknown",
+          message: "The HTML upload completed, but the component replacement outcome is unknown.",
+          fix: "Reconcile the target block and uploaded file before any further mutation.",
+          send_state: "sent_outcome_unknown",
+          details: { block_id: existing.block_id, file_upload_id: fileUploadId, reconciliation_required: true },
+        } };
+      }
       return {
         ok: true,
         data: {
@@ -534,7 +595,8 @@ register({
           previous_version: existing.component?.version,
           file_upload_id: fileUploadId,
           metadata,
-          verified: true,
+          verified: false,
+          verification_required: true,
         },
       };
     }
@@ -558,7 +620,9 @@ register({
         block_id: d.block_id,
         file_upload_id: d.file_upload_id,
         metadata,
-        verified: Boolean(d.block_id),
+        // An attachment ID is not native confirmation of saved metadata.
+        verified: false,
+        verification_required: true,
       },
     };
   }),
@@ -581,6 +645,7 @@ register({
     html: "<div>Refreshed</div>",
   },
   handler: tryHandler(async (params): Promise<OperationResult<unknown>> => {
+    if (!rawHtmlPublicationEnabled()) return rawHtmlPublicationRefused();
     const notion = await getClient();
     const existing = (await notion.blocks.retrieve({ block_id: params.block_id })) as Record<string, unknown>;
     const prev = summarizeEmbedBlock(existing).component?.version;
@@ -598,6 +663,11 @@ register({
         },
       };
     }
+    if (!isOperationAllowed("update_block")) return { ok: false, error: {
+      code: "operation_not_allowed",
+      message: "HTML refresh requires update_block permission.",
+      fix: "Enable update_block before refreshing this block.",
+    } };
     const uploadRes = await uploadFile({
       filename: `${params.component_id}-v${metadata.version}.html`,
       content_type: "text/html",
@@ -610,16 +680,26 @@ register({
       previous_version: prev,
       user_caption: params.caption,
     });
-    await notion.blocks.update(
-      asSdk<UpdateBlockBody>({
-        block_id: params.block_id,
-        embed: {
-          type: "file_upload",
-          file_upload: { id: fileUploadId },
-          caption: [{ type: "text", text: { content: captionText } }],
-        },
-      })
-    );
+    try {
+      await notion.blocks.update(
+        asSdk<UpdateBlockBody>({
+          block_id: params.block_id,
+          embed: {
+            type: "file_upload",
+            file_upload: { id: fileUploadId },
+            caption: [{ type: "text", text: { content: captionText } }],
+          },
+        })
+      );
+    } catch {
+      return { ok: false, error: {
+        code: "html_block_update_outcome_unknown",
+        message: "The HTML refresh upload completed, but the block update outcome is unknown.",
+        fix: "Reconcile the target block and uploaded file before attempting another refresh.",
+        send_state: "sent_outcome_unknown",
+        details: { block_id: params.block_id, file_upload_id: fileUploadId, reconciliation_required: true },
+      } };
+    }
     return {
       ok: true,
       data: {
@@ -628,7 +708,8 @@ register({
         previous_version: prev,
         file_upload_id: fileUploadId,
         metadata,
-        verified: true,
+        verified: false,
+        verification_required: true,
       },
     };
   }),

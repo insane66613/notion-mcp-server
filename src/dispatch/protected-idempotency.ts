@@ -4,10 +4,12 @@ import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { promises as fs, readFileSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { AsyncLocalStorage } from "node:async_hooks";
 
 const LEDGER_VERSION = 1;
 const DEFAULT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const DEFAULT_MAX_ENTRIES = 2048;
+const MAX_TARGET_CLAIMS = 2048; // No silent eviction of unresolved source/target ownership.
 const LOCK_STALE_MS = 30_000;
 const LOCK_WAIT_MS = 10_000;
 const WRITE_RETRIES = 6;
@@ -18,6 +20,7 @@ const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 const RUNTIME_INSTANCE = randomUUID();
 const BATCH_RESUME_POLICY = "notionnow-crashsafe-v1";
 let mutationQueue = Promise.resolve();
+const phaseContext = new AsyncLocalStorage();
 
 function sleep(ms) {
     return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
@@ -125,6 +128,72 @@ function targetFingerprint(operation, payload) {
     return `sha256:${sha256(stableJson({ operation, targets }))}`;
 }
 
+// One target admission index INSIDE the incumbent protected ledger, guarded
+// by the same process queue, file lock and atomic fsync/rename. Not a second
+// lease/receipt store. No caller-controlled account ID can weaken this fence.
+const TARGETED_OPERATIONS = new Set([
+    "render_visual_component", "apply_dashboard_manifest",
+    "reconcile_dashboard", "create_view", "ensure_dashboard_widget",
+]);
+function normalizedTargetId(value, kind = "object") {
+    if (typeof value !== "string" || !value.trim()) return null;
+    const raw = value.trim();
+    const compact = raw.toLowerCase().replace(/-/g, "");
+    if (/^[0-9a-f]{32}$/.test(compact)) return compact;
+    // Match schema/id.ts Notion links before reserving a durable claim.
+    // The dispatcher reserves before the Zod preprocessor runs; otherwise a
+    // UUID and its Share-link form could evade the same-target conflict.
+    if (/^(?:https?|notion):\/\//i.test(raw)) {
+        let url;
+        try { url = new URL(raw); } catch { return null; }
+        const last = (value) => {
+            const runs = value.match(/[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi);
+            return runs ? runs[runs.length - 1].toLowerCase().replace(/-/g, "") : null;
+        };
+        if (kind === "block") {
+            const fragment = last(url.hash);
+            if (fragment) return fragment;
+        }
+        if (kind === "view") {
+            const selected = url.searchParams.get("v");
+            if (selected && /^[0-9a-f]{32}$/.test(selected.replace(/-/g, ""))) {
+                return selected.toLowerCase().replace(/-/g, "");
+            }
+        }
+        return last(url.pathname);
+    }
+    return compact;
+}
+function targetedMutationScopes(operation, payload) {
+    if (!TARGETED_OPERATIONS.has(operation)) return [];
+    const items = Array.isArray(payload?.items) ? payload.items : [payload];
+    const found = new Set();
+    const add = (...parts) => {
+        if (parts.every((p) => typeof p === "string" && p.length > 0)) {
+            found.add(`sha256:${sha256(stableJson(parts))}`);
+        }
+    };
+    for (const item of items) {
+        if (!item || typeof item !== "object" || Array.isArray(item) || item.dry_run === true) continue;
+        if (operation === "render_visual_component") {
+            const page = normalizedTargetId(item.attach_to_page_id, "block");
+            const component = item.props?.component_id ?? `visual-${item.component_type ?? ""}`;
+            if (page) add("visual-component", page, normalizedTargetId(component));
+        } else if (operation === "apply_dashboard_manifest" || operation === "reconcile_dashboard") {
+            const m = item.manifest;
+            const page = normalizedTargetId(m?.target_page_id, "block");
+            if (!page) continue;
+            add("dashboard", page, normalizedTargetId(m.dashboard_id));
+            for (const v of Array.isArray(m.visuals) ? m.visuals : []) {
+                add("visual-component", page, normalizedTargetId(v?.component_id));
+            }
+        } else if (typeof item.view_id === "string" && item.view_id.trim()) {
+            add("dashboard-view", normalizedTargetId(item.view_id, "view"));
+        }
+    }
+    return [...found].sort();
+}
+
 function newLedger() {
     return {
         version: LEDGER_VERSION,
@@ -132,6 +201,7 @@ function newLedger() {
         created_at: nowIso(),
         updated_at: nowIso(),
         entries: {},
+        target_claims: {},
     };
 }
 
@@ -144,7 +214,13 @@ function validateLedger(value) {
         value.hash_salt.length >= 32 &&
         value.entries &&
         typeof value.entries === "object" &&
-        !Array.isArray(value.entries),
+        !Array.isArray(value.entries) &&
+        (value.target_claims === undefined ||
+            (value.target_claims && typeof value.target_claims === "object" &&
+             !Array.isArray(value.target_claims) &&
+             Object.entries(value.target_claims).every(([scope, owner]) =>
+                 /^sha256:[a-f0-9]{64}$/i.test(scope) &&
+                 typeof owner === "string" && /^[a-f0-9]{64}$/i.test(owner)))),
     );
 }
 
@@ -285,14 +361,18 @@ async function loadLedgerUnlocked(path) {
 function pruneLedger(ledger) {
     const ttlMs = positiveInteger(process.env.NOTION_MCP_IDEMPOTENCY_TTL_MS, DEFAULT_TTL_MS);
     const maxEntries = positiveInteger(process.env.NOTION_MCP_IDEMPOTENCY_MAX_ENTRIES, DEFAULT_MAX_ENTRIES);
+    // A target claim must never outlive the only entry that explains its
+    // original provider attempt. Keep the evidence until owner-led native
+    // reconciliation; no TTL/size eviction of claimed history is safe.
+    const claimedOwners = new Set(Object.values(ledger.target_claims ?? {}));
     const cutoff = Date.now() - ttlMs;
     for (const [hash, entry] of Object.entries(ledger.entries)) {
-        if (entry.state !== "completed") continue;
+        if (entry.state !== "completed" || claimedOwners.has(hash)) continue;
         const completedMs = Date.parse(entry.completed_at ?? entry.updated_at ?? "");
         if (Number.isFinite(completedMs) && completedMs < cutoff) delete ledger.entries[hash];
     }
     const completed = Object.entries(ledger.entries)
-        .filter(([, entry]) => entry.state === "completed")
+        .filter(([hash, entry]) => entry.state === "completed" && !claimedOwners.has(hash))
         .sort(([, left], [, right]) => Date.parse(left.updated_at) - Date.parse(right.updated_at));
     while (Object.keys(ledger.entries).length > maxEntries && completed.length > 0) {
         const [hash] = completed.shift();
@@ -466,6 +546,49 @@ export async function beginIdempotentRequest(operation, payload, rawKey) {
                 },
             };
         }
+        // Reserve all overlapping component/dashboard identities in the SAME
+        // fsynced ledger transaction that admits the raw idempotency key.
+        // Different keys, processes, accounts and versions cannot silently
+        // publish onto an already-claimed component even after a prior success.
+        // A missing/pruned owner entry or legacy unclaimed write is HOLD, never
+        // evidence that a previously committed Notion effect disappeared.
+        const scopes = targetedMutationScopes(operation, payload);
+        if (scopes.length) {
+            ledger.target_claims ??= {};
+            const newClaims = scopes.filter((scope) => !ledger.target_claims[scope]);
+            if (Object.keys(ledger.target_claims).length + newClaims.length > MAX_TARGET_CLAIMS) {
+                return { action: "rejected",
+                    receipt: { ...ephemeralIndeterminateReceipt(operation, payload,
+                        "target_claim_capacity_reached"), decision: "rejected",
+                        downstream_write_attempted: false, downstream_write_count: 0 },
+                    error: { code: "target_claim_capacity_reached",
+                        message: "The protected target registry is at its immutable safety limit.",
+                        fix: "Reconcile and retire verified historical target claims under an approved owner procedure; never evict unknown writes." } };
+            }
+            const legacyUnattributed = Object.values(ledger.entries).some((older) =>
+                ["render_visual_component", "apply_dashboard_manifest",
+                 "reconcile_dashboard", "ensure_dashboard_widget"].includes(older.operation) &&
+                older.downstream_write_attempted &&
+                !Array.isArray(older.target_claim_scopes));
+            const collision = scopes.find((scope) =>
+                ledger.target_claims[scope] && ledger.target_claims[scope] !== fullKeyHash);
+            const orphan = !entry && scopes.some((scope) => ledger.target_claims[scope] === fullKeyHash);
+            if (legacyUnattributed || collision || orphan) {
+                return {
+                    action: "rejected",
+                    receipt: { ...ephemeralIndeterminateReceipt(operation, payload,
+                        "target_reconciliation_required",
+                        { key_hash: fullKeyHash, request_fingerprint: fingerprint }),
+                        decision: "rejected", downstream_write_attempted: false,
+                        downstream_write_count: 0 },
+                    error: {
+                        code: "target_reconciliation_required",
+                        message: "Another durable operation or unverified legacy history already claims a target.",
+                        fix: "Reconcile the exact native target and original ledger evidence; do not submit a different key to bypass a prior write.",
+                    },
+                };
+            }
+        }
         if (!entry) {
             const attempt = {
                 receipt_id: randomUUID(),
@@ -480,6 +603,7 @@ export async function beginIdempotentRequest(operation, payload, rawKey) {
                 operation,
                 request_fingerprint: fingerprint,
                 target_fingerprint: target,
+                target_claim_scopes: scopes,
                 state: "pending",
                 submitted_attempt_count: 1,
                 downstream_write_attempted: false,
@@ -500,10 +624,11 @@ export async function beginIdempotentRequest(operation, payload, rawKey) {
                 updated_at: nowIso(),
             };
             ledger.entries[fullKeyHash] = entry;
+            for (const scope of scopes) ledger.target_claims[scope] = fullKeyHash;
             return {
                 action: "execute",
                 context: { key_hash: fullKeyHash, receipt_id: attempt.receipt_id,
-                    request_fingerprint: fingerprint, owner_epoch: 1 },
+                    request_fingerprint: fingerprint, owner_epoch: 1, phase_sequence: 0 },
                 receipt: receiptFrom(entry, attempt),
             };
         }
@@ -550,6 +675,11 @@ export async function beginIdempotentRequest(operation, payload, rawKey) {
                     progress.outcome.index === index;
             });
             const fullyAccounted = entry.downstream_write_count === records.length;
+            const phaseRecords = Object.entries(entry.phase_progress ?? {});
+            const phasesSettled = phaseRecords.every(([raw, phase]) =>
+                Number.isSafeInteger(Number(raw)) && Number(raw) > 0 &&
+                PROTECTED_PHASES.has(phase?.phase) && phase.status === "response_verified");
+            const phaseSequence = Math.max(0, ...phaseRecords.map(([raw]) => Number(raw)));
             const legacyUnaccountedAttempt = entry.downstream_write_attempted && records.length === 0;
             const priorCompleted = entry.state === "completed";
             const partial = entry.stored_result?.manual_resume;
@@ -559,7 +689,7 @@ export async function beginIdempotentRequest(operation, payload, rawKey) {
                     partial.reconcile_before_resume_indices.length === 0);
             // No automatic replay of a completed result, an uncertain item, a
             // legacy pre-checkpoint write, or an unowned process generation.
-            if (!payload.atomic && oldGenerationGone && wellFormed && !legacyUnaccountedAttempt &&
+            if (!payload.atomic && oldGenerationGone && wellFormed && phasesSettled && !legacyUnaccountedAttempt &&
                 entry.resume_policy === BATCH_RESUME_POLICY &&
                 entry.resume_deployment_sha256 &&
                 entry.resume_deployment_sha256 === deploymentIdentity() &&
@@ -575,7 +705,7 @@ export async function beginIdempotentRequest(operation, payload, rawKey) {
                     action: "resume",
                     context: { key_hash: fullKeyHash, receipt_id: attempt.receipt_id,
                         request_fingerprint: fingerprint,
-                        owner_epoch: entry.owner_epoch },
+                        owner_epoch: entry.owner_epoch, phase_sequence: phaseSequence },
                     resume_items: Object.fromEntries(records.map(([index, state]) =>
                         [index, state.outcome])),
                     receipt: receiptFrom(entry, attempt),
@@ -649,6 +779,100 @@ export async function markDownstreamAttempt(context, itemIndex: number | undefin
         entry.downstream_write_count += 1;
         entry.updated_at = nowIso();
         return entry.downstream_write_count;
+    });
+}
+
+// Nested Notion upload/append phases share the incumbent fsynced ledger.
+// AsyncLocalStorage supplies only the currently admitted key/generation, not a
+// new coordinator or caller-controlled reservation. Every phase START is
+// persisted BEFORE the provider call; a missing response is never replayable.
+export function withProtectedMutationPhases(context, handler) {
+    const initial = Number.isSafeInteger(context?.phase_sequence)
+        ? context.phase_sequence : 0;
+    return phaseContext.run({ context, sequence: initial }, handler);
+}
+const PROTECTED_PHASES = new Set([
+    "file_upload.create", "file_upload.send", "file_upload.complete",
+    "file_upload.embed_append", "dashboard.embed_update",
+]);
+function checkedPhaseContext(entry, context) {
+    if (!entry || entry.state !== "pending" ||
+        entry.request_fingerprint !== context.request_fingerprint ||
+        entry.owner_pid !== process.pid || entry.owner_instance !== RUNTIME_INSTANCE ||
+        entry.owner_epoch !== context.owner_epoch) {
+        throw Object.assign(new Error("Protected write phase lost its durable owner."), {
+            code: "idempotency_phase_owner_mismatch",
+        });
+    }
+}
+export async function beginProtectedMutationPhase(phase, details = {}) {
+    const active = phaseContext.getStore();
+    if (!active) return null;
+    if (!PROTECTED_PHASES.has(phase)) {
+        throw Object.assign(new Error("Unknown protected write phase."), {
+            code: "idempotency_phase_invalid",
+        });
+    }
+    const sequence = ++active.sequence;
+    if (sequence > 256) throw Object.assign(
+        new Error("Protected operation exceeded durable phase budget."),
+        { code: "idempotency_phase_budget" },
+    );
+    const safeId = typeof details.file_upload_id === "string" && isSafeIdentifier(details.file_upload_id)
+        ? details.file_upload_id : null;
+    const blockId = typeof details.block_id === "string" && isSafeIdentifier(details.block_id)
+        ? details.block_id : null;
+    const part = Number.isInteger(details.part_number) && details.part_number > 0
+        ? details.part_number : null;
+    await withLedgerMutation(async (ledger) => {
+        const entry = ledger.entries[active.context.key_hash];
+        checkedPhaseContext(entry, active.context);
+        entry.phase_progress ??= {};
+        if (entry.phase_progress[sequence]) {
+            throw Object.assign(new Error("Protected write phase already started."), {
+                code: "idempotency_phase_duplicate",
+            });
+        }
+        entry.phase_progress[sequence] = {
+            phase, status: "started",
+            ...(safeId ? { file_upload_id: safeId } : {}),
+            ...(blockId ? { block_id: blockId } : {}),
+            ...(part ? { part_number: part } : {}),
+            started_at: nowIso(),
+        };
+        entry.updated_at = nowIso();
+    });
+    return sequence;
+}
+export async function settleProtectedMutationPhase(sequence, details = {}) {
+    if (sequence === null) return;
+    const active = phaseContext.getStore();
+    if (!active || !Number.isInteger(sequence) || sequence <= 0) {
+        throw Object.assign(new Error("Invalid protected write phase context."), {
+            code: "idempotency_phase_context_invalid",
+        });
+    }
+    const fileId = typeof details.file_upload_id === "string" && isSafeIdentifier(details.file_upload_id)
+        ? details.file_upload_id : null;
+    const blockId = typeof details.block_id === "string" && isSafeIdentifier(details.block_id)
+        ? details.block_id : null;
+    await withLedgerMutation(async (ledger) => {
+        const entry = ledger.entries[active.context.key_hash];
+        checkedPhaseContext(entry, active.context);
+        const progress = entry.phase_progress?.[sequence];
+        if (!progress || progress.status !== "started") {
+            throw Object.assign(new Error("Protected write phase has no pending attempt."), {
+                code: "idempotency_phase_not_started",
+            });
+        }
+        entry.phase_progress[sequence] = {
+            ...progress,
+            status: "response_verified",
+            ...(fileId ? { file_upload_id: fileId } : {}),
+            ...(blockId ? { block_id: blockId } : {}),
+            settled_at: nowIso(),
+        };
+        entry.updated_at = nowIso();
     });
 }
 
@@ -795,8 +1019,21 @@ function recoveryFrom(entry) {
         entry.downstream_write_count !== started.size;
     const storedReconcile = Array.isArray(entry.stored_result?.manual_resume?.reconcile_before_resume_indices) &&
         entry.stored_result.manual_resume.reconcile_before_resume_indices.length > 0;
-    const classification = incompleteHistory ? "insufficient_history" :
-        unresolved.length || storedReconcile ? "native_reconciliation_required" :
+    const phaseStarted = [], phaseResponseObserved = [];
+    let invalidPhases = false;
+    for (const [raw, phase] of Object.entries(entry.phase_progress ?? {})) {
+        const index = Number(raw);
+        if (!Number.isSafeInteger(index) || index <= 0 || !phase ||
+            !PROTECTED_PHASES.has(phase.phase) ||
+            !["started", "response_verified"].includes(phase.status)) {
+            invalidPhases = true;
+            continue;
+        }
+        if (phase.status === "started") phaseStarted.push(index);
+        else phaseResponseObserved.push(index);
+    }
+    const classification = incompleteHistory || invalidPhases ? "insufficient_history" :
+        unresolved.length || storedReconcile || phaseStarted.length ? "native_reconciliation_required" :
         ownerRunning ? "owner_still_running" :
         withoutCheckpoint.length ? "potential_safe_suffix" : "no_unstarted_items";
     return {
@@ -804,6 +1041,8 @@ function recoveryFrom(entry) {
         total_items: total,
         settled_checkpoint_indices: settled,
         unresolved_started_indices: unresolved,
+        unresolved_provider_phase_indices: phaseStarted.sort((a, b) => a - b),
+        observed_provider_response_phase_indices: phaseResponseObserved.sort((a, b) => a - b),
         without_started_checkpoint_indices: withoutCheckpoint,
         same_immutable_release: sameRelease,
         owner_process_running: ownerRunning,
