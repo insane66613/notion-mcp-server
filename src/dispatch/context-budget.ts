@@ -92,15 +92,31 @@ export function contextBudgetDecision(
         "The proposed page update cannot be measured.", "Use a bounded Markdown update.") };
     }
   } else if (operation === "update_block") {
+    const data = record(payload.data);
     const value = typeof markdown === "string" ? markdown :
-      record(payload.data)?.[(record(payload.data)?.type as string) || "paragraph"];
+      data?.[(data?.type as string) || "paragraph"];
     const typed = record(value);
     const rich = typed?.rich_text;
+    // Partial/structured updates can expand Markdown without a rich_text delta.
+    // Only plain, unlinked text is measurable before the provider write.
+    if (typeof value !== "string" && (
+      !typed || Object.keys(typed).some((key) => key !== "rich_text") ||
+      !Array.isArray(rich) || rich.some((part) => {
+        const item = record(part);
+        const text = record(item?.text);
+        return !item || (item.type !== undefined && item.type !== "text") ||
+          Object.keys(item).some((key) => key !== "type" && key !== "text") ||
+          !text || typeof text.content !== "string" ||
+          Object.keys(text).some((key) => key !== "content");
+      })
+    )) {
+      return { projected: chars(current), reason: error("context_structured_update_hold",
+        "This block update may change rendered Markdown in unmeasurable fields.",
+        "Use a bounded Markdown update or reconcile the structured edit separately.") };
+    }
     const text = typeof value === "string" ? value :
-      Array.isArray(rich) ? rich.map((r) => {
-        const o = record(r);
-        return String(record(o?.text)?.content ?? "");
-      }).join("") : originalText;
+      Array.isArray(rich) ? rich.map((part) =>
+        String(record(record(part)?.text)?.content)).join("") : originalText;
     adjustment = chars(text) - chars(originalText);
   }
   const projected = chars(next) + adjustment;

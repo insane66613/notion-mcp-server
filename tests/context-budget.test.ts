@@ -95,6 +95,29 @@ describe("context budget admission", () => {
     expect(contextBudgetDecision("a".repeat(100), "update_block",
       { markdown: "short" }, 90, "very long original").reason).toBeUndefined();
   });
+  it("holds a table-row update whose nested cells cannot be budgeted", () => {
+    const oversized = { type: "table_row", table_row: {
+      cells: [[{ type: "text", text: { content: "A".repeat(2000) } }]],
+    } };
+    expect(contextBudgetDecision("short", "update_block", { data: oversized },
+      1000, "").reason?.code).toBe("context_structured_update_hold");
+  });
+  it("holds non-text rich elements that cannot be measured as plain text", () => {
+    const mention = { type: "paragraph", paragraph: {
+      rich_text: [{ type: "mention", mention: { type: "page", page: { id: ID } } }],
+    } };
+    expect(contextBudgetDecision("short", "update_block", { data: mention },
+      1000, "").reason?.code).toBe("context_structured_update_hold");
+  });
+  it("still permits a measurable plain-rich-text replacement", () => {
+    const plain = { type: "paragraph", paragraph: {
+      rich_text: [{ type: "text", text: { content: "ok" } }],
+    } };
+    const result = contextBudgetDecision("a".repeat(100), "update_block",
+      { data: plain }, 90, "very long original");
+    expect(result.reason).toBeUndefined();
+    expect(result.projected).toBeLessThan(100);
+  });
 
   it("runs a bounded write with two complete native reads", async () => {
     const handler = vi.fn(async () => ({ ok: true, data: { appended: 1 } }));

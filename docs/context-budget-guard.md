@@ -26,9 +26,13 @@ not inferred automatically from a page title.
   content, and rejects projected growth past the limit.
 - Appending the same RCP-YYYYMMDD-* receipt identifier or exact long content twice
   is denied even if distinct request idempotency keys are used.
-- Incomplete source, ambiguous replacement, structured append, and asynchronous update
-  require reconciliation. After successful synchronous writes it rereads persisted
-  Markdown; unverified/over-budget results report possible partial application.
+- Incomplete source, ambiguous replacement, structured append/update, and asynchronous
+  update require reconciliation. For `update_block`, only bounded Markdown or plain,
+  unlinked text-only `rich_text` replacement is admitted: metadata-only changes,
+  linked/mention rich elements, and nested fields such as table cells are held because
+  their rendered Markdown size cannot be predicted safely. After successful
+  synchronous writes it rereads persisted Markdown; unverified/over-budget results
+  report possible partial application.
   Never auto-replay an unknown-outcome write.
 - The per-page queue serializes eligible writes within one Node process only.
   It is NOT a distributed lock. Separate hosts and direct Notion clients can race;
