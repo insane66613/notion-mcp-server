@@ -16,6 +16,12 @@ export async function initOperations(): Promise<void> {
     import("./comments.js"),
     import("./users.js"),
     import("./files.js"),
+    import("./layout.js"),
+    import("./relations.js"),
+    import("./html-blocks.js"),
+    import("./visual-components.js"),
+    import("./dashboard-compiler.js"),
+    import("./visual-refresh.js"),
   ]);
 }
 
