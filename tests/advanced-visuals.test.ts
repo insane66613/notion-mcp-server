@@ -713,3 +713,56 @@ describe("R31 fail-closed dashboard admission and uncertainty", () => {
     expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
   });
 });
+
+describe("R31 complete dashboard inventory is mandatory", () => {
+  const manifest = {
+    dashboard_id: "r31-inventory", title: "Inventory", target_page_id: PAGE,
+    visuals: [{ component_id: "r31-visual", component_type: "kpi_card" as const,
+      version: "1.0.0", props: { cards: [{ label: "Total", value: 1 }] } }],
+    native_views: [],
+  };
+  it.each(["plan_dashboard", "inspect_dashboard", "export_dashboard_layout", "reconcile_dashboard"])(
+    "fails closed on incomplete pagination in %s", async (operation) => {
+      notionStub.pages.retrieve.mockResolvedValue({ id: PAGE, is_locked: false, icon: null });
+      notionStub.blocks.children.list.mockResolvedValue({ results: [], has_more: true, next_cursor: null });
+      const args = operation === "inspect_dashboard" || operation === "export_dashboard_layout"
+        ? { page_id: PAGE } : { manifest, dry_run: true };
+      const result = await dispatch(operation, args);
+      expect(result).toMatchObject({ ok: false, error: { code: "incomplete_dashboard_scan" } });
+      expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
+      expect(notionStub.blocks.children.append).not.toHaveBeenCalled();
+      expect(notionStub.views.create).not.toHaveBeenCalled();
+    }
+  );
+  it("finds a component on page two and never plans duplicate creation", async () => {
+    notionStub.pages.retrieve.mockResolvedValue({ id: PAGE, is_locked: false, icon: null });
+    notionStub.blocks.children.list
+      .mockResolvedValueOnce({ results: [], has_more: true, next_cursor: "page-two" })
+      .mockResolvedValueOnce({ results: [{
+        id: "existing-r31", type: "embed", embed: { caption: [
+          { plain_text: "[nn:id=r31-visual;v=0.8.0;sha=prior1234567;gen=2026-12-01T00:00:00Z]" },
+        ] },
+      }], has_more: false, next_cursor: null });
+    const result = await dispatch("reconcile_dashboard", { manifest, dry_run: true });
+    expect(result).toMatchObject({ ok: true, data: {
+      actions: [{ component_id: "r31-visual", action: "would_update", block_id: "existing-r31" }],
+    } });
+    expect(notionStub.blocks.children.list).toHaveBeenCalledTimes(2);
+    expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
+  });
+  it("detects duplicates across pages before any mutation", async () => {
+    notionStub.pages.retrieve.mockResolvedValue({ id: PAGE, is_locked: false, icon: null });
+    const embed = (id: string) => ({
+      id, type: "embed", embed: { caption: [
+        { plain_text: "[nn:id=r31-visual;v=1.0.0;sha=prior1234567;gen=2026-12-01T00:00:00Z]" },
+      ] },
+    });
+    notionStub.blocks.children.list
+      .mockResolvedValueOnce({ results: [embed("one")], has_more: true, next_cursor: "page-two" })
+      .mockResolvedValueOnce({ results: [embed("two")], has_more: false, next_cursor: null });
+    const result = await dispatch("reconcile_dashboard", { manifest, dry_run: false });
+    expect(result).toMatchObject({ ok: false, error: { code: "duplicate_dashboard_component" } });
+    expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
+    expect(notionStub.blocks.children.append).not.toHaveBeenCalled();
+  });
+});

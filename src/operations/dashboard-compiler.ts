@@ -114,24 +114,41 @@ function validateManifestLogic(manifest: DashboardManifest) {
   return { valid: errors.length === 0, errors, warnings };
 }
 
+function incompleteDashboardScan(message: string) {
+  return { ok: false as const, error: {
+    code: "incomplete_dashboard_scan", message,
+    fix: "Verify the entire parent block inventory and reconcile before any dashboard write.",
+  } };
+}
+
 async function inspectPageDashboard(pageId: string) {
   const notion = await getClient();
   const page = (await notion.pages.retrieve({ page_id: pageId })) as Record<string, unknown>;
   const children: Array<Record<string, unknown>> = [];
+  const visitedCursors = new Set<string>();
   let cursor: string | undefined;
+  let pages = 0;
   do {
+    if (++pages > 1000) return incompleteDashboardScan("Dashboard inventory exceeded the bounded scan limit.");
     const res = await notion.blocks.children.list({
-      block_id: pageId,
-      page_size: 100,
+      block_id: pageId, page_size: 100,
       ...(cursor ? { start_cursor: cursor } : {}),
     });
     children.push(...(res.results as Array<Record<string, unknown>>));
-    cursor = res.has_more && res.next_cursor ? res.next_cursor : undefined;
+    if (res.has_more) {
+      const next = res.next_cursor;
+      if (typeof next !== "string" || !next.trim() || visitedCursors.has(next)) {
+        return incompleteDashboardScan("Notion returned an absent or repeated continuation cursor.");
+      }
+      visitedCursors.add(next);
+      cursor = next;
+    } else cursor = undefined;
   } while (cursor);
 
   const html_components: Array<Record<string, unknown>> = [];
   const linked_databases: Array<{ block_id: string; type: string; has_children?: boolean }> = [];
   const block_counts: Record<string, number> = {};
+  const seenComponentIds = new Set<string>();
 
   for (const blk of children) {
     const t = String(blk.type ?? "unknown");
@@ -141,6 +158,14 @@ async function inspectPageDashboard(pageId: string) {
       const cap = (embed.caption ?? []).map((c) => c.plain_text ?? "").join("");
       const parsed = parseComponentCaption(cap);
       if (parsed) {
+        if (parsed.component_id && seenComponentIds.has(parsed.component_id)) {
+          return { ok: false as const, error: {
+            code: "duplicate_dashboard_component",
+            message: "Duplicate HTML component IDs detected in the complete dashboard inventory.",
+            fix: "Reconcile conflicting embed identities before a dashboard mutation.",
+          } };
+        }
+        if (parsed.component_id) seenComponentIds.add(parsed.component_id);
         html_components.push({
           block_id: blk.id,
           component_id: parsed.component_id,
@@ -158,7 +183,7 @@ async function inspectPageDashboard(pageId: string) {
     }
   }
 
-  return {
+  return { ok: true as const, data: {
     page_id: pageId,
     is_locked: Boolean(page.is_locked),
     icon: (page.icon as { type?: string } | null)?.type ?? null,
@@ -167,7 +192,7 @@ async function inspectPageDashboard(pageId: string) {
     html_components,
     linked_databases,
     read_only_notes: READ_ONLY_LIMITATIONS,
-  };
+  } };
 }
 
 register({
@@ -222,7 +247,9 @@ register({
         },
       };
     }
-    const live = await inspectPageDashboard(manifest.target_page_id);
+    const inspection = await inspectPageDashboard(manifest.target_page_id);
+    if (!inspection.ok) return inspection;
+    const live = inspection.data;
     const existingById = new Map(
       live.html_components
         .filter((c) => typeof c.component_id === "string")
@@ -504,10 +531,7 @@ register({
   batchable: true,
   schema: z.object({ page_id: notionId() }),
   example: { page_id: "<page-id>" },
-  handler: tryHandler(async ({ page_id }) => ({
-    ok: true,
-    data: await inspectPageDashboard(page_id),
-  })),
+  handler: tryHandler(async ({ page_id }) => inspectPageDashboard(page_id)),
 });
 
 register({
@@ -519,7 +543,9 @@ register({
   schema: z.object({ page_id: notionId(), snapshot_label: z.string().optional() }),
   example: { page_id: "<page-id>", snapshot_label: "pre-redesign" },
   handler: tryHandler(async ({ page_id, snapshot_label }) => {
-    const inspected = await inspectPageDashboard(page_id);
+    const inspection = await inspectPageDashboard(page_id);
+    if (!inspection.ok) return inspection;
+    const inspected = inspection.data;
     return {
       ok: true,
       data: {
@@ -567,7 +593,9 @@ register({
     dry_run: true,
   },
   handler: tryHandler(async ({ manifest, dry_run }): Promise<OperationResult<unknown>> => {
-    const live = await inspectPageDashboard(manifest.target_page_id);
+    const inspection = await inspectPageDashboard(manifest.target_page_id);
+    if (!inspection.ok) return inspection;
+    const live = inspection.data;
     const existingById = new Map(
       live.html_components
         .filter((c) => typeof c.component_id === "string")
