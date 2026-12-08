@@ -21,6 +21,12 @@ export const REQUEST_TIMEOUT_MS = boundedPositiveInteger("NOTIONNOW_REQUEST_TIME
 const ROLLBACK_API_LIMIT = boundedPositiveInteger("NOTIONNOW_ROLLBACK_MAX_API_REQUESTS", 20, 1, 60);
 const ROLLBACK_TIMEOUT_MS = boundedPositiveInteger("NOTIONNOW_ROLLBACK_TIMEOUT_MS", 15_000, 1_000, 60_000);
 const MAX_METADATA_RESPONSE_BYTES = 1_000_000;
+// A stop-early estimate only. This never extends a hard Notion request budget.
+const FORECAST_MIN_API = 2;
+const FORECAST_API_MARGIN = 1;
+const FORECAST_MIN_ITEM_MS = 250;
+const FORECAST_TIME_MARGIN_MS = 250;
+const FORECAST_FINALIZATION_MS = 500;
 const context = new AsyncLocalStorage();
 const inFlightReads = new Map();
 let activeRequests = 0;
@@ -61,7 +67,8 @@ export async function withRequest(operation, fn) {
         return { ok: false, error: { code: "request_capacity_exceeded", retryable: false,
             message: "Notion request capacity is full.", fix: "Wait for outstanding calls to finish; do not immediately retry." } };
     }
-    const request = { id: randomUUID(), operation, started: Date.now(), reserved: 0, attempts: 0, coalesced: 0, exhausted: false, startedItems: new Set(), apiLimit: MAX_API_REQUESTS, timeoutMs: REQUEST_TIMEOUT_MS };
+    const request = { id: randomUUID(), operation, started: Date.now(), reserved: 0, attempts: 0, coalesced: 0, exhausted: false, startedItems: new Set(), itemCosts: [], forecastStops: 0,
+        lastForecast: null, apiLimit: MAX_API_REQUESTS, timeoutMs: REQUEST_TIMEOUT_MS };
     activeRequests++;
     try {
         return await context.run({ request }, async () => {
@@ -70,7 +77,9 @@ export async function withRequest(operation, fn) {
                 api_requests_reserved: request.reserved, api_request_limit: request.apiLimit,
                 coalesced_reads: request.coalesced, elapsed_ms: Date.now() - request.started,
                 timeout_ms: request.timeoutMs, budget_exhausted: request.exhausted,
-                started_item_indices: [...request.startedItems].sort((a, b) => a - b) } };
+                started_item_indices: [...request.startedItems].sort((a, b) => a - b),
+                forecast_stops: request.forecastStops,
+                forecast: request.lastForecast } };
         });
     } finally {
         activeRequests--;
@@ -83,6 +92,8 @@ export async function withItem(index, fn) {
     const current = context.getStore();
     if (!current) return fn();
     current.request.startedItems.add(index);
+    const startedAt = Date.now();
+    const initialApiReserved = current.request.reserved;
     try {
         const result = await context.run({ ...current, index }, fn);
         if (result?.error?.code === "request_budget_exceeded") current.request.exhausted = true;
@@ -90,7 +101,38 @@ export async function withItem(index, fn) {
     } catch (error) {
         if (error?.code === "request_budget_exceeded") current.request.exhausted = true;
         throw error;
+    } finally {
+        // One item's entire handler wall time includes SDK pacing and retry
+        // delay. Record MAX observed cost rather than an unsafe average.
+        current.request.itemCosts.push({
+            api: Math.max(0, current.request.reserved - initialApiReserved),
+            ms: Math.max(0, Date.now() - startedAt),
+        });
     }
+}
+
+/** Conservative per-request stop-early forecast; never relax the hard guard. */
+export function requestBudgetForecast() {
+    const request = context.getStore()?.request;
+    if (!request) return { stop: false, reason: "no_request" };
+    const observations = request.itemCosts;
+    const observedApi = observations.reduce((max, cost) => Math.max(max, cost.api), 0);
+    const observedMs = observations.reduce((max, cost) => Math.max(max, cost.ms), 0);
+    const predictedApi = Math.max(FORECAST_MIN_API, observedApi) + FORECAST_API_MARGIN;
+    const predictedMs = Math.max(FORECAST_MIN_ITEM_MS, observedMs) +
+        FORECAST_TIME_MARGIN_MS + FORECAST_FINALIZATION_MS;
+    const remainingApi = Math.max(0, request.apiLimit - request.reserved);
+    const remainingMs = Math.max(0, request.timeoutMs - (Date.now() - request.started));
+    const reason = remainingApi < predictedApi ? "estimated_api_budget" :
+        remainingMs < predictedMs ? "estimated_time_budget" : "sufficient";
+    const summary = { stop: reason !== "sufficient", reason,
+        samples: observations.length, observed_max_api: observedApi,
+        observed_max_ms: observedMs, predicted_api: predictedApi,
+        predicted_ms: predictedMs, remaining_api: remainingApi,
+        remaining_ms: remainingMs, estimator: "max-observed-plus-margin-v1" };
+    request.lastForecast = summary;
+    if (summary.stop) request.forecastStops++;
+    return summary;
 }
 
 // Used by the serial protected writer to stop before starting another mutation.
@@ -107,8 +149,8 @@ export async function withCompensationBudget(fn) {
     if (!owner) return { result: await fn(), request: null };
     const request = { id: randomUUID(), operation: `${owner.request.operation}:rollback`,
         started: Date.now(), reserved: 0, attempts: 0, coalesced: 0,
-        exhausted: false, startedItems: new Set(),
-        apiLimit: ROLLBACK_API_LIMIT, timeoutMs: ROLLBACK_TIMEOUT_MS };
+        exhausted: false, startedItems: new Set(), itemCosts: [], forecastStops: 0,
+        lastForecast: null, apiLimit: ROLLBACK_API_LIMIT, timeoutMs: ROLLBACK_TIMEOUT_MS };
     return context.run({ ...owner, request }, async () => {
         const result = await fn();
         return { result, request: { id: request.id, api_attempts: request.attempts,

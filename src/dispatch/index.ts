@@ -12,8 +12,9 @@ import { begin, complete, release } from "./idempotency.js";
 import {
   attachIdempotencyReceipt, beginIdempotentRequest, completeIdempotentRequest,
   ephemeralIndeterminateReceipt, isIdempotencyInfrastructureError, markDownstreamAttempt,
+  recordItemOutcome,
 } from "./protected-idempotency.js";
-import { admissionError, requestBudgetExhausted, withCompensationBudget, withItem, withRequest } from "./protected-storm.js";
+import { admissionError, requestBudgetExhausted, requestBudgetForecast, withCompensationBudget, withItem, withRequest } from "./protected-storm.js";
 import { protectedRuntimeEnabled } from "./protected-runtime.js";
 import { mapWithConcurrency } from "./concurrency.js";
 import { withCallContext } from "../services/call-context.js";
@@ -34,6 +35,8 @@ type BatchPayload = {
   items: unknown[];
   atomic?: boolean;
   idempotency_key?: string;
+  /** Explicit resume after a previous process has ended; never a blind replay. */
+  resume_pending?: boolean;
   concurrency?: number;
 };
 
@@ -45,7 +48,7 @@ function isBatchPayload(payload: RawPayload): payload is BatchPayload {
   );
 }
 
-const BATCH_ENVELOPE_KEYS = new Set(["items", "atomic", "idempotency_key", "concurrency"]);
+const BATCH_ENVELOPE_KEYS = new Set(["items", "atomic", "idempotency_key", "concurrency", "resume_pending"]);
 
 /**
  * The keys a schema accepts at its top level, when it is a plain object
@@ -277,6 +280,12 @@ async function runBatch(
   payload: BatchPayload
 ): Promise<BatchResult | OperationResult> {
   const atomic = payload.atomic === true;
+  if (payload.resume_pending !== undefined && (payload.resume_pending !== true || atomic ||
+      !protectedRuntimeEnabled() || !payload.idempotency_key)) {
+    return { ok: false, error: { code: "resume_not_authorized",
+      message: "resume_pending:true requires a non-atomic protected batch with its original idempotency_key.",
+      fix: "Use the exact original non-atomic payload and key after previous writer termination; never resume atomic batches." } };
+  }
   if (atomic && def.name === "create_page" && payload.items.some((item) =>
     !!item && typeof item === "object" && Object.prototype.hasOwnProperty.call(item, "allow_async")
     && (item as Record<string, unknown>).allow_async === true)) {
@@ -389,11 +398,13 @@ async function runProtectedBatch(
     if (admission.action === "deduplicated") {
       return attachIdempotencyReceipt(admission.stored_result, admission.receipt);
     }
-    if (admission.action !== "execute" && admission.action !== "accepted") {
+    if (admission.action !== "execute" && admission.action !== "accepted" &&
+        admission.action !== "resume") {
       return attachIdempotencyReceipt({ ok: false, error: admission.error }, admission.receipt);
     }
     context = admission.context;
-    const { result } = await runItems(def, payload, atomic, context);
+    const { result } = await runItems(def, payload, atomic, context,
+      admission.action === "resume" ? admission.resume_items : undefined);
     partialBatch = result;
     // An infrastructure failure during compensation means the durable ledger
     // cannot certify completion. Return the observed item outcomes, but keep
@@ -424,6 +435,7 @@ async function runItems(
   payload: BatchPayload,
   atomic: boolean,
   durable?: DurableContext,
+  resumed?: Record<string, BatchItemResult>,
 ): Promise<{ result: BatchResult; ran: boolean }> {
   // Atomic mode requires serial execution: with concurrency > 1, the `aborted`
   // flag is set only after the first failure resolves, but other workers have
@@ -440,15 +452,25 @@ async function runItems(
   let aborted = false;
   let ran = false;
   let budgetStopped = false;
+  let forecastStopped = false;
+  let reconcileStopped = false;
   const results = await mapWithConcurrency(items, concurrency, async (item, index) => {
+    // A checkpoint from a DEAD owner is a certified no-replay boundary.
+    // The ledger verified every digest and outcome before granting resume.
+    if (resumed && Object.prototype.hasOwnProperty.call(resumed, index)) {
+      return resumed[index];
+    }
     if (budgetStopped || (protectedRuntimeEnabled() && requestBudgetExhausted())) {
       budgetStopped = true;
       return {
         index, ok: false as const,
         error: {
-          code: "not_started_budget",
-          message: "Item was not started because the request budget was exhausted.",
-          fix: "Use manual_resume.not_started_indices with a NEW stable key. Reconcile any uncertain earlier item first.",
+          code: reconcileStopped ? "not_started_reconciliation" :
+            forecastStopped ? "not_started_forecast" : "not_started_budget",
+          message: reconcileStopped ? "Item was not started because an earlier write has an uncertain outcome." :
+            forecastStopped ? "Item was not started: the conservative forecast would exceed the remaining API/time budget." :
+              "Item was not started because the request budget was exhausted.",
+          fix: "Use the original key and resume_pending:true only when the prior result is durably settled and recoverable; otherwise reconcile and use a new key.",
         },
       };
     }
@@ -461,6 +483,18 @@ async function runItems(
           message: "Skipped: a prior item failed in atomic batch.",
         },
       };
+    }
+
+    if (protectedRuntimeEnabled() && def.access === "write") {
+      const forecast = requestBudgetForecast();
+      if (forecast.stop) {
+        budgetStopped = true;
+        forecastStopped = true;
+        return { index, ok: false as const,
+          error: { code: "not_started_forecast",
+            message: "A conservative cost forecast stopped the batch before this write.",
+            fix: "Continue only verified untouched items; original key with resume_pending:true is allowed only after durable safety checks." } };
+      }
     }
 
     const parsed = def.schema.safeParse(item);
@@ -476,7 +510,7 @@ async function runItems(
 
     ran = true;
     try {
-      if (durable) await markDownstreamAttempt(durable);
+      if (durable) await markDownstreamAttempt(durable, index, item);
       const result = protectedRuntimeEnabled()
         ? await withItem(index, () => runHandlerWithLimitAndRetry(def, parsed.data))
         : await runHandlerWithLimitAndRetry(def, parsed.data);
@@ -489,6 +523,7 @@ async function runItems(
           data: result.data,
           ...(warnings.length ? { warnings } : {}),
         };
+        if (durable) await recordItemOutcome(durable, index, success);
         if (atomic && def.rollback) createdForRollback.push({ item: success });
         return success;
       }
@@ -497,6 +532,11 @@ async function runItems(
         ok: false,
         error: result.error,
       };
+      if (durable) await recordItemOutcome(durable, index, failure);
+      if (result.error.partly_applied || result.error.send_state === "sent_outcome_unknown") {
+        budgetStopped = true;
+        reconcileStopped = true;
+      }
       if (result.error.code === "request_budget_exceeded" ||
           (protectedRuntimeEnabled() && requestBudgetExhausted())) budgetStopped = true;
       if (atomic) aborted = true;
@@ -508,6 +548,11 @@ async function runItems(
         ok: false,
         error: toErrorEnvelope(error),
       };
+      if (durable) await recordItemOutcome(durable, index, failure);
+      if (failure.error.partly_applied || failure.error.send_state === "sent_outcome_unknown") {
+        budgetStopped = true;
+        reconcileStopped = true;
+      }
       if (failure.error.code === "request_budget_exceeded" ||
           (protectedRuntimeEnabled() && requestBudgetExhausted())) budgetStopped = true;
       if (atomic) aborted = true;
@@ -517,7 +562,9 @@ async function runItems(
 
   const succeeded = results.filter((r) => r.ok).length;
   const failed = results.length - succeeded;
-  const notStarted = results.filter((r) => !r.ok && r.error.code === "not_started_budget")
+  const notStarted = results.filter((r) => !r.ok &&
+    (r.error.code === "not_started_budget" || r.error.code === "not_started_forecast" ||
+     r.error.code === "not_started_reconciliation"))
     .map((r) => r.index);
   const preSend = results.filter((r) => !r.ok &&
     r.error.send_state === "not_sent" && !r.error.partly_applied).map((r) => r.index);
@@ -602,7 +649,7 @@ async function runItems(
           .update(JSON.stringify(items[index])).digest("hex")),
         reconcile_before_resume_indices: reconcileIndices,
         pre_send_failed_indices: preSend,
-        instruction: "Do not replay the original batch. Reconcile uncertain outcomes and any prior partial writes; retry only confirmed absent effects with a new idempotency_key.",
+        instruction: "Never replay started/uncertain items. Crash recovery is allowed only after the old owner is fenced and every prior outcome was durably settled; otherwise reconcile and use a new key for confirmed absent effects.",
       },
     } : {}),
     ...(rolledBack !== undefined ? { rolled_back: rolledBack } : {}),
@@ -621,7 +668,7 @@ async function runItems(
   return { result: batchResult, ran };
 }
 
-export const BATCH_ENVELOPE_HELP = `Batch mode: pass { items: [...], atomic?: boolean, idempotency_key?: string, concurrency?: 1-10 }. Each item is validated independently; failures are reported per-item. atomic:true forces serial execution (concurrency=1) and triggers best-effort rollback of created entities on first failure; subsequent items are skipped with code:"aborted".`;
+export const BATCH_ENVELOPE_HELP = `Batch mode: { items: [...], atomic?: boolean, idempotency_key?: string, concurrency?: 1-10, resume_pending?: true }. A keyed non-atomic protected batch can continue only after an explicit same-key resume_pending:true, exact payload match, same immutable ledger scope and ownership fencing, and confirmed safe checkpoints for every previously started item. Never replay an uncertain write; legacy or cross-release checkpoints are not eligible. The adaptive forecast may stop early but cannot raise hard API/time/item limits. atomic:true forces serial execution and best-effort rollback, and is never crash-resumable.`;
 
 export const _internal = { isBatchPayload, acceptedKeys, unknownKeyWarning };
 
