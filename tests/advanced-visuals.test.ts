@@ -766,3 +766,80 @@ describe("R31 complete dashboard inventory is mandatory", () => {
     expect(notionStub.blocks.children.append).not.toHaveBeenCalled();
   });
 });
+
+describe("R32 bounded ensure HTML reconciliation", () => {
+  it("rejects a repeated cursor before any upload or mutation", async () => {
+    notionStub.blocks.children.list.mockResolvedValue({
+      results: [], has_more: true, next_cursor: "stuck-cursor",
+    });
+    const result = await dispatch("ensure_html_block", {
+      parent_id: PAGE, component_id: "stuck-html", version: "1.0.0",
+      html: "<p>Verify</p>",
+    });
+    expect(result).toMatchObject({ ok: false, error: { code: "incomplete_html_component_scan" } });
+    expect(notionStub.blocks.children.list).toHaveBeenCalledTimes(2);
+    expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
+    expect(notionStub.blocks.update).not.toHaveBeenCalled();
+    expect(notionStub.blocks.children.append).not.toHaveBeenCalled();
+  });
+  it("rejects a blank continuation cursor", async () => {
+    notionStub.blocks.children.list.mockResolvedValue({
+      results: [], has_more: true, next_cursor: "   ",
+    });
+    const result = await dispatch("ensure_html_block", {
+      parent_id: PAGE, component_id: "blank-cursor", html: "<p>Test</p>",
+    });
+    expect(result).toMatchObject({ ok: false, error: { code: "incomplete_html_component_scan" } });
+    expect(notionStub.blocks.children.list).toHaveBeenCalledTimes(1);
+    expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
+  });
+  it("bounds runaway pagination to 1000 calls, without attempting page 1001", async () => {
+    let call = 0;
+    notionStub.blocks.children.list.mockImplementation(async () => ({
+      results: [], has_more: true, next_cursor: `cursor-${++call}`,
+    }));
+    const result = await dispatch("ensure_html_block", {
+      parent_id: PAGE, component_id: "bounded-scan", html: "<p>Test</p>",
+    });
+    expect(result).toMatchObject({ ok: false, error: { code: "incomplete_html_component_scan" } });
+    expect(notionStub.blocks.children.list).toHaveBeenCalledTimes(1000);
+    expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
+  });
+});
+describe("R32 reconcile dashboard uncertain update fence", () => {
+  it("preserves file and block identity and stops later mutations after timeout", async () => {
+    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
+    notionStub.pages.retrieve.mockResolvedValue({ id: PAGE, is_locked: false, icon: null });
+    notionStub.blocks.children.list.mockResolvedValue({
+      results: [{ id: "existing-html-1", type: "embed", embed: {
+        caption: [{ plain_text: "[nn:id=visual-one;v=0.1.0;sha=0123456789ab;gen=2026-12-01T00:00:00.000Z]" }],
+      } }],
+      has_more: false, next_cursor: null,
+    });
+    notionStub.blocks.update.mockRejectedValueOnce(new Error("Bearer ntn_NOT_A_REAL_SECRET remote timeout"));
+    const manifest = {
+      dashboard_id: "r32-uncertain", title: "Uncertain", target_page_id: PAGE,
+      native_views: [],
+      visuals: [
+        { component_id: "visual-one", component_type: "kpi_card", version: "1.0.0",
+          props: { cards: [{ label: "Total", value: 1 }] } },
+        { component_id: "visual-two", component_type: "kpi_card", version: "1.0.0",
+          props: { cards: [{ label: "Total", value: 2 }] } },
+      ],
+    };
+    const result = await dispatch("reconcile_dashboard", { manifest, dry_run: false });
+    expect(result).toMatchObject({ ok: false, error: {
+      code: "dashboard_reconciliation_indeterminate",
+      send_state: "sent_outcome_unknown",
+      details: { effects: [
+        { id: "visual-one", status: "indeterminate", block_id: "existing-html-1",
+          file_upload_id: "77ceffb9-98b2-44e9-a4b3-4078eb30fd35" },
+        { id: "visual-two", status: "not_attempted" },
+      ] },
+    } });
+    expect(JSON.stringify(result)).not.toContain("ntn_NOT_A_REAL_SECRET");
+    expect(notionStub.fileUploads.create).toHaveBeenCalledTimes(1);
+    expect(notionStub.blocks.update).toHaveBeenCalledTimes(1);
+    expect(notionStub.blocks.children.append).not.toHaveBeenCalled();
+  });
+});

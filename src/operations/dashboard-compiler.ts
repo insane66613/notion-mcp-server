@@ -601,8 +601,13 @@ register({
         .filter((c) => typeof c.component_id === "string")
         .map((c) => [c.component_id as string, c])
     );
-    const actions: Array<{ component_id: string; action: string; block_id?: string }> = [];
+    const actions: Array<{ component_id: string; action: string; block_id?: string; file_upload_id?: string; reason_code?: string }> = [];
+    let uncertain = false;
     for (const v of manifest.visuals) {
+      if (uncertain) {
+        actions.push({ component_id: v.component_id, action: "not_attempted", reason_code: "blocked_by_prior_uncertain_write" });
+        continue;
+      }
       const rendered = renderVisualComponent(v.component_type, {
         ...v.props,
         component_id: v.component_id,
@@ -635,18 +640,33 @@ register({
         source: { type: "base64", data: Buffer.from(rendered.html, "utf8").toString("base64") },
         ...(existing ? {} : { attach_to: { block_id: manifest.target_page_id, attach_as: "embed" as const, caption } }),
       });
-      if (!uploaded.ok) return uploaded;
+      if (!uploaded.ok) {
+        uncertain = true; // Even a rejected promise can conceal a remote file commit.
+        actions.push({ component_id: v.component_id, action: "indeterminate",
+          ...(existing ? { block_id: String(existing.block_id) } : {}),
+          reason_code: "upload_outcome_unverified" });
+        continue;
+      }
+      const artifact = uploaded.data as { file_upload_id: string; block_id?: string };
       if (existing) {
-        const notion = await getClient();
-        await notion.blocks.update({
-          block_id: String(existing.block_id),
-          embed: {
-            type: "file_upload",
-            file_upload: { id: (uploaded.data as { file_upload_id: string }).file_upload_id },
-            caption: [{ type: "text", text: { content: caption } }],
-          },
-        } as any);
-        actions.push({ component_id: v.component_id, action: "updated", block_id: String(existing.block_id) });
+        try {
+          const notion = await getClient();
+          await notion.blocks.update({
+            block_id: String(existing.block_id),
+            embed: {
+              type: "file_upload",
+              file_upload: { id: artifact.file_upload_id },
+              caption: [{ type: "text", text: { content: caption } }],
+            },
+          } as any);
+          actions.push({ component_id: v.component_id, action: "updated", block_id: String(existing.block_id), file_upload_id: artifact.file_upload_id });
+        } catch {
+          // Timeout-after-send is not proof of failure. Fence every following write.
+          uncertain = true;
+          actions.push({ component_id: v.component_id, action: "indeterminate",
+            block_id: String(existing.block_id), file_upload_id: artifact.file_upload_id,
+            reason_code: "block_update_outcome_unverified" });
+        }
       } else {
         actions.push({
           component_id: v.component_id,
@@ -654,6 +674,25 @@ register({
           block_id: (uploaded.data as { block_id?: string }).block_id,
         });
       }
+    }
+    if (uncertain) {
+      return { ok: false, error: {
+        code: "dashboard_reconciliation_indeterminate",
+        message: "Dashboard reconciliation stopped after an uncertain Notion write; prior effects may have committed.",
+        fix: "Read back the exact components and uploaded file identities before any continuation. Never replay the full manifest.",
+        send_state: "sent_outcome_unknown",
+        details: {
+          dashboard_id: manifest.dashboard_id, reconciliation_required: true, non_atomic: true,
+          effects: actions.map((a) => ({
+            step: "html_visual", id: a.component_id,
+            status: a.action === "indeterminate" ? "indeterminate" :
+              a.action === "not_attempted" ? "not_attempted" : "completed",
+            ...(a.block_id ? { block_id: a.block_id } : {}),
+            ...(a.file_upload_id ? { file_upload_id: a.file_upload_id } : {}),
+            ...(a.reason_code ? { reason_code: a.reason_code } : {}),
+          })),
+        },
+      } };
     }
     return {
       ok: true,

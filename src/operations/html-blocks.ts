@@ -441,20 +441,30 @@ register({
       };
     }
     const allChildren: Array<Record<string, unknown>> = [];
+    const visitedCursors = new Set<string>();
     let cursor: string | undefined;
+    let pages = 0;
     do {
+      if (++pages > 1000) {
+        return { ok: false, error: { code: "incomplete_html_component_scan",
+          message: "HTML component inventory exceeded the bounded scan limit.",
+          fix: "Reconcile the complete parent block listing before any HTML write." } };
+      }
       const page = await notion.blocks.children.list({
         block_id: params.parent_id, page_size: 100,
         ...(cursor ? { start_cursor: cursor } : {}),
       });
       allChildren.push(...(page.results as Array<Record<string, unknown>>));
-      // A truncated or malformed cursor is not proof that no duplicate exists.
-      if (page.has_more && !page.next_cursor) {
-        return { ok: false, error: { code: "incomplete_html_component_scan",
-          message: "Provider pagination ended without a continuation cursor.",
-          fix: "Reconcile the complete parent block listing before any HTML write." } };
-      }
-      cursor = page.has_more ? (page.next_cursor ?? undefined) : undefined;
+      if (page.has_more) {
+        const next = page.next_cursor;
+        if (typeof next !== "string" || !next.trim() || visitedCursors.has(next)) {
+          return { ok: false, error: { code: "incomplete_html_component_scan",
+            message: "Provider pagination returned an absent, blank, or repeated cursor.",
+            fix: "Reconcile the complete parent block listing before any HTML write." } };
+        }
+        visitedCursors.add(next);
+        cursor = next;
+      } else cursor = undefined;
     } while (cursor);
     const existingMatches = allChildren
       .filter((b) => b.type === "embed")
