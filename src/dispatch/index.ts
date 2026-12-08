@@ -18,6 +18,7 @@ import { admissionError, requestBudgetExhausted, requestBudgetForecast, withComp
 import { protectedRuntimeEnabled } from "./protected-runtime.js";
 import { mapWithConcurrency } from "./concurrency.js";
 import { withCallContext } from "../services/call-context.js";
+import { withContextBudget } from "./context-budget.js";
 import { buildValidationError } from "../utils/learning-error.js";
 import { partlyAppliedError, toErrorEnvelope } from "../utils/error.js";
 import {
@@ -227,7 +228,7 @@ function runHandlerWithLimitAndRetry(
   return withCallContext(def.access, async (call) => {
     const partly = () => def.access === "write" && call.wrote;
     try {
-      const result = await def.handler(params);
+      const result = await withContextBudget(def.name, params, () => def.handler(params));
       if (result.ok || !partly()) return result;
       return { ...result, error: partlyAppliedError(result.error) };
     } catch (error) {

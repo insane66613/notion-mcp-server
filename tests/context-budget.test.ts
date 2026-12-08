@@ -1,0 +1,167 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const mocks = vi.hoisted(() => ({
+  page: vi.fn(),
+  block: vi.fn(),
+}));
+vi.mock("../src/services/notion.js", () => ({
+  getClient: vi.fn(async () => ({
+    pages: { retrieveMarkdown: mocks.page },
+    blocks: { retrieve: mocks.block },
+  })),
+}));
+import {
+  contextBudgetDecision, readContextBudgets, withContextBudget,
+} from "../src/dispatch/context-budget.js";
+
+const ID = "11111111-1111-1111-1111-111111111111";
+const UNTRACKED = "22222222-2222-2222-2222-222222222222";
+const complete = (markdown: string) => ({
+  markdown, truncated: false, unknown_block_ids: [],
+});
+
+describe("context budget admission", () => {
+  beforeEach(() => {
+    mocks.page.mockReset().mockResolvedValue(complete("Original"));
+    mocks.block.mockReset().mockResolvedValue({ parent: { type: "page_id", page_id: UNTRACKED } });
+    vi.stubEnv("NOTION_CONTEXT_PAGE_BUDGETS", JSON.stringify({ [ID]: 1000 }));
+  });
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("does not enable a scope implicitly", () => {
+    expect(readContextBudgets("").size).toBe(0);
+  });
+  it("accepts a dashed configured page UUID", () => {
+    expect(readContextBudgets(JSON.stringify({ [ID]: 6500 })).get(ID.replaceAll("-", ""))).toBe(6500);
+  });
+  it.each(["{}", "[]", "not json", '{"bad-id":6500}', '{"11111111111111111111111111111111":0}'])
+    ("fails closed for invalid entries when applicable: %s", (raw) => {
+      if (raw === "{}") expect(readContextBudgets(raw).size).toBe(0);
+      else expect(() => readContextBudgets(raw)).toThrow();
+    });
+
+  it("allows a bounded append", () => {
+    expect(contextBudgetDecision("hello", "append_blocks", { markdown: " world" }, 20))
+      .toMatchObject({ projected: 12 });
+  });
+  it("rejects growth past the budget", () => {
+    expect(contextBudgetDecision("hello", "append_blocks", { markdown: " world" }, 10).reason?.code)
+      .toBe("context_budget_exceeded");
+  });
+  it("counts unicode codepoints instead of UTF-16 units", () => {
+    expect(contextBudgetDecision("😀", "append_blocks", { markdown: "x" }, 3).projected).toBe(3);
+  });
+  it("rejects the same receipt ID even when submitted with a different key", () => {
+    const prior = "RCP-20261208-NOW-R29 exists";
+    const proposed = "RCP-20261208-NOW-R29 | new text";
+    expect(contextBudgetDecision(prior, "append_blocks", { markdown: proposed }, 200).reason?.code)
+      .toBe("duplicate_receipt_id");
+  });
+  it("does not confuse receipt ID prefixes", () => {
+    const prior = "RCP-20261208-NOW-R290";
+    const proposed = "RCP-20261208-NOW-R29 | distinct item";
+    expect(contextBudgetDecision(prior, "append_blocks", { markdown: proposed }, 200).reason)
+      .toBeUndefined();
+  });
+  it("rejects duplicate content without an ID", () => {
+    expect(contextBudgetDecision("repeat the entire long status record", "append_blocks",
+      { markdown: "repeat the entire long status record" }, 200).reason?.code)
+      .toBe("duplicate_receipt_content");
+  });
+  it("holds structured appends that have no measurable Markdown", () => {
+    expect(contextBudgetDecision("a", "append_blocks", { children: [{}] }, 100).reason?.code)
+      .toBe("context_structured_append_hold");
+  });
+  it("allows reductions on an already oversized original", () => {
+    const d = contextBudgetDecision("A".repeat(101), "update_page_markdown",
+      { markdown: "A".repeat(90) }, 80);
+    expect(d.reason).toBeUndefined();
+    expect(d.projected).toBe(90);
+  });
+  it("rejects replacements that increase already oversized content", () => {
+    expect(contextBudgetDecision("A".repeat(101), "update_page_markdown",
+      { markdown: "B".repeat(102) }, 80).reason?.code).toBe("context_budget_exceeded");
+  });
+  it("checks exact targeted replacement source", () => {
+    expect(contextBudgetDecision("status=old", "update_page_markdown",
+      { content_updates: [{ old_str: "missing", new_str: "new" }] }, 100).reason?.code)
+      .toBe("context_replace_source_mismatch");
+  });
+  it("rejects asynchronous updates without an immediate readback", () => {
+    expect(contextBudgetDecision("x", "update_page_markdown",
+      { markdown: "y", allow_async: true }, 100).reason?.code).toBe("context_async_update_hold");
+  });
+  it("allows text reductions in a block update", () => {
+    expect(contextBudgetDecision("a".repeat(100), "update_block",
+      { markdown: "short" }, 90, "very long original").reason).toBeUndefined();
+  });
+
+  it("runs a bounded write with two complete native reads", async () => {
+    const handler = vi.fn(async () => ({ ok: true, data: { appended: 1 } }));
+    const result = await withContextBudget("append_blocks", { block_id: ID, markdown: "new" }, handler);
+    expect(result.ok).toBe(true);
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(mocks.page).toHaveBeenCalledTimes(2);
+  });
+  it("holds incomplete native Markdown without attempting the write", async () => {
+    mocks.page.mockResolvedValue({ markdown: "partial", truncated: true, unknown_block_ids: [] });
+    const handler = vi.fn(async () => ({ ok: true }));
+    const result = await withContextBudget("append_blocks", { block_id: ID, markdown: "new" }, handler);
+    expect(result).toMatchObject({ ok: false, error: { code: "context_readback_unavailable" } });
+    expect(handler).not.toHaveBeenCalled();
+  });
+  it("holds exact duplicate receipt IDs before the mutation", async () => {
+    mocks.page.mockResolvedValue(complete("RCP-20261208-NOW-R29"));
+    const handler = vi.fn(async () => ({ ok: true }));
+    const result = await withContextBudget("append_blocks",
+      { block_id: ID, markdown: "RCP-20261208-NOW-R29 | repeated" }, handler);
+    expect(result).toMatchObject({ ok: false, error: { code: "duplicate_receipt_id" } });
+    expect(handler).not.toHaveBeenCalled();
+  });
+  it("reports an already-committed post-write breach as unverified, not a replay", async () => {
+    mocks.page.mockResolvedValueOnce(complete("short")).mockResolvedValueOnce(complete("z".repeat(1001)));
+    const handler = vi.fn(async () => ({ ok: true }));
+    const result = await withContextBudget("append_blocks", { block_id: ID, markdown: "new" }, handler);
+    expect(result).toMatchObject({ ok: false, error: { code: "context_postwrite_budget_breach" } });
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+  it("blocks mixed batches touching a registered page", async () => {
+    const handler = vi.fn(async () => ({ ok: true }));
+    const result = await withContextBudget("batch_mixed_blocks", {
+      operations: [{ op: "append", block_id: ID, markdown: "new" }],
+    }, handler);
+    expect(result).toMatchObject({ ok: false, error: { code: "context_mixed_batch_hold" } });
+    expect(handler).not.toHaveBeenCalled();
+  });
+  it("does not alter unregistered page behavior", async () => {
+    const handler = vi.fn(async () => ({ ok: true }));
+    const result = await withContextBudget("append_blocks", {
+      block_id: UNTRACKED, markdown: "new",
+    }, handler);
+    expect(result.ok).toBe(true);
+    expect(handler).toHaveBeenCalledOnce();
+  });
+  it("does not break read operations on malformed write-budget config", async () => {
+    vi.stubEnv("NOTION_CONTEXT_PAGE_BUDGETS", "not json");
+    const handler = vi.fn(async () => ({ ok: true }));
+    expect((await withContextBudget("get_page_markdown", { page_id: ID }, handler)).ok).toBe(true);
+    expect(handler).toHaveBeenCalledOnce();
+  });
+  it("does not treat a queued provider write as verified", async () => {
+    const result = await withContextBudget("update_page_markdown",
+      { page_id: ID, markdown: "new" },
+      async () => ({ ok: true, data: { queued: true, task: { id: "task-123" } } }));
+    expect(result).toMatchObject({
+      ok: false, error: { code: "context_async_postwrite_unverified" },
+      data: { task: { id: "task-123" } },
+    });
+  });
+  it("holds unknown block ancestry instead of bypassing a configured guard", async () => {
+    mocks.block.mockRejectedValue(new Error("read failed"));
+    const handler = vi.fn(async () => ({ ok: true }));
+    await expect(withContextBudget("update_block", {
+      block_id: UNTRACKED, markdown: "changed",
+    }, handler)).rejects.toThrow("Unable to establish page ancestry");
+    expect(handler).not.toHaveBeenCalled();
+  });
+});
