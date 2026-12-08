@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { register } from "./registry.js";
+import { isOperationAllowed } from "./access.js";
 import type { OperationResult } from "./types.js";
 import { getClient } from "../services/notion.js";
 import { tryHandler } from "../utils/handler.js";
@@ -334,6 +335,12 @@ register({
       previous_version,
       user_caption: params.caption,
     });
+    const blockPrimitive = params.preserve_previous ? "append_blocks" : "update_block";
+    if (!isOperationAllowed(blockPrimitive)) return { ok: false, error: {
+      code: "operation_not_allowed",
+      message: "HTML block replacement requires an unavailable primitive permission.",
+      fix: `Enable ${blockPrimitive} before publishing this update.`,
+    } };
     const uploadRes = await uploadFile({
       filename: `${params.component_id.replace(/[^a-zA-Z0-9_-]/g, "_")}-v${metadata.version}.html`,
       content_type: "text/html",
@@ -391,18 +398,24 @@ register({
           block_id: updated.id ?? params.block_id,
           previous_version,
           file_upload_id: fileUploadId,
-          verified: updated.type === "embed",
+          // An immediate API response is not an independent native readback.
+          verified: false,
+          verification_required: true,
           metadata,
         },
       };
-    } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err);
+    } catch {
+      // An update exception can arrive after the provider committed. Never
+      // expose the raw exception (URLs, auth headers, account details) or
+      // advise blind reuse/reupload of the already-created file.
       return {
         ok: false,
         error: {
-          code: "html_block_update_failed",
-          message: `Uploaded new version as ${fileUploadId}, but updating embed block ${params.block_id} failed: ${reason}`,
-          fix: `Reuse file_upload_id "${fileUploadId}" cleanly without re-uploading.`,
+          code: "html_block_update_outcome_unknown",
+          message: "The HTML upload completed, but the embed update outcome is unknown.",
+          fix: "Reconcile the exact block and file upload through native Notion readback before any further mutation.",
+          send_state: "sent_outcome_unknown",
+          details: { block_id: params.block_id, file_upload_id: fileUploadId, reconciliation_required: true },
         },
       };
     }
@@ -494,6 +507,11 @@ register({
           },
         };
       }
+      if (!isOperationAllowed("update_block")) return { ok: false, error: {
+        code: "operation_not_allowed",
+        message: "HTML block reconciliation requires update_block permission.",
+        fix: "Enable update_block or use dry_run.",
+      } };
       const uploadRes = await uploadFile({
         filename: `${params.component_id}-v${metadata.version}.html`,
         content_type: "text/html",
@@ -506,16 +524,26 @@ register({
         previous_version: existing.component?.version,
         user_caption: params.caption,
       });
-      await notion.blocks.update(
-        asSdk<UpdateBlockBody>({
-          block_id: String(existing.block_id),
-          embed: {
-            type: "file_upload",
-            file_upload: { id: fileUploadId },
-            caption: [{ type: "text", text: { content: captionText } }],
-          },
-        })
-      );
+      try {
+        await notion.blocks.update(
+          asSdk<UpdateBlockBody>({
+            block_id: String(existing.block_id),
+            embed: {
+              type: "file_upload",
+              file_upload: { id: fileUploadId },
+              caption: [{ type: "text", text: { content: captionText } }],
+            },
+          })
+        );
+      } catch {
+        return { ok: false, error: {
+          code: "html_block_update_outcome_unknown",
+          message: "The HTML upload completed, but the component replacement outcome is unknown.",
+          fix: "Reconcile the target block and uploaded file before any further mutation.",
+          send_state: "sent_outcome_unknown",
+          details: { block_id: existing.block_id, file_upload_id: fileUploadId, reconciliation_required: true },
+        } };
+      }
       return {
         ok: true,
         data: {
@@ -524,7 +552,8 @@ register({
           previous_version: existing.component?.version,
           file_upload_id: fileUploadId,
           metadata,
-          verified: true,
+          verified: false,
+          verification_required: true,
         },
       };
     }
@@ -588,6 +617,11 @@ register({
         },
       };
     }
+    if (!isOperationAllowed("update_block")) return { ok: false, error: {
+      code: "operation_not_allowed",
+      message: "HTML refresh requires update_block permission.",
+      fix: "Enable update_block before refreshing this block.",
+    } };
     const uploadRes = await uploadFile({
       filename: `${params.component_id}-v${metadata.version}.html`,
       content_type: "text/html",
@@ -600,16 +634,26 @@ register({
       previous_version: prev,
       user_caption: params.caption,
     });
-    await notion.blocks.update(
-      asSdk<UpdateBlockBody>({
-        block_id: params.block_id,
-        embed: {
-          type: "file_upload",
-          file_upload: { id: fileUploadId },
-          caption: [{ type: "text", text: { content: captionText } }],
-        },
-      })
-    );
+    try {
+      await notion.blocks.update(
+        asSdk<UpdateBlockBody>({
+          block_id: params.block_id,
+          embed: {
+            type: "file_upload",
+            file_upload: { id: fileUploadId },
+            caption: [{ type: "text", text: { content: captionText } }],
+          },
+        })
+      );
+    } catch {
+      return { ok: false, error: {
+        code: "html_block_update_outcome_unknown",
+        message: "The HTML refresh upload completed, but the block update outcome is unknown.",
+        fix: "Reconcile the target block and uploaded file before attempting another refresh.",
+        send_state: "sent_outcome_unknown",
+        details: { block_id: params.block_id, file_upload_id: fileUploadId, reconciliation_required: true },
+      } };
+    }
     return {
       ok: true,
       data: {
@@ -618,7 +662,8 @@ register({
         previous_version: prev,
         file_upload_id: fileUploadId,
         metadata,
-        verified: true,
+        verified: false,
+        verification_required: true,
       },
     };
   }),

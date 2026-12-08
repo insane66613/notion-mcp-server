@@ -573,6 +573,18 @@ export async function uploadFile({
   source,
   attach_to,
 }: z.infer<typeof UploadFileParams>): Promise<OperationResult> {
+  // Nested visual/composite calls must honor the same primitive access rule
+  // as direct upload_file dispatch. A visuals grant cannot escalate it.
+  if (!isOperationAllowed("upload_file")) return { ok: false, error: {
+    code: "operation_not_allowed",
+    message: "File uploads are disabled by the configured operation policy.",
+    fix: "Enable upload_file explicitly before persisting uploaded bytes.",
+  } };
+  if (attach_to && !isOperationAllowed("append_blocks")) return { ok: false, error: {
+    code: "operation_not_allowed",
+    message: "File attachment requires append_blocks permission.",
+    fix: "Enable append_blocks or request upload without attachment.",
+  } };
   // A remote URL is not authorization to persist executable HTML in a
   // workspace. Refuse this combination before DNS, network or file upload.
   if (attach_to?.attach_as === "embed" && source.type === "url") {

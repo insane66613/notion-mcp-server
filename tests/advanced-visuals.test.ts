@@ -34,6 +34,7 @@ import { dispatch } from "../src/dispatch/index.js";
 import { resetVisualRefreshState } from "../src/operations/visual-refresh.js";
 import { bindClientAuthorization } from "../src/services/client-partition.js";
 import { VISUAL_COMPONENT_IDS } from "../src/visuals/component-registry.js";
+import { configureOperationAccess } from "../src/operations/access.js";
 
 const PAGE = "3ab5030f-c6e5-801e-b170-cd93167dd607";
 
@@ -43,6 +44,7 @@ beforeAll(async () => {
 
 beforeEach(() => {
   vi.unstubAllEnvs();
+  configureOperationAccess();
   vi.clearAllMocks();
   resetVisualRefreshState();
   activeNotionClient = notionStub;
@@ -764,5 +766,120 @@ describe("R31 complete dashboard inventory is mandatory", () => {
     expect(result).toMatchObject({ ok: false, error: { code: "duplicate_dashboard_component" } });
     expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
     expect(notionStub.blocks.children.append).not.toHaveBeenCalled();
+  });
+});
+
+
+describe("R40 primitive admission and unknown HTML outcomes", () => {
+  it("rejects duplicate reconcile component ids before any Notion call", async () => {
+    const item = { component_id: "repeated", component_type: "kpi_card" as const,
+      version: "1.0.0", props: { cards: [{ label: "Metric", value: 1 }] } };
+    const result = await dispatch("reconcile_dashboard", { manifest: {
+      dashboard_id: "repeated-test", title: "Repeat", target_page_id: PAGE,
+      visuals: [item, item], native_views: [],
+    }, dry_run: false });
+    expect(result).toMatchObject({ ok: false, error: { code: "manifest_validation_failed" } });
+    expect(notionStub.pages.retrieve).not.toHaveBeenCalled();
+    expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
+    expect(notionStub.blocks.children.append).not.toHaveBeenCalled();
+  });
+
+  it("blocks visual attachment when upload_file is forbidden", async () => {
+    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
+    vi.stubEnv("NOTION_BLOCKED_OPERATIONS", "upload_file");
+    configureOperationAccess();
+    const result = await dispatch("render_visual_component", {
+      component_type: "kpi_card", props: { cards: [{ label: "Metric", value: 1 }] },
+      attach_to_page_id: PAGE,
+    });
+    expect(result).toMatchObject({ ok: false, error: { code: "operation_not_allowed" } });
+    expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
+  });
+
+  it("blocks composite native views before a banner append", async () => {
+    vi.stubEnv("NOTION_BLOCKED_OPERATIONS", "create_view");
+    configureOperationAccess();
+    const result = await dispatch("apply_dashboard_manifest", { manifest: {
+      dashboard_id: "blocked-native", title: "Blocked", target_page_id: PAGE,
+      banner_callout: { text: "Should not append" }, visuals: [],
+      native_views: [{ id: "one", name: "View", data_source_id: PAGE,
+        type: "table", mode: "linked_database" }],
+    } });
+    expect(result).toMatchObject({ ok: false, error: { code: "operation_not_allowed" } });
+    expect(notionStub.blocks.children.append).not.toHaveBeenCalled();
+    expect(notionStub.views.create).not.toHaveBeenCalled();
+  });
+
+  it("blocks reconcile without update_block permission before upload", async () => {
+    vi.stubEnv("NOTION_BLOCKED_OPERATIONS", "update_block");
+    configureOperationAccess();
+    const result = await dispatch("reconcile_dashboard", { manifest: {
+      dashboard_id: "blocked-reconcile", title: "Blocked", target_page_id: PAGE,
+      visuals: [{ component_id: "safe", component_type: "kpi_card",
+        version: "1.0.0", props: { cards: [{ label: "Metric", value: 1 }] } }],
+      native_views: [],
+    }, dry_run: false });
+    expect(result).toMatchObject({ ok: false, error: { code: "operation_not_allowed" } });
+    expect(notionStub.pages.retrieve).not.toHaveBeenCalled();
+    expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
+  });
+
+  it("redacts provider secrets and preserves uncertainty on embed update exceptions", async () => {
+    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
+    notionStub.blocks.retrieve.mockResolvedValue({
+      id: "blk-embed-1", type: "embed", embed: {
+        caption: [{ plain_text: "[nn:id=test;v=1.0.0;sha=deadbeef1234;gen=2026-12-08T00:00:00Z]" }],
+      },
+    });
+    notionStub.blocks.update.mockRejectedValueOnce(
+      new Error("Bearer test-secret-should-not-leak https://signed.example/token=x")
+    );
+    const result = await dispatch("update_html_block", {
+      block_id: PAGE, component_id: "test", version: "1.1.0", html: "<p>Content</p>",
+    });
+    expect(result).toMatchObject({ ok: false, error: {
+      code: "html_block_update_outcome_unknown", send_state: "sent_outcome_unknown",
+      details: { block_id: PAGE, reconciliation_required: true },
+    } });
+    expect(JSON.stringify(result)).not.toContain("test-secret-should-not-leak");
+    expect(JSON.stringify(result)).not.toContain("signed.example");
+  });
+});
+describe("R40 nested HTML permission and uncertainty", () => {
+  it.each(["update_html_block", "refresh_html_block"])(
+    "blocks %s when update_block permission is disabled before upload",
+    async (operation) => {
+      vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
+      vi.stubEnv("NOTION_BLOCKED_OPERATIONS", "update_block");
+      configureOperationAccess();
+      notionStub.blocks.retrieve.mockResolvedValue({
+        id: PAGE, type: "embed", embed: {
+          caption: [{ plain_text: "[nn:id=test;v=1.0.0;sha=deadbeef1234;gen=2026-12-08T00:00:00Z]" }],
+        },
+      });
+      const result = await dispatch(operation, {
+        block_id: PAGE, component_id: "test", version: "1.1.0", html: "<p>Content</p>",
+      });
+      expect(result).toMatchObject({ ok: false, error: { code: "operation_not_allowed" } });
+      expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
+      expect(notionStub.blocks.update).not.toHaveBeenCalled();
+    }
+  );
+  it("holds and redacts lost refresh-update response after upload succeeds", async () => {
+    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
+    notionStub.blocks.retrieve.mockResolvedValue({
+      id: PAGE, type: "embed", embed: {
+        caption: [{ plain_text: "[nn:id=test;v=1.0.0;sha=deadbeef1234;gen=2026-12-08T00:00:00Z]" }],
+      },
+    });
+    notionStub.blocks.update.mockRejectedValueOnce(new Error("Bearer fake-secret-in-upstream-response"));
+    const result = await dispatch("refresh_html_block", {
+      block_id: PAGE, component_id: "test", version: "1.1.0", html: "<p>Content</p>",
+    });
+    expect(result).toMatchObject({ ok: false, error: {
+      code: "html_block_update_outcome_unknown", send_state: "sent_outcome_unknown",
+      details: { block_id: PAGE, reconciliation_required: true },
+    } });
+    expect(JSON.stringify(result)).not.toContain("fake-secret-in-upstream-response");
   });
 });

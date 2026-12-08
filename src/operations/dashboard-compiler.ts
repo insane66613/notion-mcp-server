@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { register } from "./registry.js";
+import { isOperationAllowed } from "./access.js";
 import type { OperationResult } from "./types.js";
 import { getClient } from "../services/notion.js";
 import { tryHandler } from "../utils/handler.js";
@@ -356,6 +357,19 @@ register({
       } };
     }
 
+    // A composite grant does not authorize its nested primitive writes.
+    // Evaluate the complete dependency set before the first provider mutation.
+    const required = new Set<string>();
+    if (manifest.banner_callout || manifest.tabs?.length || manifest.visuals.length || manifest.native_views.length) required.add("append_blocks");
+    if (manifest.visuals.length) required.add("upload_file");
+    if (manifest.native_views.length) required.add("create_view");
+    const denied = [...required].find((operation) => !isOperationAllowed(operation));
+    if (denied) return { ok: false, error: {
+      code: "operation_not_allowed",
+      message: "Dashboard application requires a disabled primitive operation.",
+      fix: `Enable ${denied} explicitly or use dry_run.`,
+    } };
+
     const notion = await getClient();
     const completed: Array<{ step: string; id: string; result: unknown }> = [];
     const failed: Array<{ step: string; id: string; error: string }> = [];
@@ -593,6 +607,22 @@ register({
     dry_run: true,
   },
   handler: tryHandler(async ({ manifest, dry_run }): Promise<OperationResult<unknown>> => {
+    // A reconcile write must not bypass the same manifest validation used by
+    // plan/apply. Invalid or duplicate component identities are never writes.
+    const check = validateManifestLogic(manifest);
+    if (!check.valid) return { ok: false, error: {
+      code: "manifest_validation_failed",
+      message: check.errors.join("; "),
+      fix: "Correct the manifest before dashboard reconciliation.",
+    } };
+    if (!dry_run && manifest.visuals.length) {
+      const denied = ["upload_file", "append_blocks", "update_block"].find((op) => !isOperationAllowed(op));
+      if (denied) return { ok: false, error: {
+        code: "operation_not_allowed",
+        message: "Dashboard reconciliation requires a disabled primitive operation.",
+        fix: `Enable ${denied} explicitly or use dry_run.`,
+      } };
+    }
     const inspection = await inspectPageDashboard(manifest.target_page_id);
     if (!inspection.ok) return inspection;
     const live = inspection.data;
@@ -611,6 +641,11 @@ register({
         source_ids: v.source_ids,
         stale_after_seconds: v.stale_after_seconds,
       });
+      if (!rendered.valid) return { ok: false, error: {
+        code: "rendered_html_invalid",
+        message: "Dashboard reconciliation refused an invalid visual component.",
+        fix: "Validate the component props before another attempt.",
+      } };
       const existing = existingById.get(v.component_id);
       if (existing && existing.content_sha256_prefix === rendered.metadata.content_sha256?.slice(0, 12) && existing.version === v.version && !existing.is_stale) {
         actions.push({ component_id: v.component_id, action: "unchanged", block_id: String(existing.block_id) });
