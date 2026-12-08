@@ -52,6 +52,36 @@ export type OperationName =
   | "list_file_uploads"
   | "get_file_upload"
   | "get_file_url"
+  | "apply_dashboard_manifest"
+  | "build_relation_graph"
+  | "compare_dashboard_layout"
+  | "create_callout"
+  | "create_column_layout"
+  | "create_equation"
+  | "create_html_block"
+  | "create_mermaid_diagram"
+  | "create_synced_block"
+  | "create_tab_container"
+  | "create_toggle_section"
+  | "ensure_html_block"
+  | "export_dashboard_layout"
+  | "get_html_block"
+  | "get_visual_component"
+  | "get_visual_refresh_status"
+  | "inspect_dashboard"
+  | "inspect_relations"
+  | "list_html_blocks"
+  | "list_visual_components"
+  | "plan_dashboard"
+  | "process_visual_refresh_event"
+  | "reconcile_dashboard"
+  | "refresh_html_block"
+  | "register_visual_dependency"
+  | "render_visual_component"
+  | "update_html_block"
+  | "update_tab"
+  | "validate_dashboard_manifest"
+  | "validate_html_block"
   | "get_image";
 
 export type OperationAccess = "read" | "write";
@@ -64,13 +94,15 @@ export type OperationDomain =
   | "comments"
   | "users"
   | "files"
-  | "views";
+  | "views"
+  | "visuals";
 
 export type OperationResult<T = unknown> =
   | { ok: true; data: T; warnings?: string[] }
   | { ok: false; error: OperationError };
 
 export type OperationError = {
+  details?: unknown;
   upload_state?: { phase: "create" | "send" | "complete"; outcome: "unknown" | "rejected"; file_upload_id?: string; part_number?: number };
   code: string;
   message: string;
