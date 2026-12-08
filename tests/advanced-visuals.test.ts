@@ -23,13 +23,16 @@ const notionStub = {
   },
 };
 
+let activeNotionClient = notionStub;
+
 vi.mock("../src/services/notion.js", () => ({
-  getClient: async () => notionStub,
+  getClient: async () => activeNotionClient,
 }));
 
 import { initOperations } from "../src/operations/index.js";
 import { dispatch } from "../src/dispatch/index.js";
 import { resetVisualRefreshState } from "../src/operations/visual-refresh.js";
+import { bindClientAuthorization } from "../src/services/client-partition.js";
 import { VISUAL_COMPONENT_IDS } from "../src/visuals/component-registry.js";
 
 const PAGE = "3ab5030f-c6e5-801e-b170-cd93167dd607";
@@ -42,6 +45,8 @@ beforeEach(() => {
   vi.unstubAllEnvs();
   vi.clearAllMocks();
   resetVisualRefreshState();
+  activeNotionClient = notionStub;
+  bindClientAuthorization(notionStub, "synthetic-visual-auth-A");
   notionStub.fileUploads.create.mockResolvedValue({ id: "77ceffb9-98b2-44e9-a4b3-4078eb30fd35", upload_url: "https://u" });
   notionStub.fileUploads.send.mockResolvedValue({ id: "77ceffb9-98b2-44e9-a4b3-4078eb30fd35", status: "uploaded", content_type: "text/html" });
   notionStub.blocks.children.append.mockResolvedValue({ results: [{ id: "blk-embed-1", type: "embed" }] });
@@ -586,5 +591,73 @@ describe("P1 visual component registry, dashboard compiler, relations, and visua
       verification_mode: "signed",
     });
     expect(badSig).toMatchObject({ ok: false, error: { code: "invalid_webhook_signature" } });
+  });
+});
+
+
+describe("visual refresh authorization and retention", () => {
+  const dependency = { source_id: "shared-source", component_id: "profile-A", page_id: PAGE };
+  const event = { event_id: "shared-event", event_type: "manual", source_id: "shared-source",
+    verification_mode: "manual", now_ms: 100 };
+
+  it("keeps dependencies, receipts, and coalescing isolated across credentials", async () => {
+    expect(await dispatch("register_visual_dependency", dependency)).toMatchObject({ ok: true });
+    expect(await dispatch("process_visual_refresh_event", event)).toMatchObject({
+      ok: true, data: { outcome: "marked_stale", affected_components: ["profile-A"] },
+    });
+    activeNotionClient = { ...notionStub };
+    bindClientAuthorization(activeNotionClient, "synthetic-visual-auth-B");
+    const second = await dispatch("get_visual_refresh_status", {});
+    expect(second).toMatchObject({ ok: true, data: { dependencies: [], recent_receipts: [] } });
+    expect(await dispatch("register_visual_dependency", {
+      ...dependency, component_id: "profile-B",
+    })).toMatchObject({ ok: true });
+    expect(await dispatch("process_visual_refresh_event", event)).toMatchObject({
+      ok: true, data: { outcome: "marked_stale", affected_components: ["profile-B"] },
+    });
+
+    activeNotionClient = { ...notionStub };
+    bindClientAuthorization(activeNotionClient, "synthetic-visual-auth-A");
+    expect(await dispatch("get_visual_refresh_status", {})).toMatchObject({
+      ok: true, data: {
+        dependency_count: 1,
+        dependencies: [{ component_id: "profile-A" }],
+        recent_receipts: [{ affected_components: ["profile-A"] }],
+      },
+    });
+  });
+
+  it("rejects all refresh operations when the credential is not bound", async () => {
+    activeNotionClient = { ...notionStub };
+    const unavailable = { ok: false, error: { code: "visual_refresh_scope_unavailable" } };
+    expect(await dispatch("register_visual_dependency", dependency)).toMatchObject(unavailable);
+    expect(await dispatch("process_visual_refresh_event", event)).toMatchObject(unavailable);
+    expect(await dispatch("get_visual_refresh_status", {})).toMatchObject(unavailable);
+  });
+
+  it("bounds retained receipts and does not evict existing dependencies at capacity", async () => {
+    for (let i = 0; i < 128; i++) {
+      expect((await dispatch("register_visual_dependency", {
+        ...dependency, component_id: String(i),
+      })).ok).toBe(true);
+    }
+    expect(await dispatch("register_visual_dependency", dependency)).toMatchObject({
+      ok: false, error: { code: "visual_refresh_capacity_reached" },
+    });
+    expect(await dispatch("register_visual_dependency", {
+      ...dependency, component_id: "0",
+    })).toMatchObject({ ok: true });
+    for (let i = 0; i < 257; i++) {
+      expect((await dispatch("process_visual_refresh_event", { ...event, event_id: String(i) })).ok).toBe(true);
+    }
+    expect(await dispatch("process_visual_refresh_event", { ...event, event_id: "1" })).toMatchObject({
+      ok: true, data: { outcome: "deduplicated" },
+    });
+    expect(await dispatch("process_visual_refresh_event", { ...event, event_id: "0" })).toMatchObject({
+      ok: true, data: { outcome: "coalesced" },
+    });
+    expect(await dispatch("get_visual_refresh_status", {})).toMatchObject({
+      ok: true, data: { dependency_count: 128 },
+    });
   });
 });

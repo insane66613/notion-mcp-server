@@ -3,6 +3,8 @@ import { z } from "zod";
 import { register } from "./registry.js";
 import { tryHandler } from "../utils/handler.js";
 import { notionId } from "../schema/id.js";
+import { getClient } from "../services/notion.js";
+import { clientAuthorizationPartition } from "../services/client-partition.js";
 
 export interface VisualDependencyRecord {
   dependency_id: string;
@@ -28,9 +30,74 @@ export interface RefreshReceipt {
   affected_components: string[];
 }
 
-const dependencies = new Map<string, VisualDependencyRecord>();
-const eventReceipts = new Map<string, RefreshReceipt>();
-const lastSourceEventMs = new Map<string, number>();
+const MAX_AUTHORIZATION_PARTITIONS = 32;
+const MAX_DEPENDENCIES = 128;
+const MAX_EVENT_RECEIPTS = 256;
+const MAX_IDENTIFIER_LENGTH = 256;
+
+interface VisualRefreshState {
+  dependencies: Map<string, VisualDependencyRecord>;
+  eventReceipts: Map<string, RefreshReceipt>;
+  lastSourceEventMs: Map<string, number>;
+}
+
+const partitions = new Map<string, VisualRefreshState>();
+
+function newState(): VisualRefreshState {
+  return { dependencies: new Map(), eventReceipts: new Map(), lastSourceEventMs: new Map() };
+}
+
+async function currentAuthorizationPartition(): Promise<string | undefined> {
+  // The production SDK client is bound to the effective Notion credential.
+  // An unbound client only has an object-identity symbol: deny rather than
+  // guessing or obtaining a scope from caller-provided data.
+  const key = clientAuthorizationPartition(await getClient());
+  return typeof key === "string" ? key : undefined;
+}
+
+function scopeUnavailable() {
+  return {
+    ok: false as const,
+    error: {
+      code: "visual_refresh_scope_unavailable",
+      message: "No trusted Notion credential is bound to this visual refresh operation.",
+      fix: "Use a configured Notion authorization and retry this operation.",
+    },
+  };
+}
+
+function capacityReached() {
+  return {
+    ok: false as const,
+    error: {
+      code: "visual_refresh_capacity_reached",
+      message: "The process-local visual refresh registry has reached its capacity.",
+      fix: "Reuse an existing dependency or review the service capacity with its operator.",
+    },
+  };
+}
+
+function writeState(key: string): VisualRefreshState | undefined {
+  const prior = partitions.get(key);
+  if (prior) return prior;
+  // Do not evict another authorization's dependencies to admit a new one.
+  if (partitions.size >= MAX_AUTHORIZATION_PARTITIONS) return undefined;
+  const state = newState();
+  partitions.set(key, state);
+  return state;
+}
+
+function rememberReceipt(state: VisualRefreshState, receipt: RefreshReceipt): void {
+  if (state.eventReceipts.size >= MAX_EVENT_RECEIPTS) {
+    const oldest = state.eventReceipts.keys().next().value;
+    if (oldest !== undefined) state.eventReceipts.delete(oldest);
+  }
+  state.eventReceipts.set(receipt.event_id, receipt);
+}
+
+function visualNotionId(kind?: Parameters<typeof notionId>[0]) {
+  return notionId(kind).refine((value) => value.length <= MAX_IDENTIFIER_LENGTH);
+}
 
 export function verifyWebhookSignature(
   payloadText: string,
@@ -45,9 +112,7 @@ export function verifyWebhookSignature(
 }
 
 export function resetVisualRefreshState(): void {
-  dependencies.clear();
-  eventReceipts.clear();
-  lastSourceEventMs.clear();
+  partitions.clear();
 }
 
 register({
@@ -55,13 +120,13 @@ register({
   access: "write",
   domain: "visuals",
   description:
-    "Register a process-local visual dependency for explicit refresh notifications. State and receipts are lost on restart; webhook HTTP ingress is disabled.",
+    "Register a process-local visual dependency scoped to the current Notion authorization. State is bounded and lost on restart; webhook HTTP ingress is disabled.",
   batchable: false,
   schema: z.object({
-    source_id: notionId().describe("Canonical data_source_id or page_id observed."),
-    component_id: z.string().min(1),
-    block_id: notionId("block").optional(),
-    page_id: notionId().optional(),
+    source_id: visualNotionId().describe("Canonical data_source_id or page_id observed."),
+    component_id: z.string().min(1).max(MAX_IDENTIFIER_LENGTH),
+    block_id: visualNotionId("block").optional(),
+    page_id: visualNotionId().optional(),
     coalesce_window_ms: z.number().int().min(0).max(300_000).default(5000),
   }),
   example: {
@@ -70,6 +135,15 @@ register({
     block_id: "<embed-block-id>",
   },
   handler: tryHandler(async ({ source_id, component_id, block_id, page_id, coalesce_window_ms }) => {
+    const key = await currentAuthorizationPartition();
+    if (!key) return scopeUnavailable();
+    const state = writeState(key);
+    if (!state) return capacityReached();
+    const { dependencies } = state;
+    const dependency_key = JSON.stringify([source_id, component_id]);
+    if (!dependencies.has(dependency_key) && dependencies.size >= MAX_DEPENDENCIES) {
+      return capacityReached();
+    }
     const dependency_id = `${source_id}:${component_id}`;
     const rec: VisualDependencyRecord = {
       dependency_id,
@@ -81,7 +155,7 @@ register({
       status: "fresh",
       retry_count: 0,
     };
-    dependencies.set(dependency_id, rec);
+    dependencies.set(dependency_key, rec);
     return { ok: true, data: rec };
   }),
 });
@@ -91,17 +165,17 @@ register({
   access: "write",
   domain: "visuals",
   description:
-    "Process an explicitly declared manual or service-secret-signed event, with process-local deduplication and staleness state. No durable receipt, public webhook ingress, or restart recovery is provided.",
+    "Process an explicitly declared manual or service-secret-signed event, with process-local deduplication and staleness state. Recent receipts are bounded and scoped to the current Notion authorization. No durable receipt, public webhook ingress, or restart recovery is provided.",
   batchable: false,
   schema: z.object({
-    event_id: z.string().min(1),
-    event_type: z.string().min(1),
-    source_id: notionId(),
+    event_id: z.string().min(1).max(MAX_IDENTIFIER_LENGTH),
+    event_type: z.string().min(1).max(MAX_IDENTIFIER_LENGTH),
+    source_id: visualNotionId(),
     actor_type: z.enum(["user", "bot", "system"]).default("user"),
     verification_mode: z.enum(["manual", "signed"]).describe(
       "Explicit trust mode: manual is an authorized operator assertion; signed requires a service-owned HMAC key."
     ),
-    origin_component_id: z.string().optional(),
+    origin_component_id: z.string().max(MAX_IDENTIFIER_LENGTH).optional(),
     raw_payload: z.string().min(1).max(65_536).optional(),
     signature: z.string().min(1).max(128).optional(),
     verification_secret: z.never().optional().describe("Caller-supplied verification secrets are forbidden."),
@@ -128,6 +202,8 @@ register({
     verification_mode: "manual",
   },
   handler: tryHandler(async (input) => {
+    const key = await currentAuthorizationPartition();
+    if (!key) return scopeUnavailable();
     if (input.verification_mode === "signed") {
       // Never accept a caller-selected key: that would authenticate nothing.
       const serverSecret = process.env.NOTION_VISUAL_REFRESH_HMAC_SECRET;
@@ -180,6 +256,9 @@ register({
       }
     }
 
+    const state = writeState(key);
+    if (!state) return capacityReached();
+    const { dependencies, eventReceipts, lastSourceEventMs } = state;
     const prior = eventReceipts.get(input.event_id);
     if (prior) {
       if (prior.source_id !== input.source_id ||
@@ -208,7 +287,7 @@ register({
         outcome: "ignored_bot_loop",
         affected_components: [],
       };
-      eventReceipts.set(input.event_id, receipt);
+      rememberReceipt(state, receipt);
       return { ok: true, data: receipt };
     }
 
@@ -222,7 +301,7 @@ register({
         outcome: "no_dependents",
         affected_components: [],
       };
-      eventReceipts.set(input.event_id, receipt);
+      rememberReceipt(state, receipt);
       return { ok: true, data: receipt };
     }
 
@@ -239,7 +318,7 @@ register({
         outcome: "coalesced",
         affected_components: matched.map((m) => m.component_id),
       };
-      eventReceipts.set(input.event_id, receipt);
+      rememberReceipt(state, receipt);
       return { ok: true, data: receipt };
     }
 
@@ -257,7 +336,7 @@ register({
       outcome: "marked_stale",
       affected_components: matched.map((m) => m.component_id),
     };
-    eventReceipts.set(input.event_id, receipt);
+    rememberReceipt(state, receipt);
     return { ok: true, data: receipt };
   }),
 });
@@ -266,18 +345,22 @@ register({
   name: "get_visual_refresh_status",
   access: "read",
   domain: "visuals",
-  description: "Return process-local visual dependencies and recent non-durable event receipts; all state is lost on process restart and webhook ingress remains disabled.",
+  description: "Return visual dependencies and recent non-durable event receipts for the current Notion authorization only; all state is lost on restart and webhook ingress remains disabled.",
   batchable: false,
   schema: z.object({
-    source_id: notionId().optional(),
-    component_id: z.string().optional(),
+    source_id: visualNotionId().optional(),
+    component_id: z.string().max(MAX_IDENTIFIER_LENGTH).optional(),
   }),
   example: {},
   handler: tryHandler(async ({ source_id, component_id }) => {
-    const deps = [...dependencies.values()].filter(
+    const key = await currentAuthorizationPartition();
+    if (!key) return scopeUnavailable();
+    // Read-only status must not allocate a partition for an unused credential.
+    const state = partitions.get(key);
+    const deps = [...(state?.dependencies.values() ?? [])].filter(
       (d) => (!source_id || d.source_id === source_id) && (!component_id || d.component_id === component_id)
     );
-    const receipts = [...eventReceipts.values()].filter(
+    const receipts = [...(state?.eventReceipts.values() ?? [])].filter(
       (r) => !source_id || r.source_id === source_id
     );
     return {
