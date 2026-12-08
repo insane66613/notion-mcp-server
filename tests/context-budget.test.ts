@@ -124,6 +124,30 @@ describe("context budget admission", () => {
     expect(contextBudgetDecision("short", "update_block", { data: mention },
       1000, "").reason?.code).toBe("context_structured_update_hold");
   });
+  it("holds update_block when the original native block text was not resolved", () => {
+    expect(contextBudgetDecision("short", "update_block",
+      { markdown: "replacement" }, 100).reason?.code)
+      .toBe("context_block_snapshot_unavailable");
+  });
+  it.each([
+    ["linked rich text", { type: "paragraph", paragraph: {
+      rich_text: [{ type: "text", text: { content: "new", link: { url: "https://example.com" } } }],
+    } }],
+    ["annotated rich text", { type: "paragraph", paragraph: {
+      rich_text: [{ type: "text", text: { content: "new" }, annotations: { bold: true } }],
+    } }],
+    ["mixed text and mention", { type: "paragraph", paragraph: {
+      rich_text: [
+        { type: "text", text: { content: "new" } },
+        { type: "mention", mention: { type: "page", page: { id: ID } } },
+      ],
+    } }],
+    ["metadata-only", { type: "to_do", to_do: { checked: true } }],
+    ["malformed rich element", { type: "paragraph", paragraph: { rich_text: [null] } }],
+  ])("holds unmeasurable %s", (_label, data) => {
+    expect(contextBudgetDecision("old", "update_block",
+      { data }, 1000, "old").reason?.code).toBe("context_structured_update_hold");
+  });
   it("still permits a measurable plain-rich-text replacement", () => {
     const plain = { type: "paragraph", paragraph: {
       rich_text: [{ type: "text", text: { content: "ok" } }],

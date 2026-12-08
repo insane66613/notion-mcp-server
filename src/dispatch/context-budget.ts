@@ -40,7 +40,7 @@ export function readContextBudgets(raw = process.env.NOTION_CONTEXT_PAGE_BUDGETS
 /** A second idempotency key cannot bypass duplicate receipt-ID/content checks. */
 export function contextBudgetDecision(
   current: string, operation: string, payload: Dict, limit: number,
-  originalText = ""
+  originalText?: string
 ): { projected: number; reason?: BudgetError } {
   const markdown = payload.markdown;
   let next = current;
@@ -94,6 +94,11 @@ export function contextBudgetDecision(
         "The proposed page update cannot be measured.", "Use a bounded Markdown update.") };
     }
   } else if (operation === "update_block") {
+    if (typeof originalText !== "string") {
+      return { projected: chars(current), reason: error("context_block_snapshot_unavailable",
+        "The target block has no verified current rich-text snapshot.",
+        "Reconcile the native block type and source text before this update.") };
+    }
     const data = record(payload.data);
     const value = typeof markdown === "string" ? markdown :
       data?.[(data?.type as string) || "paragraph"];
