@@ -158,8 +158,9 @@ function lookup(code: string): ErrorEntry {
 
 export function toErrorEnvelope(error: unknown): OperationError {
   if (error instanceof Error && error.name === "StormContainmentError") {
-    const storm = error as Error & { code: string; fix: string; path?: string };
+    const storm = error as Error & { code: string; fix: string; path?: string; send_state?: "not_sent" | "sent_outcome_unknown" | "response_received" };
     return { code: storm.code, message: storm.message, fix: storm.fix, retryable: false,
+      ...(storm.send_state ? { send_state: storm.send_state } : {}),
       ...(storm.path ? { path: [storm.path] } : {}) };
   }
   if (error instanceof APIResponseError) {
@@ -170,6 +171,9 @@ export function toErrorEnvelope(error: unknown): OperationError {
     const retryAfter = rateLimited ? new Headers(error.headers as HeadersInit | undefined).get("retry-after") : null;
     return {
       code: error.code,
+      ...(protectedMode && Number.isInteger(error.status) ? {
+        send_state: "response_received" as const, http_status: error.status,
+      } : {}),
       ...(rateLimited || (protectedMode && String(error.code) === NotionErrorCode.ValidationError) ? { retryable: false } : {}),
       message: entry.message + (error.message && error.message !== entry.message ? ` (${error.message})` : ""),
       ...(entry.fix ? { fix: entry.fix } : {}),
@@ -200,6 +204,7 @@ export function partlyAppliedError(error: OperationError): OperationError {
   const fix = "Read the target back to see what was saved, then repeat only the part that is missing: running the whole call again can apply the saved part twice.";
   return {
     ...error,
+    partly_applied: true,
     message: `${error.message} Part of this call was already applied in Notion before it failed.`,
     fix: error.fix ? `${fix} ${error.fix}` : fix,
   };

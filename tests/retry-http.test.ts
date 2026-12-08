@@ -316,6 +316,22 @@ describe("dispatch over the real SDK — retries", () => {
       expect(http.methods).toEqual(["DELETE", "DELETE"]);
     });
 
+    it("protected write does not retry a 429 or ignore Retry-After", async () => {
+      vi.stubEnv("NOTION_MCP_IDEMPOTENCY_STATE_PATH", "synthetic-test-protected-mode");
+      try {
+        const http = script(notionError(429, "rate_limited", {
+          headers: { "retry-after": "15" },
+        }), ok());
+        const res = (await dispatch("delete_block", { block_id: BLOCK })) as OperationResult;
+        expect(res).toMatchObject({ ok: false, error: {
+          code: "rate_limited", retryable: false, retry_after: "15",
+        } });
+        expect(http.methods).toEqual(["DELETE"]);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it.each([
       [500, "internal_server_error"],
       [503, "service_unavailable"],

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import { getOperation } from "../operations/registry.js";
 import type {
@@ -12,7 +13,7 @@ import {
   attachIdempotencyReceipt, beginIdempotentRequest, completeIdempotentRequest,
   ephemeralIndeterminateReceipt, isIdempotencyInfrastructureError, markDownstreamAttempt,
 } from "./protected-idempotency.js";
-import { admissionError, withItem, withRequest } from "./protected-storm.js";
+import { admissionError, requestBudgetExhausted, withCompensationBudget, withItem, withRequest } from "./protected-storm.js";
 import { protectedRuntimeEnabled } from "./protected-runtime.js";
 import { mapWithConcurrency } from "./concurrency.js";
 import { withCallContext } from "../services/call-context.js";
@@ -382,6 +383,7 @@ async function runProtectedBatch(
     } };
   }
   let context: DurableContext | undefined;
+  let partialBatch: BatchResult | undefined;
   try {
     const admission = await beginIdempotentRequest(def.name, payload, key);
     if (admission.action === "deduplicated") {
@@ -392,15 +394,26 @@ async function runProtectedBatch(
     }
     context = admission.context;
     const { result } = await runItems(def, payload, atomic, context);
+    partialBatch = result;
+    // An infrastructure failure during compensation means the durable ledger
+    // cannot certify completion. Return the observed item outcomes, but keep
+    // the key pending so that a retry is blocked until native reconciliation.
+    if (result.fatal_error) {
+      return attachIdempotencyReceipt({ ...result, ok: false,
+        error: { code: "idempotency_indeterminate",
+          message: "Rollback durability failed; consult rollback_outcomes and manual_resume before any further write.",
+          fix: "Verify every unresolved target in Notion. Never replay this key automatically." } },
+        ephemeralIndeterminateReceipt(def.name, payload, result.fatal_error.code, context));
+    }
     const receipt = await completeIdempotentRequest(context, result);
     return attachIdempotencyReceipt(result, receipt);
   } catch (error) {
     const reason = error && typeof error === "object" && "code" in error
       ? String(error.code) : "idempotency_infrastructure_error";
-    return attachIdempotencyReceipt({ ok: false, error: {
+    return attachIdempotencyReceipt({ ...(partialBatch ?? {}), ok: false, error: {
       code: "idempotency_indeterminate",
       message: "The durable idempotency outcome could not be verified. Automatic replay is blocked.",
-      fix: "Reconcile authoritative Notion state before submitting any further mutation.",
+      fix: "Reconcile authoritative Notion state, including any recorded rollback outcomes, before any further mutation.",
     } }, ephemeralIndeterminateReceipt(def.name, payload, reason, context ?? {}));
   }
 }
@@ -417,13 +430,28 @@ async function runItems(
   // already started in-flight requests, so later items execute when they
   // shouldn't. Force concurrency=1 to make the abort barrier reliable.
   const requested = payload.concurrency ?? DEFAULT_CONCURRENCY;
-  const concurrency = atomic || durable ? 1 : Math.max(1, Math.min(requested, MAX_CONCURRENCY));
+  // Protected writes stay serial, including unkeyed calls: once budget is exhausted,
+  // no later mutation may start while the caller reconciles earlier outcomes.
+  const concurrency = atomic || durable || (protectedRuntimeEnabled() && def.access === "write")
+    ? 1 : Math.max(1, Math.min(requested, MAX_CONCURRENCY));
   const items = payload.items;
   const createdForRollback: { item: BatchItemResult }[] = [];
 
   let aborted = false;
   let ran = false;
+  let budgetStopped = false;
   const results = await mapWithConcurrency(items, concurrency, async (item, index) => {
+    if (budgetStopped || (protectedRuntimeEnabled() && requestBudgetExhausted())) {
+      budgetStopped = true;
+      return {
+        index, ok: false as const,
+        error: {
+          code: "not_started_budget",
+          message: "Item was not started because the request budget was exhausted.",
+          fix: "Use manual_resume.not_started_indices with a NEW stable key. Reconcile any uncertain earlier item first.",
+        },
+      };
+    }
     if (aborted) {
       return {
         index,
@@ -469,6 +497,8 @@ async function runItems(
         ok: false,
         error: result.error,
       };
+      if (result.error.code === "request_budget_exceeded" ||
+          (protectedRuntimeEnabled() && requestBudgetExhausted())) budgetStopped = true;
       if (atomic) aborted = true;
       return failure;
     } catch (error) {
@@ -478,6 +508,8 @@ async function runItems(
         ok: false,
         error: toErrorEnvelope(error),
       };
+      if (failure.error.code === "request_budget_exceeded" ||
+          (protectedRuntimeEnabled() && requestBudgetExhausted())) budgetStopped = true;
       if (atomic) aborted = true;
       return failure;
     }
@@ -485,29 +517,98 @@ async function runItems(
 
   const succeeded = results.filter((r) => r.ok).length;
   const failed = results.length - succeeded;
+  const notStarted = results.filter((r) => !r.ok && r.error.code === "not_started_budget")
+    .map((r) => r.index);
+  const preSend = results.filter((r) => !r.ok &&
+    r.error.send_state === "not_sent" && !r.error.partly_applied).map((r) => r.index);
+  const uncertain = results.filter((r) => !r.ok &&
+    (r.error.partly_applied || r.error.send_state === "sent_outcome_unknown" ||
+     (r.error.code === "request_budget_exceeded" && r.error.send_state !== "not_sent")))
+    .map((r) => r.index);
 
   let rolledBack: number | undefined;
+  let rollbackOutcomes: NonNullable<BatchResult["rollback_outcomes"]> | undefined;
+  let fatalCompensation: BatchResult["fatal_error"] | undefined;
+  let rollbackRequest: BatchResult["rollback_request"] | undefined;
   if (atomic && failed > 0 && def.rollback && createdForRollback.length > 0) {
     rolledBack = 0;
-    for (const { item } of createdForRollback) {
-      if (!item.ok) continue;
-      try {
-        if (durable) await markDownstreamAttempt(durable);
-        await def.rollback(item.data);
-        rolledBack++;
-      } catch (error) {
-        if (durable && isIdempotencyInfrastructureError(error)) throw error;
-        // best-effort: swallow rollback errors so we still return the original failure
+    // The original budget may already be exhausted. Compensation gets one
+    // separate, shared, hard-bounded request allowance, never one per item.
+    const compensation = await withCompensationBudget(async () => {
+      const outcomes: NonNullable<BatchResult["rollback_outcomes"]> = [];
+      let infrastructureStopped = false;
+      for (const { item } of [...createdForRollback].reverse()) {
+        if (!item.ok) continue;
+        if (infrastructureStopped) {
+          outcomes.push({ index: item.index, state: "not_started_infrastructure" });
+          continue;
+        }
+        if (protectedRuntimeEnabled() && requestBudgetExhausted()) {
+          outcomes.push({ index: item.index, state: "not_started_budget" });
+          continue;
+        }
+        try {
+          if (durable) await markDownstreamAttempt(durable);
+          await withItem(item.index, () => def.rollback!(item.data));
+          rolledBack = (rolledBack ?? 0) + 1;
+          outcomes.push({ index: item.index, state: "rolled_back" });
+        } catch (error) {
+          if (durable && isIdempotencyInfrastructureError(error)) {
+            // Do not discard prior rollback receipts by propagating through
+            // the compensation callback. Still stop immediately, and never
+            // call completeIdempotentRequest for this pending key.
+            fatalCompensation = { code: "idempotency_infrastructure_error",
+              message: "The durable rollback ledger failed; completed compensation cannot be certified.",
+              fix: "Reconcile all forward successes not confirmed rolled back; do not retry this key." };
+            outcomes.push({ index: item.index, state: "outcome_unknown",
+              error: fatalCompensation });
+            infrastructureStopped = true;
+            continue;
+          }
+          const failure = toErrorEnvelope(error);
+          const confirmedRejected = failure.send_state === "not_sent" ||
+            (failure.send_state === "response_received" &&
+             failure.http_status !== undefined &&
+             (failure.http_status < 500 || failure.http_status === 529));
+          outcomes.push({ index: item.index,
+            state: confirmedRejected && !failure.partly_applied ? "failed" : "outcome_unknown",
+            error: failure });
+        }
       }
-    }
+      return outcomes;
+    });
+    rollbackOutcomes = compensation.result;
+    rollbackRequest = compensation.request;
   }
 
+  // An uncertain or unfinished rollback leaves the prior forward-successful
+  // mutation potentially applied. The main resumption manifest must include it.
+  const reconcileIndices = [...new Set([
+    ...uncertain,
+    ...(rollbackOutcomes ?? []).filter((r) => r.state !== "rolled_back").map((r) => r.index),
+  ])].sort((a, b) => a - b);
   const envelopeUnknown = Object.keys(payload).filter((k) => !BATCH_ENVELOPE_KEYS.has(k));
   const batchResult: BatchResult = {
     ok: failed === 0,
     summary: { total: results.length, succeeded, failed },
     results,
+    ...(notStarted.length || reconcileIndices.length || preSend.length ? {
+      manual_resume: {
+        automatic_replay: false as const,
+        not_started_indices: notStarted,
+        // Item digests allow a caller to identify the exact original items without
+        // returning their potentially sensitive payloads a second time.
+        not_started_sha256: notStarted.map((index) => createHash("sha256")
+          .update(JSON.stringify(items[index])).digest("hex")),
+        reconcile_before_resume_indices: reconcileIndices,
+        pre_send_failed_indices: preSend,
+        instruction: "Do not replay the original batch. Reconcile uncertain outcomes and any prior partial writes; retry only confirmed absent effects with a new idempotency_key.",
+      },
+    } : {}),
     ...(rolledBack !== undefined ? { rolled_back: rolledBack } : {}),
+    ...(rollbackOutcomes ? { rollback_outcomes: rollbackOutcomes,
+      rollback_request: rollbackRequest ?? null } : {}),
+    ...(fatalCompensation ? { fatal_error: fatalCompensation } : {}),
     ...(envelopeUnknown.length
       ? {
           warnings: [

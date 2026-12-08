@@ -78,6 +78,9 @@ export type OperationError = {
   fix?: string;
   retryable?: boolean;
   retry_after?: string;
+  send_state?: "not_sent" | "sent_outcome_unknown" | "response_received";
+  http_status?: number;
+  partly_applied?: boolean;
 };
 
 export type BatchItemResult<T = unknown> =
@@ -95,6 +98,22 @@ export type BatchResult<T = unknown> = {
   summary: { total: number; succeeded: number; failed: number };
   results: BatchItemResult<T>[];
   rolled_back?: number;
+  /** Infrastructure rollback errors invalidate durable acceptance; all item outcomes remain visible. */
+  fatal_error?: OperationError;
+  /** Present only when a protected batch could not certify durable completion. */
+  error?: OperationError;
+  /** Per-item best-effort compensation, with a separate bounded rollback request budget. */
+  rollback_outcomes?: Array<{ index: number; state: "rolled_back" | "not_started_budget" | "not_started_infrastructure" | "failed" | "outcome_unknown"; error?: OperationError }>;
+  rollback_request?: { id: string; api_attempts: number; api_requests_reserved: number; api_request_limit: number; elapsed_ms: number; timeout_ms: number; budget_exhausted: boolean } | null;
+  /** Only present when a protected budget stopped a batch. Never an automatic write replay. */
+  manual_resume?: {
+    automatic_replay: false;
+    not_started_indices: number[];
+    not_started_sha256: string[];
+    reconcile_before_resume_indices: number[];
+    pre_send_failed_indices?: number[];
+    instruction: string;
+  };
   /** Additive metadata for a keyed batch; omitted for unkeyed batches. */
   idempotency_receipt?: IdempotencyReceipt;
   /** Non-fatal notes about the envelope, e.g. an unknown top-level field that was ignored. */
