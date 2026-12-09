@@ -18,6 +18,7 @@ import { admissionError, requestBudgetExhausted, requestBudgetForecast, withComp
 import { protectedRuntimeEnabled } from "./protected-runtime.js";
 import { mapWithConcurrency } from "./concurrency.js";
 import { withCallContext } from "../services/call-context.js";
+import { withPinnedNotionCredential } from "../services/notion.js";
 import { withContextBudget } from "./context-budget.js";
 import { buildValidationError } from "../utils/learning-error.js";
 import { partlyAppliedError, toErrorEnvelope } from "../utils/error.js";
@@ -329,7 +330,9 @@ async function runBatch(
     } };
   }
   if (protectedRuntimeEnabled() && payload.idempotency_key !== undefined) {
-    return runProtectedBatch(def, payload, atomic);
+    return def.name === "ensure_dashboard_widget"
+      ? withPinnedNotionCredential(() => runProtectedBatch(def, payload, atomic))
+      : runProtectedBatch(def, payload, atomic);
   }
 
   const rawIdempotencyKey = payload.idempotency_key as unknown;

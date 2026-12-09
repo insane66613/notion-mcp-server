@@ -3,9 +3,11 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-const native = vi.hoisted(() => ({ retrieve: vi.fn(), token: vi.fn() }));
+const native = vi.hoisted(() => ({ retrieve: vi.fn(), token: vi.fn(), boundTokens: [] as string[], signal: null as AbortSignal | null }));
 vi.mock("../src/services/notion.js", () => ({
-  getClient: async () => ({ views: { retrieve: native.retrieve } }),
+  getClientForToken: (token: string) => { native.boundTokens.push(token); return { views: { retrieve: native.retrieve } }; },
+  currentPinnedNotionToken: () => native.token(),
+  withNativeProofSignal: (signal: AbortSignal, action: () => Promise<unknown>) => { native.signal = signal; return action(); },
 }));
 vi.mock("../src/services/auth.js", () => ({
   authProvider: { getToken: native.token },
@@ -45,6 +47,8 @@ beforeEach(async () => {
   vi.stubEnv("NOTION_MCP_IDEMPOTENCY_TTL_MS", "1");
   native.retrieve.mockReset().mockImplementation(async () => nativeView());
   native.token.mockReset().mockResolvedValue("opaque-matching-profile-token");
+  native.boundTokens.length = 0;
+  native.signal = null;
 });
 afterEach(async () => {
   vi.unstubAllEnvs();
@@ -148,4 +152,67 @@ describe("native posthistory Dashboard view admission", () => {
     expect(state.entries[ORIGINAL]).toBeDefined();
     expect(state.entries.unrelated).toBeDefined();
   });
+});
+
+it("does not admit a perfectly matching but unauthorized second dashboard", async () => {
+  const unrelated = randomUUID();
+  let reads = 0;
+  const admitted = await nativePosthistoryViewAdmission(
+    originalLedger(), "ensure_dashboard_widget", payload(unrelated), async () => {
+      reads += 1;
+      return { ...nativeView(), id: unrelated };
+    });
+  expect(admitted).toBe(false);
+  expect(reads).toBe(0);
+});
+
+it("rejects A-to-B-to-A auth rotation and proves both reads use one bound token", async () => {
+  native.token.mockReset()
+    .mockResolvedValueOnce("profile-A").mockResolvedValueOnce("profile-B")
+    .mockResolvedValueOnce("profile-A");
+  const decision = await beginIdempotentRequest("ensure_dashboard_widget",
+    payload(), "a-b-a-credential-flap");
+  expect(decision.action).toBe("rejected");
+  expect(native.boundTokens).toEqual(["profile-A"]);
+  expect(native.retrieve).toHaveBeenCalledTimes(2);
+  expect(native.token).toHaveBeenCalledTimes(2);
+});
+
+it("aborts an unresolved native read by the admission deadline without starting a second", async () => {
+  let aborted = false;
+  native.retrieve.mockImplementation(() => new Promise((_resolve, reject) => {
+    native.signal?.addEventListener("abort", () => {
+      aborted = true;
+      reject(new Error("native request canceled"));
+    }, { once: true });
+  }));
+  const began = Date.now();
+  const decision = await beginIdempotentRequest("ensure_dashboard_widget",
+    payload(), "unresolved-read-deadline");
+  expect(decision.action).toBe("rejected");
+  expect(Date.now() - began).toBeLessThan(8500);
+  expect(aborted).toBe(true);
+  expect(native.retrieve).toHaveBeenCalledTimes(1);
+  const ledger = JSON.parse(await readFile(path, "utf8"));
+  expect(ledger.entries[ORIGINAL]).toBeDefined();
+  expect(Object.keys(ledger.target_claims)).toHaveLength(0);
+}, 10_000);
+
+it("fails closed on malformed historical target records before pruning", async () => {
+  const cases = [
+    { downstream_write_attempted: "true" },
+    { state: "unknown" },
+    { updated_at: "unparseable" },
+    { operation_result_ok: undefined },
+    { target_claim_scopes: "corrupt" },
+  ];
+  for (const patch of cases) {
+    const ledger: any = originalLedger();
+    ledger.entries[ORIGINAL] = { ...older(), ...patch };
+    await writeFile(path, JSON.stringify(ledger));
+    await expect(beginIdempotentRequest("ensure_dashboard_widget",
+      payload(), "history-corruption-test")).rejects.toMatchObject({
+      code: "idempotency_state_corrupt",
+    });
+  }
 });

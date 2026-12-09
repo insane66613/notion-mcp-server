@@ -213,6 +213,9 @@ function targetedMutationScopes(operation, payload) {
     return [...found].sort();
 }
 
+// The single approved QA target is pinned in reviewed source. Broadening this
+// exception requires a separately reviewed and released exact target decision.
+const AUTHORIZED_POSTLEGACY_QA_VIEW = "431e8db4692681d2a2d5000c9fe2091a";
 // The service itself authenticates two native provider reads inside the
 // incumbent lock. No caller-supplied witness, ledger migration, or new lease.
 function unattributedTargetHistory(ledger) {
@@ -233,7 +236,7 @@ function nativeViewMatches(record, view, newerThan) {
 }
 export async function nativePosthistoryViewAdmission(ledger, operation, payload, retrieve, history = unattributedTargetHistory(ledger)) {
     if (operation !== "ensure_dashboard_widget" || !history.length ||
-        history.some(([, e]) => e.state !== "completed" ||
+        !validProtectedHistory(ledger.entries) || history.some(([, e]) => e.state !== "completed" ||
             typeof e.operation_result_ok !== "boolean" ||
             !Number.isFinite(Date.parse(e.updated_at)))) return false;
     const newest = Math.max(...history.map(([, e]) => Date.parse(e.updated_at)));
@@ -242,7 +245,7 @@ export async function nativePosthistoryViewAdmission(ledger, operation, payload,
     const views = new Set();
     for (const item of items) {
         const view = normalizedTargetId(item?.view_id, "view");
-        if (!view || !/^[a-f0-9]{32}$/.test(view)) return false;
+        if (!view || view !== AUTHORIZED_POSTLEGACY_QA_VIEW.replace(/-/g, "")) return false;
         views.add(view);
     }
     // One target view per admission prevents unbounded network time under
@@ -263,29 +266,40 @@ export async function nativePosthistoryViewAdmission(ledger, operation, payload,
 }
 async function nativeReadNewView(ledger, operation, payload, history) {
     if (operation !== "ensure_dashboard_widget") return false;
+    // One deadline covers import, provider selection, both GETs, and the
+    // final account check. Abort flows through SDK pacing and the HTTP fetch.
+    const controller = new AbortController();
+    let timer;
+    let abortListener;
+    const timedOut = new Promise((resolveTimeout) => {
+        abortListener = () => resolveTimeout(false);
+        controller.signal.addEventListener("abort", abortListener, { once: true });
+    });
+    timer = setTimeout(() => controller.abort(new Error("native_proof_deadline")), 7000);
     try {
-        const [{ getClient }, { authProvider }] = await Promise.all([
+        const [{ getClientForToken, withNativeProofSignal, currentPinnedNotionToken }, { authProvider }] = await Promise.all([
             import("../services/notion.js"), import("../services/auth.js"),
         ]);
-        const token = await authProvider.getToken();
-        const client = await getClient();
-        const boundedRead = async (id) => {
-            let timer;
-            try {
-                return await Promise.race([
-                    client.views.retrieve({ view_id: id }),
-                    new Promise((_, reject) => {
-                        timer = setTimeout(() => reject(new Error("native_view_read_timeout")), 6000);
-                    }),
-                ]);
-            } finally {
-                if (timer) clearTimeout(timer);
-            }
-        };
-        const proof = await nativePosthistoryViewAdmission(ledger, operation, payload,
-            boundedRead, history);
-        return proof && token === await authProvider.getToken();
+        if (controller.signal.aborted) return false;
+        const work = withNativeProofSignal(controller.signal, async () => {
+            const token = await currentPinnedNotionToken();
+            if (controller.signal.aborted) return false;
+            // getClientForToken is synchronous and binds both reads to the
+            // original credential. The old getClient() re-read a second token.
+            const client = getClientForToken(token);
+            const proof = await nativePosthistoryViewAdmission(ledger, operation, payload,
+                (id) => client.views.retrieve({ view_id: id }), history);
+            if (!proof || controller.signal.aborted) return false;
+            const confirmed = await authProvider.getToken();
+            return !controller.signal.aborted && confirmed === token;
+        });
+        return await Promise.race([work, timedOut]);
     } catch { return false; }
+    finally {
+        controller.abort(new Error("native_proof_complete"));
+        if (timer) clearTimeout(timer);
+        if (abortListener) controller.signal.removeEventListener("abort", abortListener);
+    }
 }
 
 function newLedger() {
@@ -299,6 +313,28 @@ function newLedger() {
     };
 }
 
+// Legacy target history is a safety barrier, not disposable cache. Reject
+// malformed candidate entries BEFORE pruning or scope admission.
+function validProtectedHistory(entries) {
+    for (const [key, entry] of Object.entries(entries)) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
+        const candidate = TARGETED_OPERATIONS.has(entry.operation) ||
+            (entry.downstream_write_attempted === true &&
+                (typeof entry.operation !== "string" || !entry.operation));
+        if (!candidate) continue;
+        if (!/^[a-f0-9]{64}$/i.test(key) ||
+            typeof entry.operation !== "string" ||
+            typeof entry.downstream_write_attempted !== "boolean" ||
+            !["completed", "pending", "indeterminate", "failed"].includes(entry.state) ||
+            !Number.isFinite(Date.parse(entry.updated_at)) ||
+            (entry.state === "completed" && typeof entry.operation_result_ok !== "boolean") ||
+            (entry.target_claim_scopes !== undefined &&
+                (!Array.isArray(entry.target_claim_scopes) ||
+                 !entry.target_claim_scopes.every((s) => /^sha256:[a-f0-9]{64}$/.test(s))))) return false;
+    }
+    return true;
+}
+
 function validateLedger(value) {
     return Boolean(
         value &&
@@ -309,6 +345,7 @@ function validateLedger(value) {
         value.entries &&
         typeof value.entries === "object" &&
         !Array.isArray(value.entries) &&
+        validProtectedHistory(value.entries) &&
         (value.target_claims === undefined ||
             (value.target_claims && typeof value.target_claims === "object" &&
              !Array.isArray(value.target_claims) &&

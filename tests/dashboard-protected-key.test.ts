@@ -14,7 +14,10 @@ const stub = {
   pages: { retrieve: vi.fn() },
 };
 let activeClient = { ...stub };
-vi.mock("../src/services/notion.js", () => ({ getClient: async () => activeClient }));
+vi.mock("../src/services/notion.js", () => ({
+  getClient: async () => activeClient,
+  withPinnedNotionCredential: async (action: () => Promise<unknown>) => action(),
+}));
 
 const request = {
   view_id: "b0a9162d-c4f7-4e9d-b539-83622b732c0c",
