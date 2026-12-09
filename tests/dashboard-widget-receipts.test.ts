@@ -61,12 +61,13 @@ describe("durable dashboard widget receipts", () => {
       w.once("message", message); w.once("error", error); w.once("exit", exit);
     });
   }
-  function worker(w: string, action: "admit" | "started" | "ack" | "unsupported") {
+  function worker(w: string, action: "admit" | "started" | "ack" | "unsupported",
+    selectedKey: typeof key = key) {
     const child = fork(fileURLToPath(new URL("./dashboard-widget-receipts.worker.ts", import.meta.url)),
       [], { execArgv: action === "unsupported" ? ["--no-experimental-sqlite"] : [], stdio: ["ignore", "ignore", "inherit", "ipc"] });
     const exited = new Promise<number | null>(resolve => child.once("exit", resolve));
     const ready = next(child);
-    child.send({ databasePath, scope, key, fp, owner: w, providerId, action });
+    child.send({ databasePath, scope, key: selectedKey, fp, owner: w, providerId, action });
     return { child, ready, exited };
   }
   it("serializes truly concurrent same-key admission in independent Node processes", async () => {
@@ -77,6 +78,19 @@ describe("durable dashboard widget receipts", () => {
       const results = workers.map(w => next(w.child));
       workers.forEach(w => w.child.send("go"));
       expect((await Promise.all(results)).sort()).toEqual(["hold", "prepared"]);
+      expect(await Promise.all(workers.map(w => w.exited))).toEqual([0, 0]);
+    } finally { workers.forEach(w => { if (w.child.exitCode === null) w.child.kill(); }); }
+  }, 15000);
+
+  it("fences distinct widget names across independent Node processes", async () => {
+    connect(true);
+    const otherKey = { ...key, widgetName: "Second capacity slot" };
+    const workers = [worker(owner, "admit", key), worker(otherOwner, "admit", otherKey)];
+    try {
+      expect(await Promise.all(workers.map(w => w.ready))).toEqual(["ready", "ready"]);
+      const responses = workers.map(w => next(w.child));
+      workers.forEach(w => w.child.send("go"));
+      expect((await Promise.all(responses)).sort()).toEqual(["hold", "prepared"]);
       expect(await Promise.all(workers.map(w => w.exited))).toEqual([0, 0]);
     } finally { workers.forEach(w => { if (w.child.exitCode === null) w.child.kill(); }); }
   }, 15000);
@@ -103,6 +117,42 @@ describe("durable dashboard widget receipts", () => {
     } finally { if (w.child.exitCode === null) w.child.kill(); }
   }, 15000);
 
+  it("blocks a new widget name until provider readback fully verifies the first", () => {
+    const a = connect(true), b = connect();
+    const nextKey = { ...key, widgetName: "Second capacity slot" };
+    const held = prepared(a.admit(scope, key, fp, owner));
+    expect(b.admit(scope, nextKey, otherFp, otherOwner))
+      .toMatchObject({ kind: "hold", receipt: { state: "PREPARED" } });
+    expect(a.markCallStarted(scope, key, fp, held)).toMatchObject({ kind: "call_allowed" });
+    expect(b.admit(scope, nextKey, otherFp, otherOwner))
+      .toMatchObject({ kind: "hold", receipt: { state: "CALL_STARTED" } });
+    expect(a.recordProviderSuccess(scope, key, fp, held, providerId))
+      .toMatchObject({ kind: "updated", receipt: { state: "PROVIDER_ACK" } });
+    expect(b.admit(scope, nextKey, otherFp, otherOwner))
+      .toMatchObject({ kind: "hold", receipt: { state: "CALL_STARTED" } });
+    expect(a.markVerified(scope, key, fp, held))
+      .toMatchObject({ kind: "updated", receipt: { state: "VERIFIED" } });
+    const next = prepared(b.admit(scope, nextKey, otherFp, otherOwner));
+    expect(next.epoch).toBe(held.epoch + 1);
+    expect(a.admit(scope, key, fp, owner)).toMatchObject({ kind: "verified" });
+    expect(a.markCallStarted(scope, nextKey, otherFp, next)).toMatchObject({ kind: "call_allowed" });
+  });
+
+  it("keeps every other Dashboard name blocked after unknown provider outcome", () => {
+    const a = connect(true), nextKey = { ...key, widgetName: "Another slot" };
+    const held = prepared(a.admit(scope, key, fp, owner));
+    a.markCallStarted(scope, key, fp, held);
+    expect(a.markAmbiguous(scope, key, fp, held)).toMatchObject({
+      kind: "updated", receipt: { state: "AMBIGUOUS" },
+    });
+    a.close();
+    const b = connect();
+    expect(b.admit(scope, nextKey, otherFp, otherOwner))
+      .toMatchObject({ kind: "hold", receipt: { state: "CALL_STARTED" } });
+    expect(b.admit(scope, key, fp, otherOwner))
+      .toMatchObject({ kind: "hold", receipt: { state: "AMBIGUOUS" } });
+  });
+
   it("persists fingerprint conflicts without erasing original ownership or known ID", () => {
     const a = connect(true), b = connect();
     const held = prepared(a.admit(scope, key, fp, owner));
@@ -118,12 +168,28 @@ describe("durable dashboard widget receipts", () => {
     finally { raw.close(); }
   });
 
+  it("holds concurrent CREATE from different principals in the same workspace", () => {
+    const a = connect(true), b = connect();
+    const altName = { ...key, widgetName: "Second bot, same Dashboard" };
+    const held = prepared(a.admit(scope, key, fp, owner));
+    expect(b.admit(unknownScope, altName, otherFp, otherOwner))
+      .toMatchObject({ kind: "hold", receipt: { state: "PREPARED" } });
+    a.markCallStarted(scope, key, fp, held);
+    expect(b.admit(unknownScope, altName, otherFp, otherOwner))
+      .toMatchObject({ kind: "hold", receipt: { state: "CALL_STARTED" } });
+    a.recordProviderSuccess(scope, key, fp, held, providerId);
+    a.markVerified(scope, key, fp, held);
+    const other = prepared(b.admit(unknownScope, altName, otherFp, otherOwner));
+    expect(b.markCallStarted(unknownScope, altName, otherFp, other)).toMatchObject({ kind: "call_allowed" });
+  });
+
   it("isolates verified principals and refuses unknown or malformed scope", () => {
     const a = connect(true), b = connect();
     const held = prepared(a.admit(scope, key, fp, owner));
-    expect(b.inspect(unknownScope, key)).toEqual({ kind: "not_found" });
-    const otherLease = prepared(b.admit(unknownScope, key, fp, otherOwner));
-    expect(b.markCallStarted(unknownScope, key, fp, held)).toMatchObject({ kind: "refused" });
+    const otherDashboard = { ...key, dashboardId: randomUUID() };
+    expect(b.inspect(unknownScope, otherDashboard)).toEqual({ kind: "not_found" });
+    const otherLease = prepared(b.admit(unknownScope, otherDashboard, fp, otherOwner));
+    expect(b.markCallStarted(unknownScope, otherDashboard, fp, held)).toMatchObject({ kind: "refused" });
     expect(a.markCallStarted(scope, key, fp, otherLease)).toMatchObject({ kind: "refused" });
     expect(a.admit({ ...scope, principalId: randomUUID() }, key, fp, owner)).toMatchObject({ kind: "refused", reason: "invalid_input_or_scope" });
     expect(a.admit({ ...scope, principalId: "" }, key, fp, owner)).toMatchObject({ kind: "refused" });
@@ -199,6 +265,17 @@ describe("durable dashboard widget receipts", () => {
     wrong.exec("CREATE TABLE other(x)");
     wrong.close();
     expect(DashboardWidgetReceipts.open(options)).toMatchObject({ kind: "refused" });
+  });
+
+  it("refuses previous V1 schema instead of silently adopting unreserved legacy receipts", () => {
+    const a = connect(true);
+    a.close();
+    const raw = new DatabaseSync(databasePath);
+    raw.exec("PRAGMA user_version=1");
+    raw.close();
+    expect(DashboardWidgetReceipts.open(options)).toMatchObject({
+      kind: "refused", reason: "backend_unavailable",
+    });
   });
 
   it("refuses disabled native SQLite without creating a journal", async () => {

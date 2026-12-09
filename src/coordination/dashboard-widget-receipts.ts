@@ -51,7 +51,9 @@ type Row = {
   token: string; epoch: number; provider_id: string | null;
 };
 const APP_ID = 0x57475231;
-const SCHEMA_VERSION = 1;
+// V2 adds an atomic per-Dashboard create gate using a reserved row namespace.
+// Refuse V1 databases: their older receipts lack dashboard-wide reservations.
+const SCHEMA_VERSION = 2;
 const receiptDDL = `CREATE TABLE widget_receipts (
   workspace TEXT NOT NULL, principal TEXT NOT NULL, widget_key TEXT NOT NULL,
   version INTEGER NOT NULL CHECK(version > 0), fingerprint TEXT NOT NULL,
@@ -90,6 +92,16 @@ function identity(scope: ReceiptScope, key: WidgetKey, verify: LedgerOptions["ve
   // Persist the logical key digest, not the potentially sensitive widget name.
   return { workspace: canonical.workspaceId, principal: canonical.principalId,
     key: digest(JSON.stringify([uuid(key.dashboardId), name])) };
+}
+// Real widget keys are 64-character hex digests. This reserved, non-hex
+// Dashboard gate key cannot collide with any user-selected logical name.
+// It fences distinct widget names in the SAME Dashboard as one CREATE lane.
+function dashboardGate(id: Identity, key: WidgetKey): Identity {
+  // Dashboard capacity belongs to the workspace, not to the individual bot.
+  // Distinct authenticated principals in one workspace share this gate.
+  // The reserved principal cannot equal a canonical 32-hex bot principal ID.
+  return { workspace: id.workspace, principal: "_dashboard_gate_v2_",
+    key: "dashboard-gate-v2:" + uuid(key.dashboardId) };
 }
 const params = (id: Identity) => [id.workspace, id.principal, id.key] as const;
 const where = "workspace=? AND principal=? AND widget_key=?";
@@ -250,9 +262,29 @@ export class DashboardWidgetReceipts {
         if (!matches(current, fp!)) return this.conflict(id, current, fp!);
         return { kind: current.state === "VERIFIED" ? "verified" : "hold", receipt: receipt(current) };
       }
+      const gateId = dashboardGate(id, key);
+      const previousGate = this.read(gateId);
+      // Only independently verified completion of the prior Dashboard CREATE
+      // may open another name's admission. An ambiguous or merely ACKed
+      // provider call blocks the entire Dashboard until operator reconciliation.
+      if (previousGate && previousGate.state !== "VERIFIED")
+        return { kind: "hold", receipt: receipt(previousGate) };
+      const epoch = previousGate ? previousGate.epoch + 1 : 1;
+      if (!Number.isSafeInteger(epoch)) throw new Error("dashboard gate epoch exhausted");
       const rawToken = uuid(randomUUID());
       const row: Row = { state: "PREPARED", version: fp!.version, fingerprint: fp!.sha256,
-        owner: worker, token: digest(rawToken), epoch: 1, provider_id: null };
+        owner: worker, token: digest(rawToken), epoch, provider_id: null };
+      if (previousGate) {
+        const changedGate = this.db.prepare(
+          "UPDATE widget_receipts SET version=?,fingerprint=?,owner=?,token=?,epoch=?,state='PREPARED',provider_id=NULL WHERE " +
+          where + " AND epoch=? AND state='VERIFIED'"
+        ).run(row.version, row.fingerprint, row.owner, row.token, row.epoch,
+          ...params(gateId), previousGate.epoch);
+        if (Number(changedGate.changes) !== 1) throw new Error("dashboard gate reuse fence failed");
+      } else {
+        this.db.prepare("INSERT INTO widget_receipts (workspace,principal,widget_key,version,fingerprint,owner,token,epoch,state,provider_id) VALUES (?,?,?,?,?,?,?,?,?,?)")
+          .run(...params(gateId), row.version, row.fingerprint, row.owner, row.token, row.epoch, row.state, null);
+      }
       this.db.prepare("INSERT INTO widget_receipts (workspace,principal,widget_key,version,fingerprint,owner,token,epoch,state,provider_id) VALUES (?,?,?,?,?,?,?,?,?,?)")
         .run(...params(id), row.version, row.fingerprint, row.owner, row.token, row.epoch, row.state, null);
       return { kind: "prepared", receipt: receipt(row), lease: lease(row, rawToken) };
@@ -283,6 +315,24 @@ export class DashboardWidgetReceipts {
       const next: Row = { ...row, owner: worker, token: digest(rawToken), epoch: row.epoch + 1,
         state: row.state === "CALL_STARTED" ? "AMBIGUOUS" : row.state };
       if (!Number.isSafeInteger(next.epoch)) throw new Error("epoch exhausted");
+      // An explicit pre-CREATE owner recovery, or provider ACK recovery for
+      // readback only, must rotate the Dashboard gate in the SAME transaction.
+      // CALL_STARTED recovery becomes AMBIGUOUS and deliberately leaves its
+      // Dashboard gate blocked. No automatic second CREATE is authorized.
+      if (row.state === "PREPARED" || row.state === "PROVIDER_ACK") {
+        const gateId = dashboardGate(id, key);
+        const gate = this.read(gateId);
+        const required = row.state === "PREPARED" ? "PREPARED" : "CALL_STARTED";
+        if (!gate || gate.state !== required || !matches(gate, fp!) ||
+            gate.owner !== row.owner || gate.token !== row.token || gate.epoch !== row.epoch)
+          return refused("stale_or_invalid_transition");
+        const gateChanged = this.db.prepare(
+          "UPDATE widget_receipts SET owner=?,token=?,epoch=? WHERE " + where +
+          " AND state=? AND owner=? AND token=? AND epoch=?"
+        ).run(next.owner, next.token, next.epoch, ...params(gateId),
+          required, gate.owner, gate.token, gate.epoch);
+        if (Number(gateChanged.changes) !== 1) throw new Error("dashboard gate owner recovery failed");
+      }
       const changed = this.db.prepare("UPDATE widget_receipts SET owner=?,token=?,epoch=?,state=? WHERE " + where + " AND epoch=? AND token=? AND state=?")
         .run(next.owner, next.token, next.epoch, next.state, ...params(id), row.epoch, row.token, row.state);
       if (Number(changed.changes) !== 1) throw new Error("recovery fence failed");
@@ -306,6 +356,23 @@ export class DashboardWidgetReceipts {
       if (row.state !== from || row.epoch !== epoch || row.owner !== owner || row.token !== token)
         return refused("stale_or_invalid_transition");
       const next = { ...row, state: to, provider_id: providerId ?? row.provider_id };
+      // The Dashboard-wide permit is committed atomically with the widget
+      // CALL_STARTED (provider may be called), and only released on VERIFIED.
+      // PROVIDER_ACK alone is insufficient; absent readback means HOLD.
+      if (to === "CALL_STARTED" || to === "VERIFIED") {
+        const gateId = dashboardGate(id, key);
+        const gate = this.read(gateId);
+        const gateFrom: StoredState = to === "CALL_STARTED" ? "PREPARED" : "CALL_STARTED";
+        if (!gate || gate.state !== gateFrom || !matches(gate, fp!) ||
+            gate.owner !== owner || gate.token !== token || gate.epoch !== epoch)
+          return refused("stale_or_invalid_transition");
+        const gateProviderId = to === "VERIFIED" ? next.provider_id : null;
+        const gateChanged = this.db.prepare(
+          "UPDATE widget_receipts SET state=?,provider_id=? WHERE " + where +
+          " AND state=? AND owner=? AND token=? AND epoch=?"
+        ).run(to, gateProviderId, ...params(gateId), gateFrom, owner, token, epoch);
+        if (Number(gateChanged.changes) !== 1) throw new Error("dashboard gate transition failed");
+      }
       const changed = this.db.prepare("UPDATE widget_receipts SET state=?,provider_id=? WHERE " + where + " AND state=? AND owner=? AND token=? AND epoch=?")
         .run(next.state, next.provider_id, ...params(id), from, owner, token, epoch);
       if (Number(changed.changes) !== 1) throw new Error("transition fence failed");
