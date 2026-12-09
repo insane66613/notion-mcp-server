@@ -1,4 +1,5 @@
 import { guardedFetch } from "../dispatch/protected-storm.js";
+import { assertAdmissionActive, awaitAdmission } from "../dispatch/admission-deadline.js";
 import { protectedRuntimeEnabled } from "../dispatch/protected-runtime.js";
 import { Client } from "../utils/notion-sdk-runtime.js";
 import nodeFetch from "node-fetch";
@@ -14,6 +15,27 @@ import { requestRetryOpts, withRetry } from "../dispatch/retry.js";
 
 // A widget CREATE callback must correspond to at most one actual Notion write.
 const singleAttemptWrite = new AsyncLocalStorage<boolean>();
+// Native reconciliation reads share one abort signal through SDK retries,
+// pacing, fetch and response consumption. No detached read after timeout.
+const nativeProofSignal = new AsyncLocalStorage<AbortSignal>();
+const pinnedNotionToken = new AsyncLocalStorage<string>();
+export async function withPinnedNotionCredential<T>(action: () => Promise<T>): Promise<T> {
+  const token = await awaitAdmission(authProvider.getToken());
+  assertAdmissionActive();
+  if (!token) throw new Error("notion_credential_snapshot_missing");
+  return pinnedNotionToken.run(token, action);
+}
+export async function currentPinnedNotionToken(): Promise<string> {
+  const pinned = pinnedNotionToken.getStore();
+  if (pinned) return pinned;
+  const token = await awaitAdmission(authProvider.getToken());
+  assertAdmissionActive();
+  return token;
+}
+export function withNativeProofSignal<T>(signal: AbortSignal, action: () => Promise<T>): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason ?? new Error("native_proof_aborted"));
+  return nativeProofSignal.run(signal, action);
+}
 
 export function withSingleAttemptNotionWrite<T>(create: () => Promise<T>): Promise<T> {
   return singleAttemptWrite.run(true, create);
@@ -88,6 +110,12 @@ export function proxyAwareFetch(
 // A 2xx answer to anything but a GET marks the call as having written, so a
 // write that fails after it can say part of it was already applied.
 const sdkFetch: SupportedFetch = async (url, init) => {
+  const proof = nativeProofSignal.getStore();
+  if (proof) {
+    if (proof.aborted) throw proof.reason ?? new Error("native_proof_aborted");
+    const existingSignal = (init as unknown as { signal?: AbortSignal })?.signal;
+    init = { ...init, signal: existingSignal ? AbortSignal.any([existingSignal, proof]) : proof } as typeof init;
+  }
   const res: Response = protectedRuntimeEnabled()
     ? await guardedFetch(url, init, proxyAwareFetch, () => rateLimiter.acquire())
     : await proxyAwareFetch(url, init);
@@ -118,6 +146,13 @@ class PacedClient extends Client {
     args: Parameters<Client["request"]>[0]
   ): Promise<ResponseBody> {
     const retry = requestRetryOpts(args.method, currentCall());
+    const proof = nativeProofSignal.getStore();
+    if (proof) {
+      if (args.method.toUpperCase() !== "GET" || !protectedRuntimeEnabled()) {
+        return Promise.reject(new Error("native_proof_requires_protected_get"));
+      }
+      retry.attempts = 1;
+    }
     if ((protectedRuntimeEnabled() || singleAttemptWrite.getStore() === true) && args.method.toUpperCase() !== "GET") retry.attempts = 1;
     // A linked database creates both a page block and a view. The SDK's
     // overload retry policy is not proof that this compound write did not run.
@@ -129,14 +164,17 @@ class PacedClient extends Client {
         && (shouldRetry?.(error) ?? false);
     }
     return withRetry(async () => {
+      if (proof?.aborted) throw proof.reason ?? new Error("native_proof_aborted");
       if (!protectedRuntimeEnabled()) await rateLimiter.acquire();
       return super.request<ResponseBody>(args);
     }, retry);
   }
 }
 
-export async function getClient(): Promise<Client> {
-  const token = await authProvider.getToken();
+// Construct or reuse the client for the SAME credential snapshot used to
+// authorize the native proof; never reread authProvider during client selection.
+export function getClientForToken(token: string): Client {
+  if (!token) throw new Error("notion_credential_snapshot_missing");
   if (token !== cachedToken || cachedClient === null) {
     const fresh = new PacedClient({
       auth: token,
@@ -154,4 +192,8 @@ export async function getClient(): Promise<Client> {
     return fresh;
   }
   return cachedClient;
+}
+
+export async function getClient(): Promise<Client> {
+  return getClientForToken(await currentPinnedNotionToken());
 }

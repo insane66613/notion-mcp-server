@@ -5,6 +5,8 @@ import { promises as fs, readFileSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { currentAdmission, assertAdmissionActive, awaitAdmission, markAdmissionCommitStage,
+    ADMISSION_HARD_CEILING_MS, ADMISSION_COMMIT_RESERVE_MS } from "./admission-deadline.js";
 
 const LEDGER_VERSION = 1;
 const DEFAULT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -12,6 +14,7 @@ const DEFAULT_MAX_ENTRIES = 2048;
 const MAX_TARGET_CLAIMS = 2048; // No silent eviction of unresolved source/target ownership.
 const LOCK_STALE_MS = 30_000;
 const LOCK_WAIT_MS = 10_000;
+const ADMISSION_MAX_LOCK_BUDGET_MS = ADMISSION_HARD_CEILING_MS;
 const WRITE_RETRIES = 6;
 const RETRY_BASE_MS = 40;
 const ENFORCING_LAYER = "sanity-cloud-portal:notion-awkoy:dispatch-v1";
@@ -213,6 +216,97 @@ function targetedMutationScopes(operation, payload) {
     return [...found].sort();
 }
 
+// The single approved QA target is pinned in reviewed source. Broadening this
+// exception requires a separately reviewed and released exact target decision.
+const AUTHORIZED_POSTLEGACY_QA_VIEW = "431e8db4692681d2a2d5000c9fe2091a";
+// The service itself authenticates two native provider reads inside the
+// incumbent lock. No caller-supplied witness, ledger migration, or new lease.
+function unattributedTargetHistory(ledger) {
+    return Object.entries(ledger.entries).filter(([, e]) =>
+        TARGETED_OPERATIONS.has(e.operation) && e.downstream_write_attempted &&
+        !Array.isArray(e.target_claim_scopes));
+}
+function nativeViewMatches(record, view, newerThan) {
+    if (!record || record.type !== "dashboard" ||
+        normalizedTargetId(record.id, "view") !== view ||
+        record.parent?.type !== "database_id" ||
+        !/^[a-f0-9]{32}$/.test(normalizedTargetId(record.parent.database_id, "block") ?? "") ||
+        record.configuration?.type !== "dashboard" ||
+        !Array.isArray(record.configuration.rows) || record.configuration.rows.length !== 0) return false;
+    const created = Date.parse(record.created_time);
+    return Number.isFinite(created) && created > newerThan + 86400000 &&
+        created <= Date.now() + 60000;
+}
+export async function nativePosthistoryViewAdmission(ledger, operation, payload, retrieve, history = unattributedTargetHistory(ledger)) {
+    if (operation !== "ensure_dashboard_widget" || !history.length ||
+        !validProtectedHistory(ledger.entries) || history.some(([, e]) => e.state !== "completed" ||
+            typeof e.operation_result_ok !== "boolean" ||
+            !Number.isFinite(Date.parse(e.updated_at)))) return false;
+    const newest = Math.max(...history.map(([, e]) => Date.parse(e.updated_at)));
+    const items = Array.isArray(payload?.items) ? payload.items : [payload];
+    if (!items.length || items.length > 20) return false;
+    const views = new Set();
+    for (const item of items) {
+        const view = normalizedTargetId(item?.view_id, "view");
+        if (!view || view !== AUTHORIZED_POSTLEGACY_QA_VIEW.replace(/-/g, "")) return false;
+        views.add(view);
+    }
+    // One target view per admission prevents unbounded network time under
+    // the incumbent process+file lock (staleness threshold: 30 seconds).
+    if (views.size !== 1) return false;
+    for (const view of views) {
+        try {
+            const first = await retrieve(view);
+            const second = await retrieve(view);
+            if (!nativeViewMatches(first, view, newest) ||
+                !nativeViewMatches(second, view, newest) ||
+                first.created_time !== second.created_time ||
+                first.last_edited_time !== second.last_edited_time ||
+                first.parent.database_id !== second.parent.database_id) return false;
+        } catch { return false; }
+    }
+    return true;
+}
+async function nativeReadNewView(ledger, operation, payload, history, admissionDeadlineAt) {
+    if (operation !== "ensure_dashboard_widget") return false;
+    // One deadline covers import, provider selection, both GETs, and the
+    // final account check. Abort flows through SDK pacing and the HTTP fetch.
+    const remaining = Math.min(7000, admissionDeadlineAt - Date.now() - ADMISSION_COMMIT_RESERVE_MS);
+    if (!Number.isFinite(remaining) || remaining <= 0) return false;
+    const controller = new AbortController();
+    let timer;
+    let abortListener;
+    const timedOut = new Promise((resolveTimeout) => {
+        abortListener = () => resolveTimeout(false);
+        controller.signal.addEventListener("abort", abortListener, { once: true });
+    });
+    timer = setTimeout(() => controller.abort(new Error("native_proof_deadline")), remaining);
+    try {
+        const [{ getClientForToken, withNativeProofSignal, currentPinnedNotionToken }, { authProvider }] = await Promise.all([
+            import("../services/notion.js"), import("../services/auth.js"),
+        ]);
+        if (controller.signal.aborted) return false;
+        const work = withNativeProofSignal(controller.signal, async () => {
+            const token = await currentPinnedNotionToken();
+            if (controller.signal.aborted) return false;
+            // getClientForToken is synchronous and binds both reads to the
+            // original credential. The old getClient() re-read a second token.
+            const client = getClientForToken(token);
+            const proof = await nativePosthistoryViewAdmission(ledger, operation, payload,
+                (id) => client.views.retrieve({ view_id: id }), history);
+            if (!proof || controller.signal.aborted) return false;
+            const confirmed = await authProvider.getToken();
+            return !controller.signal.aborted && confirmed === token;
+        });
+        return await Promise.race([work, timedOut]);
+    } catch { return false; }
+    finally {
+        controller.abort(new Error("native_proof_complete"));
+        if (timer) clearTimeout(timer);
+        if (abortListener) controller.signal.removeEventListener("abort", abortListener);
+    }
+}
+
 function newLedger() {
     return {
         version: LEDGER_VERSION,
@@ -222,6 +316,31 @@ function newLedger() {
         entries: {},
         target_claims: {},
     };
+}
+
+// Legacy target history is a safety barrier, not disposable cache. Reject
+// malformed candidate entries BEFORE pruning or scope admission.
+function validProtectedHistory(entries) {
+    for (const [key, entry] of Object.entries(entries)) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
+        const candidate = TARGETED_OPERATIONS.has(entry.operation) ||
+            (entry.downstream_write_attempted === true &&
+                (typeof entry.operation !== "string" || !entry.operation));
+        if (!candidate) continue;
+        if (!/^[a-f0-9]{64}$/i.test(key) ||
+            typeof entry.operation !== "string" ||
+            typeof entry.downstream_write_attempted !== "boolean" ||
+            !["completed", "pending", "indeterminate", "failed"].includes(entry.state) ||
+            !Number.isFinite(Date.parse(entry.updated_at)) ||
+            (entry.state === "completed" && typeof entry.operation_result_ok !== "boolean") ||
+            (entry.operation === "ensure_dashboard_widget" &&
+                Array.isArray(entry.target_claim_scopes) && entry.target_claim_scopes.length > 0 &&
+                !/^[a-f0-9]{64}$/.test(entry.credential_binding_hash ?? "")) ||
+            (entry.target_claim_scopes !== undefined &&
+                (!Array.isArray(entry.target_claim_scopes) ||
+                 !entry.target_claim_scopes.every((s) => /^sha256:[a-f0-9]{64}$/.test(s))))) return false;
+    }
+    return true;
 }
 
 function validateLedger(value) {
@@ -234,12 +353,14 @@ function validateLedger(value) {
         value.entries &&
         typeof value.entries === "object" &&
         !Array.isArray(value.entries) &&
+        validProtectedHistory(value.entries) &&
         (value.target_claims === undefined ||
             (value.target_claims && typeof value.target_claims === "object" &&
              !Array.isArray(value.target_claims) &&
              Object.entries(value.target_claims).every(([scope, owner]) =>
                  /^sha256:[a-f0-9]{64}$/i.test(scope) &&
-                 typeof owner === "string" && /^[a-f0-9]{64}$/i.test(owner)))),
+                 typeof owner === "string" && /^[a-f0-9]{64}$/i.test(owner)))) &&
+        value.target_admission_witnesses === undefined,
     );
 }
 
@@ -264,12 +385,27 @@ async function readJsonCandidate(path) {
     }
 }
 
+function assertAdmissionDeadline(deadlineAt, reserveMs = 0) {
+    assertAdmissionActive(deadlineAt, reserveMs);
+}
+
 async function atomicWriteJson(path, value, options = {}) {
+    assertAdmissionDeadline(options.deadlineAt);
     const rename = options.rename ?? fs.rename.bind(fs);
     const delay = options.sleep ?? sleep;
     await fs.mkdir(dirname(path), { recursive: true });
+    assertAdmissionDeadline(options.deadlineAt);
     const tempPath = `${path}.tmp-${process.pid}-${Date.now()}-${randomUUID()}`;
     const serialized = `${JSON.stringify(value, null, 2)}\n`;
+    const expectedSha = sha256(serialized);
+    // Capture the exact pre-rename generation for a fail-closed comparison.
+    // Do not infer a successful replacement solely from an OS error code.
+    let priorSha = null;
+    if (options.deadlineAt) {
+        try { priorSha = sha256(await fs.readFile(path)); }
+        catch (error) { if (error?.code !== "ENOENT") throw error; }
+        assertAdmissionDeadline(options.deadlineAt);
+    }
     const handle = await fs.open(tempPath, "wx");
     try {
         await handle.writeFile(serialized, "utf8");
@@ -278,20 +414,50 @@ async function atomicWriteJson(path, value, options = {}) {
     finally {
         await handle.close();
     }
+    assertAdmissionDeadline(options.deadlineAt);
     let lastError;
+    let confirmedAbsent = false;
     for (let attempt = 0; attempt < WRITE_RETRIES; attempt++) {
+        assertAdmissionDeadline(options.deadlineAt);
         try {
+            // Rename is the durable admission's linearization point. Never
+            // claim "not admitted" merely because the clock elapsed AFTER it.
+            markAdmissionCommitStage("rename_inflight");
             await rename(tempPath, path);
+            markAdmissionCommitStage("committed");
             return;
-        }
-        catch (error) {
+        } catch (error) {
             lastError = error;
-            if (!["EPERM", "EACCES", "EBUSY", "EEXIST"].includes(error?.code) || attempt === WRITE_RETRIES - 1) break;
+            let observedSha = null, observedMissing = false;
+            try { observedSha = sha256(await fs.readFile(path)); }
+            catch (readError) { observedMissing = readError?.code === "ENOENT"; }
+            if (observedSha === expectedSha) {
+                // An OS error after a successful replacement is still a
+                // committed reservation, verified by exact canonical bytes.
+                markAdmissionCommitStage("committed");
+                return;
+            }
+            confirmedAbsent = (priorSha !== null && observedSha === priorSha) ||
+                (priorSha === null && observedMissing);
+            if (!confirmedAbsent) {
+                // An unproven canonical generation is an unknown commit, even
+                // for a Windows error traditionally considered retryable.
+                // NEVER replay a rename after an ambiguous provider/OS effect.
+                markAdmissionCommitStage("outcome_unknown");
+                break;
+            }
+            // Exact canonical readback proves the target was not replaced.
+            // Retry is permissible only before a new, proven commit attempt.
+            markAdmissionCommitStage("not_started");
+            if (!["EPERM", "EACCES", "EBUSY", "EEXIST"].includes(error?.code) ||
+                attempt === WRITE_RETRIES - 1) break;
             await delay(RETRY_BASE_MS * (attempt + 1));
         }
     }
-    throw Object.assign(new Error(`Unable to atomically persist idempotency ledger: ${lastError?.message ?? "unknown error"}`), {
-        code: "idempotency_persistence_failed",
+    throw Object.assign(new Error(confirmedAbsent
+        ? "Protected ledger replacement was rejected; canonical generation is unchanged."
+        : "Protected ledger replacement outcome is uncertain; reconcile canonical bytes."), {
+        code: confirmedAbsent ? "idempotency_persistence_failed" : "idempotency_commit_outcome_unknown",
         temp_path: tempPath,
         cause: lastError,
     });
@@ -309,23 +475,20 @@ function isProcessAlive(pid) {
     }
 }
 
-async function acquireFileLock(path) {
+async function acquireFileLock(path, admissionDeadlineAt = 0) {
     const lockPath = `${path}.lock`;
     await fs.mkdir(dirname(path), { recursive: true });
-    const deadline = Date.now() + LOCK_WAIT_MS;
+    assertAdmissionDeadline(admissionDeadlineAt);
+    const deadline = Math.min(Date.now() + LOCK_WAIT_MS, admissionDeadlineAt || Infinity);
     while (Date.now() < deadline) {
-        try {
-            const handle = await fs.open(lockPath, "wx");
-            await handle.writeFile(JSON.stringify({ pid: process.pid, created_at: nowIso() }), "utf8");
-            return async () => {
-                try { await handle.close(); } catch {}
-                try { await fs.unlink(lockPath); } catch {}
-            };
-        }
+        assertAdmissionDeadline(admissionDeadlineAt);
+        let handle;
+        try { handle = await fs.open(lockPath, "wx"); }
         catch (error) {
             if (error?.code !== "EEXIST") throw error;
             try {
                 const [stat, rawLock] = await Promise.all([fs.stat(lockPath), fs.readFile(lockPath, "utf8")]);
+                assertAdmissionDeadline(admissionDeadlineAt);
                 let ownerPid = null;
                 try { ownerPid = JSON.parse(rawLock)?.pid ?? null; } catch {}
                 const stale = Date.now() - stat.mtimeMs > LOCK_STALE_MS;
@@ -335,22 +498,47 @@ async function acquireFileLock(path) {
                     await fs.unlink(lockPath);
                     continue;
                 }
-            }
-            catch (statError) {
+            } catch (statError) {
                 if (statError?.code !== "ENOENT") throw statError;
             }
-            await sleep(RETRY_BASE_MS);
+            await awaitAdmission(sleep(Math.min(RETRY_BASE_MS, Math.max(1, deadline - Date.now()))));
+            continue;
+        }
+        // A late OS open may have created a lock after the caller timed out.
+        // Fence that owner before mutating its ledger, then close/unlink only
+        // this newly created lock. Never touch a known live owner's lock.
+        try {
+            assertAdmissionDeadline(admissionDeadlineAt);
+            await handle.writeFile(JSON.stringify({ pid: process.pid, created_at: nowIso() }), "utf8");
+            assertAdmissionDeadline(admissionDeadlineAt);
+            return async () => {
+                try { await handle.close(); } catch {}
+                try { await fs.unlink(lockPath); } catch {}
+            };
+        } catch (error) {
+            try { await handle.close(); } finally {
+                try { await fs.unlink(lockPath); } catch {}
+            }
+            throw error;
         }
     }
+    assertAdmissionDeadline(admissionDeadlineAt);
     throw Object.assign(new Error("Timed out waiting for the idempotency ledger lock."), {
         code: "idempotency_lock_timeout",
     });
 }
 
-async function loadLedgerUnlocked(path) {
+async function loadLedgerUnlocked(path, allowTempRecovery = true) {
     let canonicalExists = true;
     try { await fs.access(path); } catch { canonicalExists = false; }
     const canonical = await readJsonCandidate(path);
+    // A present malformed canonical file may contain newer protected claims
+    // than any crash-temp. Never silently roll it back to an older candidate.
+    if (canonicalExists && !canonical) {
+        throw Object.assign(new Error("Canonical idempotency ledger requires owner reconciliation."), {
+            code: "idempotency_state_corrupt",
+        });
+    }
     const directory = dirname(path);
     const prefix = `${basename(path)}.tmp-`;
     let names = [];
@@ -360,7 +548,10 @@ async function loadLedgerUnlocked(path) {
     const tempCandidates = (await Promise.all(
         names.filter((name) => name.startsWith(prefix)).map((name) => readJsonCandidate(resolve(directory, name))),
     )).filter(Boolean);
-    const candidates = [canonical, ...tempCandidates].filter(Boolean).sort((a, b) => b.mtimeMs - a.mtimeMs);
+    // An existing validated canonical generation is authoritative regardless
+    // of an orphaned temp file with a newer timestamp.
+    const candidates = canonical ? [canonical] :
+        tempCandidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
     if (candidates.length === 0) {
         if (canonicalExists) {
             throw Object.assign(new Error("The idempotency ledger exists but no valid canonical or recovery file could be parsed."), {
@@ -370,10 +561,16 @@ async function loadLedgerUnlocked(path) {
         return newLedger();
     }
     const selected = candidates[0];
-    if (selected.path !== path) await atomicWriteJson(path, selected.value);
-    for (const candidate of tempCandidates) {
-        try { await fs.unlink(candidate.path); } catch {}
+    if (selected.path !== path) {
+        if (!allowTempRecovery) {
+            throw Object.assign(new Error("A protected admission cannot self-promote an orphaned recovery file."), {
+                code: "idempotency_recovery_required",
+            });
+        }
+        await atomicWriteJson(path, selected.value);
     }
+    // Preserve orphaned temp candidates as recovery evidence; never erase
+    // them merely because a newer validated canonical snapshot exists.
     return selected.value;
 }
 
@@ -384,6 +581,9 @@ function pruneLedger(ledger) {
     // original provider attempt. Keep the evidence until owner-led native
     // reconciliation; no TTL/size eviction of claimed history is safe.
     const claimedOwners = new Set(Object.values(ledger.target_claims ?? {}));
+    // Historical unattributed writes remain evidence for unrelated targets.
+    // Evicting them would silently remove the very guard the witness narrows.
+    for (const [hash] of unattributedTargetHistory(ledger)) claimedOwners.add(hash);
     const cutoff = Date.now() - ttlMs;
     for (const [hash, entry] of Object.entries(ledger.entries)) {
         if (entry.state !== "completed" || claimedOwners.has(hash)) continue;
@@ -399,17 +599,24 @@ function pruneLedger(ledger) {
     }
 }
 
-async function withLedgerMutation(mutator) {
+async function withLedgerMutation(mutator, admissionDeadlineAt = 0) {
     const run = mutationQueue.then(async () => {
+        // A previously timed-out waiter may remain queued in the process.
+        // It must never acquire a lock or write after its caller has expired.
+        assertAdmissionDeadline(admissionDeadlineAt);
         const path = statePath();
-        const release = await acquireFileLock(path);
+        const release = await acquireFileLock(path, admissionDeadlineAt);
         try {
-            const ledger = await loadLedgerUnlocked(path);
+            assertAdmissionDeadline(admissionDeadlineAt, ADMISSION_COMMIT_RESERVE_MS);
+            const ledger = await loadLedgerUnlocked(path, !admissionDeadlineAt);
+            assertAdmissionDeadline(admissionDeadlineAt, ADMISSION_COMMIT_RESERVE_MS);
             normalizeLedgerPrivacy(ledger);
             pruneLedger(ledger);
+            assertAdmissionDeadline(admissionDeadlineAt, ADMISSION_COMMIT_RESERVE_MS);
             const result = await mutator(ledger);
+            assertAdmissionDeadline(admissionDeadlineAt, ADMISSION_COMMIT_RESERVE_MS);
             ledger.updated_at = nowIso();
-            await atomicWriteJson(path, ledger);
+            await atomicWriteJson(path, ledger, { deadlineAt: admissionDeadlineAt });
             return result;
         }
         finally {
@@ -417,7 +624,7 @@ async function withLedgerMutation(mutator) {
         }
     });
     mutationQueue = run.catch(() => undefined);
-    return run;
+    return admissionDeadlineAt ? awaitAdmission(run) : run;
 }
 
 const SENSITIVE_KEY = /(token|secret|authorization|cookie|password|credential|signed|content|markdown|rich_text|plain_text|caption|title|name|url|href)/i;
@@ -541,14 +748,43 @@ function appendAttempt(entry, decision, replayOf = null) {
 }
 
 export async function beginIdempotentRequest(operation, payload, rawKey) {
+    const configured = positiveInteger(process.env.NOTION_MCP_ADMISSION_LOCK_BUDGET_MS,
+        ADMISSION_MAX_LOCK_BUDGET_MS);
+    const admissionDeadlineAt = currentAdmission()?.deadlineAt ??
+        Date.now() + Math.min(ADMISSION_MAX_LOCK_BUDGET_MS, configured);
+    // Read the invoking request's pinned credential OUTSIDE the global ledger
+    // lock. Only its keyed HMAC enters durable storage, never the bearer.
+    let credentialToken = null;
+    if (operation === "ensure_dashboard_widget") {
+        const { currentPinnedNotionToken } = await import("../services/notion.js");
+        credentialToken = await awaitAdmission(currentPinnedNotionToken());
+        assertAdmissionDeadline(admissionDeadlineAt);
+        if (typeof credentialToken !== "string" || !credentialToken) {
+            throw Object.assign(new Error("Protected Dashboard account identity is unavailable."), {
+                code: "credential_scope_unavailable",
+            });
+        }
+    }
     if (typeof rawKey !== "string" || rawKey.trim() === "") {
         throw Object.assign(new Error("idempotency_key must be a non-empty string."), { code: "invalid_idempotency_key" });
     }
     return withLedgerMutation(async (ledger) => {
         const fullKeyHash = keyHash(rawKey, ledger.hash_salt);
+        const credentialHash = credentialToken === null ? null :
+            createHmac("sha256", ledger.hash_salt).update("notion-dashboard-account-v1:")
+                .update(credentialToken).digest("hex");
         const fingerprint = requestFingerprint(operation, payload);
         const target = targetFingerprint(operation, payload);
         let entry = ledger.entries[fullKeyHash];
+        if (entry?.operation === "ensure_dashboard_widget" &&
+            (!credentialHash || entry.credential_binding_hash !== credentialHash)) {
+            return { action: "rejected", error: {
+                code: "credential_scope_mismatch",
+                message: "This protected idempotency key belongs to a different or unverified Notion account.",
+                fix: "Reconcile in the original verified account; never resume or deduplicate across account boundaries.",
+            }, receipt: ephemeralIndeterminateReceipt(operation, payload,
+                "credential_scope_mismatch", { key_hash: fullKeyHash }) };
+        }
         if (!entry && payload?.resume_pending === true) {
             // A recovery marker cannot authorize the FIRST invocation of
             // an unknown key. Reject without creating a pending ledger entry.
@@ -584,15 +820,15 @@ export async function beginIdempotentRequest(operation, payload, rawKey) {
                         message: "The protected target registry is at its immutable safety limit.",
                         fix: "Reconcile and retire verified historical target claims under an approved owner procedure; never evict unknown writes." } };
             }
-            const legacyUnattributed = Object.values(ledger.entries).some((older) =>
-                ["render_visual_component", "apply_dashboard_manifest",
-                 "reconcile_dashboard", "ensure_dashboard_widget"].includes(older.operation) &&
-                older.downstream_write_attempted &&
-                !Array.isArray(older.target_claim_scopes));
+            const legacyHistory = unattributedTargetHistory(ledger);
+            // Existing exact-key retries follow their recorded state. Rechecking
+            // "empty view" after our own first success would break deduplication.
+            const legacyBlocked = legacyHistory.length > 0 && !entry &&
+                !await nativeReadNewView(ledger, operation, payload, legacyHistory, admissionDeadlineAt);
             const collision = scopes.find((scope) =>
                 ledger.target_claims[scope] && ledger.target_claims[scope] !== fullKeyHash);
             const orphan = !entry && scopes.some((scope) => ledger.target_claims[scope] === fullKeyHash);
-            if (legacyUnattributed || collision || orphan) {
+            if (legacyBlocked || collision || orphan) {
                 return {
                     action: "rejected",
                     receipt: { ...ephemeralIndeterminateReceipt(operation, payload,
@@ -622,6 +858,7 @@ export async function beginIdempotentRequest(operation, payload, rawKey) {
                 operation,
                 request_fingerprint: fingerprint,
                 target_fingerprint: target,
+                ...(credentialHash ? { credential_binding_hash: credentialHash } : {}),
                 target_claim_scopes: scopes,
                 state: "pending",
                 submitted_attempt_count: 1,
@@ -647,7 +884,8 @@ export async function beginIdempotentRequest(operation, payload, rawKey) {
             return {
                 action: "execute",
                 context: { key_hash: fullKeyHash, receipt_id: attempt.receipt_id,
-                    request_fingerprint: fingerprint, owner_epoch: 1, phase_sequence: 0 },
+                    request_fingerprint: fingerprint, credential_binding_hash: credentialHash,
+                    owner_epoch: 1, phase_sequence: 0 },
                 receipt: receiptFrom(entry, attempt),
             };
         }
@@ -723,7 +961,7 @@ export async function beginIdempotentRequest(operation, payload, rawKey) {
                 return {
                     action: "resume",
                     context: { key_hash: fullKeyHash, receipt_id: attempt.receipt_id,
-                        request_fingerprint: fingerprint,
+                        request_fingerprint: fingerprint, credential_binding_hash: credentialHash,
                         owner_epoch: entry.owner_epoch, phase_sequence: phaseSequence },
                     resume_items: Object.fromEntries(records.map(([index, state]) =>
                         [index, state.outcome])),
@@ -751,7 +989,17 @@ export async function beginIdempotentRequest(operation, payload, rawKey) {
                 fix: "Reconcile the authoritative Notion state, then use an explicitly authorized new key if another mutation is required.",
             },
         };
-    });
+    }, admissionDeadlineAt);
+}
+
+function assertProtectedAccountBinding(entry, context) {
+    if (entry?.operation === "ensure_dashboard_widget" &&
+        (!/^[a-f0-9]{64}$/.test(entry.credential_binding_hash ?? "") ||
+            entry.credential_binding_hash !== context?.credential_binding_hash)) {
+        throw Object.assign(new Error("Protected Dashboard account binding no longer matches."), {
+            code: "idempotency_account_scope_mismatch",
+        });
+    }
 }
 
 export async function markDownstreamAttempt(context, itemIndex: number | undefined = undefined, itemPayload: unknown = undefined) {
@@ -762,6 +1010,7 @@ export async function markDownstreamAttempt(context, itemIndex: number | undefin
                 code: "idempotency_context_mismatch",
             });
         }
+        assertProtectedAccountBinding(entry, context);
         if (entry.state !== "pending") {
             throw Object.assign(new Error(`Cannot invoke the downstream handler while idempotency state is ${entry.state}.`), {
                 code: "idempotency_state_not_pending",
@@ -815,6 +1064,7 @@ const PROTECTED_PHASES = new Set([
     "file_upload.embed_append", "dashboard.embed_update", "dashboard.widget_create",
 ]);
 function checkedPhaseContext(entry, context) {
+    assertProtectedAccountBinding(entry, context);
     if (!entry || entry.state !== "pending" ||
         entry.request_fingerprint !== context.request_fingerprint ||
         entry.owner_pid !== process.pid || entry.owner_instance !== RUNTIME_INSTANCE ||
@@ -901,6 +1151,7 @@ export async function recordItemOutcome(context, index, result) {
     return withLedgerMutation(async (ledger) => {
         const entry = ledger.entries[context.key_hash];
         const progress = entry?.item_progress?.[index];
+        assertProtectedAccountBinding(entry, context);
         if (!entry || entry.request_fingerprint !== context.request_fingerprint ||
             entry.state !== "pending" || entry.owner_pid !== process.pid ||
             entry.owner_instance !== RUNTIME_INSTANCE ||
@@ -929,6 +1180,7 @@ export async function recordItemOutcome(context, index, result) {
 export async function completeIdempotentRequest(context, result) {
     return withLedgerMutation(async (ledger) => {
         const entry = ledger.entries[context.key_hash];
+        assertProtectedAccountBinding(entry, context);
         if (!entry || entry.request_fingerprint !== context.request_fingerprint) {
             throw Object.assign(new Error("Idempotency context no longer matches the durable ledger."), {
                 code: "idempotency_context_mismatch",
