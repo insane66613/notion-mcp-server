@@ -213,40 +213,79 @@ function targetedMutationScopes(operation, payload) {
     return [...found].sort();
 }
 
-// Operator-backed evidence may establish that ONE native Dashboard view was
-// created after all unattributed historical writes. It never clears history,
-// grants access to other views, or authorizes non-widget operations.
+// The service itself authenticates two native provider reads inside the
+// incumbent lock. No caller-supplied witness, ledger migration, or new lease.
 function unattributedTargetHistory(ledger) {
     return Object.entries(ledger.entries).filter(([, e]) =>
         TARGETED_OPERATIONS.has(e.operation) && e.downstream_write_attempted &&
         !Array.isArray(e.target_claim_scopes));
 }
-export function legacyWitnessAllowsNewTarget(ledger, operation, payload, history = unattributedTargetHistory(ledger)) {
-    if (operation !== "ensure_dashboard_widget" || !history.length) return false;
-    if (history.some(([, e]) => e.state !== "completed" ||
-        typeof e.operation_result_ok !== "boolean" || !Number.isFinite(Date.parse(e.updated_at)))) return false;
-    const latest = Math.max(...history.map(([, e]) => Date.parse(e.updated_at)));
-    const projection = history.map(([key, e]) => [key, e.operation, e.updated_at, e.state])
-        .sort((a, b) => a[0].localeCompare(b[0]));
-    const historyDigest = sha256(stableJson(projection));
+function nativeViewMatches(record, view, newerThan) {
+    if (!record || record.type !== "dashboard" ||
+        normalizedTargetId(record.id, "view") !== view ||
+        record.parent?.type !== "database_id" ||
+        !/^[a-f0-9]{32}$/.test(normalizedTargetId(record.parent.database_id, "block") ?? "") ||
+        record.configuration?.type !== "dashboard" ||
+        !Array.isArray(record.configuration.rows) || record.configuration.rows.length !== 0) return false;
+    const created = Date.parse(record.created_time);
+    return Number.isFinite(created) && created > newerThan + 86400000 &&
+        created <= Date.now() + 60000;
+}
+export async function nativePosthistoryViewAdmission(ledger, operation, payload, retrieve, history = unattributedTargetHistory(ledger)) {
+    if (operation !== "ensure_dashboard_widget" || !history.length ||
+        history.some(([, e]) => e.state !== "completed" ||
+            typeof e.operation_result_ok !== "boolean" ||
+            !Number.isFinite(Date.parse(e.updated_at)))) return false;
+    const newest = Math.max(...history.map(([, e]) => Date.parse(e.updated_at)));
     const items = Array.isArray(payload?.items) ? payload.items : [payload];
-    return items.length > 0 && items.every((item) => {
+    if (!items.length || items.length > 20) return false;
+    const views = new Set();
+    for (const item of items) {
         const view = normalizedTargetId(item?.view_id, "view");
         if (!view || !/^[a-f0-9]{32}$/.test(view)) return false;
-        const proof = ledger.target_admission_witnesses?.[view];
-        if (!proof || proof.version !== 1 || proof.view_id !== view ||
-            proof.evidence_kind !== "operator_native_posthistory_empty_view" ||
-            proof.legacy_history_digest !== historyDigest) return false;
-        const created = Date.parse(proof.target_created_time);
-        const readTimes = proof.native_read_times;
-        const requestIds = proof.native_request_ids;
-        return Number.isFinite(created) && latest + 86400000 < created &&
-            Array.isArray(readTimes) && readTimes.length === 2 &&
-            readTimes.every((t) => Number.isFinite(Date.parse(t)) && Date.parse(t) > created) &&
-            Array.isArray(requestIds) && requestIds.length === 2 &&
-            requestIds[0] !== requestIds[1] &&
-            requestIds.every((id) => /^[a-f0-9-]{36}$/i.test(id));
-    });
+        views.add(view);
+    }
+    // One target view per admission prevents unbounded network time under
+    // the incumbent process+file lock (staleness threshold: 30 seconds).
+    if (views.size !== 1) return false;
+    for (const view of views) {
+        try {
+            const first = await retrieve(view);
+            const second = await retrieve(view);
+            if (!nativeViewMatches(first, view, newest) ||
+                !nativeViewMatches(second, view, newest) ||
+                first.created_time !== second.created_time ||
+                first.last_edited_time !== second.last_edited_time ||
+                first.parent.database_id !== second.parent.database_id) return false;
+        } catch { return false; }
+    }
+    return true;
+}
+async function nativeReadNewView(ledger, operation, payload, history) {
+    if (operation !== "ensure_dashboard_widget") return false;
+    try {
+        const [{ getClient }, { authProvider }] = await Promise.all([
+            import("../services/notion.js"), import("../services/auth.js"),
+        ]);
+        const token = await authProvider.getToken();
+        const client = await getClient();
+        const boundedRead = async (id) => {
+            let timer;
+            try {
+                return await Promise.race([
+                    client.views.retrieve({ view_id: id }),
+                    new Promise((_, reject) => {
+                        timer = setTimeout(() => reject(new Error("native_view_read_timeout")), 6000);
+                    }),
+                ]);
+            } finally {
+                if (timer) clearTimeout(timer);
+            }
+        };
+        const proof = await nativePosthistoryViewAdmission(ledger, operation, payload,
+            boundedRead, history);
+        return proof && token === await authProvider.getToken();
+    } catch { return false; }
 }
 
 function newLedger() {
@@ -276,14 +315,7 @@ function validateLedger(value) {
              Object.entries(value.target_claims).every(([scope, owner]) =>
                  /^sha256:[a-f0-9]{64}$/i.test(scope) &&
                  typeof owner === "string" && /^[a-f0-9]{64}$/i.test(owner)))) &&
-        (value.target_admission_witnesses === undefined ||
-            (value.target_admission_witnesses &&
-             typeof value.target_admission_witnesses === "object" &&
-             !Array.isArray(value.target_admission_witnesses) &&
-             Object.entries(value.target_admission_witnesses).every(([view, proof]) =>
-                 /^[a-f0-9]{32}$/.test(view) && proof?.view_id === view &&
-                 proof?.version === 1 &&
-                 /^[a-f0-9]{64}$/.test(proof?.legacy_history_digest ?? "")))),
+        value.target_admission_witnesses === undefined,
     );
 }
 
@@ -632,8 +664,10 @@ export async function beginIdempotentRequest(operation, payload, rawKey) {
                         fix: "Reconcile and retire verified historical target claims under an approved owner procedure; never evict unknown writes." } };
             }
             const legacyHistory = unattributedTargetHistory(ledger);
-            const legacyBlocked = legacyHistory.length > 0 &&
-                !legacyWitnessAllowsNewTarget(ledger, operation, payload, legacyHistory);
+            // Existing exact-key retries follow their recorded state. Rechecking
+            // "empty view" after our own first success would break deduplication.
+            const legacyBlocked = legacyHistory.length > 0 && !entry &&
+                !await nativeReadNewView(ledger, operation, payload, legacyHistory);
             const collision = scopes.find((scope) =>
                 ledger.target_claims[scope] && ledger.target_claims[scope] !== fullKeyHash);
             const orphan = !entry && scopes.some((scope) => ledger.target_claims[scope] === fullKeyHash);

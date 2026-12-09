@@ -1,0 +1,151 @@
+import { randomUUID } from "node:crypto";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+const native = vi.hoisted(() => ({ retrieve: vi.fn(), token: vi.fn() }));
+vi.mock("../src/services/notion.js", () => ({
+  getClient: async () => ({ views: { retrieve: native.retrieve } }),
+}));
+vi.mock("../src/services/auth.js", () => ({
+  authProvider: { getToken: native.token },
+}));
+import {
+  beginIdempotentRequest, completeIdempotentRequest, nativePosthistoryViewAdmission,
+} from "../src/dispatch/protected-idempotency.js";
+const VIEW = "431e8db4-6926-81d2-a2d5-000c9fe2091a";
+const PARENT = "430e8db4-6926-814f-bd6f-cada9a92b1e9";
+const ORIGINAL = "a".repeat(64);
+const older = () => ({
+  operation: "ensure_dashboard_widget", state: "completed",
+  downstream_write_attempted: true, downstream_write_count: 1,
+  operation_result_ok: true, updated_at: "2026-12-06T21:52:36.146Z",
+  stored_result: { ok: true, data: { id: "historical-other-view" } },
+});
+const originalLedger = () => ({
+  version: 1, hash_salt: "b".repeat(64), target_claims: {},
+  entries: { [ORIGINAL]: older(), unrelated: { operation: "set_page_properties",
+    state: "indeterminate", downstream_write_attempted: true } },
+});
+const payload = (view_id = VIEW, name = "P0 QA Widget") => ({
+  view_id, data_source_id: randomUUID(), name, type: "table",
+});
+const nativeView = () => ({
+  id: VIEW, type: "dashboard", parent: { type: "database_id", database_id: PARENT },
+  created_time: "2026-12-09T03:20:08.043Z",
+  last_edited_time: "2026-12-09T03:20:08.043Z",
+  configuration: { type: "dashboard", rows: [] },
+});
+let dir: string, path: string;
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), "notion-native-admission-"));
+  path = join(dir, "notion-idempotency-ledger.json");
+  await writeFile(path, JSON.stringify(originalLedger()));
+  vi.stubEnv("NOTION_MCP_IDEMPOTENCY_STATE_PATH", path);
+  vi.stubEnv("NOTION_MCP_IDEMPOTENCY_TTL_MS", "1");
+  native.retrieve.mockReset().mockImplementation(async () => nativeView());
+  native.token.mockReset().mockResolvedValue("opaque-matching-profile-token");
+});
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  await rm(dir, { recursive: true, force: true });
+});
+describe("native posthistory Dashboard view admission", () => {
+  it("requires two live native reads and reserves the exact target without deleting history", async () => {
+    const request = payload();
+    const first = await beginIdempotentRequest("ensure_dashboard_widget", request, "exact-native-key");
+    expect(first.action).toBe("execute");
+    expect(native.retrieve).toHaveBeenCalledTimes(2);
+    expect(native.retrieve).toHaveBeenCalledWith({ view_id: VIEW.replace(/-/g, "") });
+    if (first.action !== "execute") throw Error("expected safe execution reservation");
+    await completeIdempotentRequest(first.context, { ok: true, data: { id: randomUUID() } });
+    const state = JSON.parse(await readFile(path, "utf8"));
+    expect(state.entries[ORIGINAL]).toMatchObject({
+      operation: "ensure_dashboard_widget", state: "completed",
+      downstream_write_attempted: true, downstream_write_count: 1,
+    });
+    expect(state.entries.unrelated.state).toBe("indeterminate");
+    expect(Object.keys(state.target_claims)).toHaveLength(1);
+    expect(state.target_admission_witnesses).toBeUndefined();
+    // A real first widget makes the native view nonempty. Exact-key retries
+    // must deduplicate from their durable receipt, never create another widget.
+    native.retrieve.mockImplementation(async () => ({
+      ...nativeView(), configuration: { type: "dashboard", rows: [{ widgets: [{}] }] },
+    }));
+    const again = await beginIdempotentRequest("ensure_dashboard_widget", request, "exact-native-key");
+    expect(again.action).toBe("deduplicated");
+    const collision = await beginIdempotentRequest("ensure_dashboard_widget", request, "different-key");
+    expect(collision.action).toBe("rejected");
+    expect(collision.error.code).toBe("target_reconciliation_required");
+    const other = await beginIdempotentRequest("ensure_dashboard_widget",
+      payload(randomUUID()), "other-target-key");
+    expect(other.action).toBe("rejected");
+    expect(other.error.code).toBe("target_reconciliation_required");
+  });
+  it("does not admit other operation types despite native view proof", async () => {
+    const yes = await nativePosthistoryViewAdmission(originalLedger(), "ensure_dashboard_widget",
+      payload(), async () => nativeView());
+    const no = await nativePosthistoryViewAdmission(originalLedger(), "render_visual_component",
+      payload(), async () => nativeView());
+    expect(yes).toBe(true);
+    expect(no).toBe(false);
+  });
+  it("refuses tampered native view, nonempty rows and older creation", async () => {
+    for (const override of [
+      { id: randomUUID() }, { type: "table" },
+      { configuration: { type: "dashboard", rows: [{}] } },
+      { created_time: "2026-12-06T22:00:00.000Z" },
+      { parent: { type: "page_id", page_id: PARENT } },
+    ]) {
+      const response = { ...nativeView(), ...override };
+      expect(await nativePosthistoryViewAdmission(originalLedger(),
+        "ensure_dashboard_widget", payload(), async () => response)).toBe(false);
+    }
+  });
+  it("refuses unstable two-read response, read errors and multiple targets", async () => {
+    let i = 0;
+    expect(await nativePosthistoryViewAdmission(originalLedger(), "ensure_dashboard_widget",
+      payload(), async () => {
+        i += 1; return { ...nativeView(), last_edited_time: String(i) };
+      })).toBe(false);
+    expect(await nativePosthistoryViewAdmission(originalLedger(), "ensure_dashboard_widget",
+      payload(), async () => { throw new Error("provider read unavailable"); })).toBe(false);
+    expect(await nativePosthistoryViewAdmission(originalLedger(), "ensure_dashboard_widget",
+      { items: [payload(VIEW), payload(randomUUID())] },
+      async () => nativeView())).toBe(false);
+  });
+  it("denies a changed scoped token and leaves ledger unchanged", async () => {
+    native.token.mockReset().mockResolvedValueOnce("profile-A").mockResolvedValueOnce("profile-B");
+    const result = await beginIdempotentRequest("ensure_dashboard_widget",
+      payload(), "changing-profile-key");
+    expect(result.action).toBe("rejected");
+    expect(result.error.code).toBe("target_reconciliation_required");
+    const state = JSON.parse(await readFile(path, "utf8"));
+    expect(Object.keys(state.entries)).toHaveLength(2);
+  });
+  it("refuses user-authored witness fields in ledger", async () => {
+    const ledger: any = originalLedger();
+    ledger.target_admission_witnesses = { [VIEW.replace(/-/g, "")]: { version: 1 } };
+    await writeFile(path, JSON.stringify(ledger));
+    await expect(beginIdempotentRequest("ensure_dashboard_widget",
+      payload(), "forged-witness-key")).rejects.toMatchObject({
+      code: "idempotency_state_corrupt",
+    });
+  });
+  it("retains old history under TTL and size-pressure after a native admission", async () => {
+    const populated: any = originalLedger();
+    for (let i = 0; i < 2100; i++) populated.entries[`safe-${i}`] = {
+      operation: "get_page", state: "completed",
+      updated_at: "2026-12-08T00:00:00.000Z",
+    };
+    await writeFile(path, JSON.stringify(populated));
+    const req = payload();
+    const first = await beginIdempotentRequest("ensure_dashboard_widget", req, "newview-ttl");
+    expect(first.action).toBe("execute");
+    if (first.action !== "execute") throw Error("missing durable context");
+    await completeIdempotentRequest(first.context, { ok: true });
+    const state = JSON.parse(await readFile(path, "utf8"));
+    expect(state.entries[ORIGINAL]).toBeDefined();
+    expect(state.entries.unrelated).toBeDefined();
+  });
+});
