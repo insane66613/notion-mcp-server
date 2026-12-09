@@ -439,7 +439,16 @@ async function atomicWriteJson(path, value, options = {}) {
             }
             confirmedAbsent = (priorSha !== null && observedSha === priorSha) ||
                 (priorSha === null && observedMissing);
-            markAdmissionCommitStage("outcome_unknown");
+            if (!confirmedAbsent) {
+                // An unproven canonical generation is an unknown commit, even
+                // for a Windows error traditionally considered retryable.
+                // NEVER replay a rename after an ambiguous provider/OS effect.
+                markAdmissionCommitStage("outcome_unknown");
+                break;
+            }
+            // Exact canonical readback proves the target was not replaced.
+            // Retry is permissible only before a new, proven commit attempt.
+            markAdmissionCommitStage("not_started");
             if (!["EPERM", "EACCES", "EBUSY", "EEXIST"].includes(error?.code) ||
                 attempt === WRITE_RETRIES - 1) break;
             await delay(RETRY_BASE_MS * (attempt + 1));
