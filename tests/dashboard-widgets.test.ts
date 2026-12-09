@@ -1,6 +1,16 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { initOperations } from "../src/operations/index.js";
 import { dispatch } from "../src/dispatch/index.js";
+// Test-only injection: exercise legacy queue/readback logic with a synthetic
+// admitted widget gate. Production guard and missing-approval tests stay real.
+vi.mock("../src/coordination/widget-runtime-attestation.js", async () => {
+  const testGate = await import("./fixtures/mock-approved-widget-guard.js");
+  return {
+    guardedDashboardWidgetCreate: testGate.fakeAuthorizedWidgetCreate,
+    getProtectedDashboardWidgetLedger: testGate.fakeOperatorLedger,
+  };
+});
+
 
 const stub = {
   dataSources: { retrieve: vi.fn() },

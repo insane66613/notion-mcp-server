@@ -4,6 +4,16 @@ let active=make();
 vi.mock("../src/services/notion.js",()=>({getClient:async()=>active}));
 import {initOperations} from "../src/operations/index.js";
 import {dispatch} from "../src/dispatch/index.js";
+// Test-only injection: exercise legacy queue/readback logic with a synthetic
+// admitted widget gate. Production guard and missing-approval tests stay real.
+vi.mock("../src/coordination/widget-runtime-attestation.js", async () => {
+  const testGate = await import("./fixtures/mock-approved-widget-guard.js");
+  return {
+    guardedDashboardWidgetCreate: testGate.fakeAuthorizedWidgetCreate,
+    getProtectedDashboardWidgetLedger: testGate.fakeOperatorLedger,
+  };
+});
+
 import {bindClientAuthorization,clientAuthorizationPartition} from "../src/services/client-partition.js";
 beforeAll(async()=>{await initOperations()});
 const req={view_id:"dash-scope",data_source_id:"ds-a",name:"Widget",type:"table"};

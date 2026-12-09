@@ -982,8 +982,8 @@ register({
             rememberPendingWidget(partition, pendingKey, { kind: "unknown" });
             const phase = await beginProtectedMutationPhase("dashboard.widget_create", { block_id: view_id });
             guardedResult = await notion.views.create(asSdk<CreateViewBody>(immutableIntent));
-            if (!guardedResult || typeof guardedResult.id !== "string" ||
-                !/^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.test(guardedResult.id))
+            if (phase !== null && (!guardedResult || typeof guardedResult.id !== "string" ||
+                !/^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.test(guardedResult.id)))
               throw new Error("Dashboard widget CREATE returned no attributable native UUID");
             if (phase !== null) await settleProtectedMutationPhase(phase, { block_id: guardedResult.id });
             return guardedResult.id;
@@ -1260,8 +1260,8 @@ register({
           rememberPendingWidget(partition, pendingKey, { kind: "unknown" });
           const phase = await beginProtectedMutationPhase("dashboard.widget_create", { block_id: view_id });
           guardedResult = await notion.views.create(asSdk<CreateViewBody>(immutableIntent));
-          if (!guardedResult || typeof guardedResult.id !== "string" ||
-              !/^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.test(guardedResult.id))
+          if (phase !== null && (!guardedResult || typeof guardedResult.id !== "string" ||
+              !/^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.test(guardedResult.id)))
             throw new Error("Dashboard widget CREATE response has no attributable native UUID");
           if (phase !== null) await settleProtectedMutationPhase(phase, { block_id: guardedResult.id });
           return guardedResult.id;
