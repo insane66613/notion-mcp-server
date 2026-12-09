@@ -2,15 +2,17 @@ import { randomUUID } from "node:crypto";
 import type { Client } from "../utils/notion-sdk-runtime.js";
 import { withSingleAttemptNotionWrite } from "../services/notion.js";
 import type { DashboardWidgetReceipts } from "./dashboard-widget-receipts.js";
+import { getApprovedDashboardWidgetLedger } from "./protected-widget-ledger.js";
 import { executeWidgetCreate, type WidgetCreateResult } from "./widget-create-protocol.js";
 import { fingerprintWidgetIntent } from "./widget-identity.js";
 
-// Runtime integration contract. Neither env vars nor a caller-supplied path
-// establish Windows local-volume, effective-token ACL, protected directory,
-// fixed ledger identity, or credential-scope trust. No production ledger is
-// made available until those independent attestations are implemented.
-export function getProtectedDashboardWidgetLedger(): DashboardWidgetReceipts | undefined {
-  return undefined;
+// No ledger is available without a pre-existing schema-v2 database, exact
+// build hashes, an ACL-protected local approval, and live Windows attestation.
+// The approval constrains the exact Dashboard and bot/workspace before CREATE.
+export function getProtectedDashboardWidgetLedger(
+  dashboardViewId?: string
+): DashboardWidgetReceipts | undefined {
+  return dashboardViewId ? getApprovedDashboardWidgetLedger(dashboardViewId) : undefined;
 }
 
 type Awaitable<T> = T | PromiseLike<T>;

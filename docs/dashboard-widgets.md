@@ -130,3 +130,28 @@ provider mutation, same-key and different-key concurrent requests create at
 most one object, lost responses remain held across restart, and rollback
 preserves pre-existing uncertain receipts. Verify the external native object
 and ledger independently before considering the feature live.
+
+## Operator-controlled second admission barrier (fork PR #36 integration)
+
+A protected `ensure_dashboard_widget` or Dashboard-targeted `create_view`
+must pass **both** the incumbent fsynced JSON idempotency journal and the
+operator-owned SQLite v2 receipt gate. Neither layer substitutes for the other.
+The JSON journal preserves per-request and phase checkpoints and prevents
+unknown-outcome replay. The separate SQLite guard requires a pre-existing
+schema-v2 database, a Windows ACL-protected operator approval, immutable
+compiled-module hashes, and an authenticated workspace/bot and exact Dashboard
+allowlist. The service must not create, migrate, reset or adopt either ledger
+implicitly. No environment flag or request key supplies operator authority.
+
+The guarded callback starts the original JSON `dashboard.widget_create`
+phase **only after** the operator-controlled gate admits the intended CREATE.
+Native provider identity, Dashboard membership and filter/configuration must
+be verified; uncertain outcomes remain held across restarts and all
+credentials. Legacy JSON keys remain stable and never rotate to evade a hold.
+
+Production activation is separately gated on immutable affected-service
+release, effective service SID/ACL proof, operator-held approval and compatible
+module hashes, account/workspace readback, exclusive writer ownership,
+historical unknown-outcome reconciliation, rollback and one native QA widget
+create plus same-key dedup and authoritative view readback. A successful
+source merge or test run does not authorize a Portal restart or provider write.

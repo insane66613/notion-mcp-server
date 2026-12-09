@@ -2,6 +2,8 @@ import { z } from "zod";
 import { APIResponseError, APIErrorCode, RequestTimeoutError, UnknownHTTPResponseError, isFullDatabase } from "../utils/notion-sdk-runtime.js";
 import { getClient } from "../services/notion.js";
 import { beginProtectedMutationPhase, settleProtectedMutationPhase } from "../dispatch/protected-idempotency.js";
+import { guardedDashboardWidgetCreate, getProtectedDashboardWidgetLedger } from "../coordination/widget-runtime-attestation.js";
+import type { WidgetCreateResult } from "../coordination/widget-create-protocol.js";
 import { clientAuthorizationPartition } from "../services/client-partition.js";
 import { register } from "./registry.js";
 import { isOperationAllowed } from "./access.js";
@@ -311,6 +313,18 @@ function canonicalViewSorts(
   // That is not evidence of matching order: preserve timestamp identity and
   // direction as supplied, and let missing readback remain unverified.
   return stableStringify(normalizePropertySelectors(sorts, aliases, new Set(["property"])));
+}
+
+// Normalize Dashboard quick filters by property selector, independent of
+// Notion name/ID spelling. Any unexpected shape stays visibly unmatched.
+function canonicalQuickFilters(value: unknown, aliases: Map<string, string>): string {
+  if (value == null) return stableStringify([]);
+  if (typeof value !== "object" || Array.isArray(value))
+    return stableStringify({ malformed_quick_filters: value });
+  const entries = Object.entries(value as Record<string, unknown>)
+    .map(([property, condition]) =>
+      canonicalViewFilter({ property, condition }, aliases)).sort();
+  return stableStringify(entries);
 }
 
 function normalizedViewConfiguration(configuration: unknown, aliases: Map<string, string>): unknown {
@@ -734,6 +748,20 @@ function serializeDashboardWrite<T>(
   return current;
 }
 
+function sameNotionId(a: unknown, b: unknown): boolean {
+  return typeof a === "string" && typeof b === "string" &&
+    a.replace(/-/g, "").toLowerCase() === b.replace(/-/g, "").toLowerCase();
+}
+
+function coordinationHold(result: WidgetCreateResult): OpError {
+  const reason = result.kind === "hold" ? result.reason : "provider_outcome_unknown";
+  return {
+    code: reason === "fingerprint_conflict" ? "dashboard_widget_conflict" : "dashboard_widget_coordination_hold",
+    message: `Dashboard creation held: ${reason}.`,
+    fix: "Inspect the authenticated provider, trusted shared receipt and provider-side outcome before authorizing a new CREATE.",
+  };
+}
+
 // Notion exposes dashboard rows as read-only layout metadata. Never guess
 // row placement or create a duplicate after layout cannot be inspected.
 function checkDashboardCapacity(
@@ -936,26 +964,70 @@ register({
       ...(sorts !== undefined ? { sorts } : {}),
       ...(configuration !== undefined ? { configuration } : {}),
     };
-    // Only Dashboard widgets use the same-name unknown-create hold.
-    // Linked database block creation retains its separate protected path.
+    // Retain the incumbent JSON journal and pre-send phase; the operator-owned
+    // SQLite ledger is an ADDITIONAL fail-closed native CREATE permission.
     const pendingKey = view_id
       ? JSON.stringify([view_id, name, resolved.data_source_id])
       : null;
-    if (pendingKey) rememberPendingWidget(partition, pendingKey, { kind: "unknown" });
     let view: Awaited<ReturnType<typeof notion.views.create>>;
+    let coordinationVerified = false;
     try {
-      // The incumbent fsynced protected ledger is the one authoritative
-      // write journal. No separate SQLite widget ledger is activated.
-      const phase = pendingKey
-        ? await beginProtectedMutationPhase("dashboard.widget_create", { block_id: view_id })
-        : null;
-      view = await notion.views.create(asSdk<CreateViewBody>(body));
-      if (phase !== null) {
-        if (!view || typeof view.id !== "string" ||
-            !/^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.test(view.id)) {
-          throw new Error("Dashboard widget CREATE response has no attributable native UUID");
-        }
-        await settleProtectedMutationPhase(phase, { block_id: view.id });
+      if (pendingKey) {
+        let guardedResult: Awaited<ReturnType<typeof notion.views.create>> | undefined;
+        const coordination = await guardedDashboardWidgetCreate({
+          client: notion,
+          ledger: getProtectedDashboardWidgetLedger(view_id),
+          intent: body,
+          create: async (immutableIntent) => {
+            rememberPendingWidget(partition, pendingKey, { kind: "unknown" });
+            const phase = await beginProtectedMutationPhase("dashboard.widget_create", { block_id: view_id });
+            guardedResult = await notion.views.create(asSdk<CreateViewBody>(immutableIntent));
+            if (!guardedResult || typeof guardedResult.id !== "string" ||
+                !/^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.test(guardedResult.id))
+              throw new Error("Dashboard widget CREATE returned no attributable native UUID");
+            if (phase !== null) await settleProtectedMutationPhase(phase, { block_id: guardedResult.id });
+            return guardedResult.id;
+          },
+      verify: async (providerId, intent) => {
+        const [child, parent] = await Promise.all([
+          notion.views.retrieve({ view_id: providerId }),
+          notion.views.retrieve({ view_id: view_id! }),
+        ]);
+        const saved = child as {
+          id?: string; name?: string; type?: string; data_source_id?: string;
+          dashboard_view_id?: string; filter?: unknown; quick_filters?: unknown;
+          sorts?: unknown; configuration?: unknown;
+        };
+        const layout = parent as { configuration?: {
+          rows?: Array<{ widgets?: Array<{ view_id?: string }> }>
+        } };
+        if (!sameNotionId(saved.id, providerId) || saved.name !== name ||
+            saved.type !== type || !sameNotionId(saved.data_source_id, resolved.data_source_id) ||
+            !sameNotionId(saved.dashboard_view_id, view_id) ||
+            !layout.configuration?.rows?.some(r => r.widgets?.some(w => sameNotionId(w.view_id, providerId))))
+          return false;
+        const needsSchema = intent.filter !== undefined || (intent as { quick_filters?: unknown }).quick_filters !== undefined ||
+          intent.sorts !== undefined || intent.configuration !== undefined;
+        const properties = needsSchema
+          ? await resolveViewFilterProperties(notion, resolved.data_source_id!)
+          : { ok: true as const, properties: {} as ViewFilterProperties };
+        if (!properties.ok) return false;
+        const aliases = buildPropertyAliasMap(properties.properties);
+        if (aliases.ambiguous.length > 0) return false;
+        return canonicalViewFilter(saved.filter, aliases.aliases) === canonicalViewFilter(intent.filter, aliases.aliases) &&
+          canonicalQuickFilters(saved.quick_filters, aliases.aliases) === canonicalQuickFilters((intent as { quick_filters?: unknown }).quick_filters, aliases.aliases) &&
+          (intent.sorts === undefined ||
+            canonicalViewSorts(saved.sorts, aliases.aliases) === canonicalViewSorts(intent.sorts, aliases.aliases)) &&
+          (intent.configuration === undefined ||
+            viewConfigurationMatches(saved.configuration, intent.configuration, aliases.aliases));
+      },
+        });
+        if (coordination.kind === "hold" || !guardedResult)
+          return { ok: false, error: coordinationHold(coordination) };
+        view = guardedResult;
+        coordinationVerified = coordination.kind === "verified";
+      } else {
+        view = await notion.views.create(asSdk<CreateViewBody>(body));
       }
     } catch (error) {
       if (pendingKey) {
@@ -999,7 +1071,8 @@ register({
       }
       // A returned ID is not proof that the Dashboard reflects the intended
       // widget. Keep the exact-ID hold until ensure verifies native membership.
-      rememberPendingWidget(partition, pendingKey, { kind: "known", id: view.id });
+      if (coordinationVerified) forgetPendingWidget(partition, pendingKey);
+      else rememberPendingWidget(partition, pendingKey, { kind: "known", id: view.id });
     }
     return { ok: true, data: slimView(view, verbose ?? false) };
     };
@@ -1168,28 +1241,63 @@ register({
       action: "would_create", dashboard_view_id: view_id,
       data_source_id, name, type, placement: placement ?? { type: "new_row" },
     } };
-    // Prearm the unknown-result hold: Notion may have committed a widget even
-    // when a transport timeout prevents SDK receipt of the created ID.
-    rememberPendingWidget(partition, pendingKey, { kind: "unknown" });
     let created: Awaited<ReturnType<typeof notion.views.create>>;
+    let coordinationVerified = false;
     try {
-      const phase = await beginProtectedMutationPhase("dashboard.widget_create", {
-        block_id: view_id,
-      });
-      created = await notion.views.create(asSdk<CreateViewBody>({
+      let guardedResult: Awaited<ReturnType<typeof notion.views.create>> | undefined;
+      const intent = {
         view_id, data_source_id, name, type,
         ...(placement ? { placement } : {}),
         ...(compiled.filter !== undefined ? { filter: compiled.filter } : {}),
-        ...(sorts ? { sorts } : {}),
+        ...(sorts !== undefined ? { sorts } : {}),
         ...(configuration !== undefined ? { configuration } : {}),
-      }));
-      if (phase !== null) {
-        if (!created || typeof created.id !== "string" ||
-            !/^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.test(created.id)) {
-          throw new Error("Dashboard widget CREATE response has no attributable native UUID");
+      };
+      const coordination = await guardedDashboardWidgetCreate({
+        client: notion,
+        ledger: getProtectedDashboardWidgetLedger(view_id),
+        intent,
+        create: async (immutableIntent) => {
+          rememberPendingWidget(partition, pendingKey, { kind: "unknown" });
+          const phase = await beginProtectedMutationPhase("dashboard.widget_create", { block_id: view_id });
+          guardedResult = await notion.views.create(asSdk<CreateViewBody>(immutableIntent));
+          if (!guardedResult || typeof guardedResult.id !== "string" ||
+              !/^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.test(guardedResult.id))
+            throw new Error("Dashboard widget CREATE response has no attributable native UUID");
+          if (phase !== null) await settleProtectedMutationPhase(phase, { block_id: guardedResult.id });
+          return guardedResult.id;
+        },
+      verify: async (providerId) => {
+        const [child, parent] = await Promise.all([
+          notion.views.retrieve({ view_id: providerId }),
+          notion.views.retrieve({ view_id }),
+        ]);
+        const saved = child as (typeof fullViews)[number];
+        const layout = parent as { configuration?: {
+          rows?: Array<{ widgets?: Array<{view_id?: string}> }>
+        } };
+        let readbackMapping = mapping;
+        let schemaVerified = true;
+        if (Object.keys(properties).length === 0 &&
+            (compiled.filter != null || saved.filter != null ||
+             sorts !== undefined || configuration !== undefined)) {
+          const readbackProperties = await resolveViewFilterProperties(notion, data_source_id);
+          schemaVerified = readbackProperties.ok;
+          if (readbackProperties.ok)
+            readbackMapping = buildPropertyAliasMap(readbackProperties.properties);
         }
-        await settleProtectedMutationPhase(phase, { block_id: created.id });
-      }
+        return schemaVerified && readbackMapping.ambiguous.length === 0 &&
+          sameNotionId(saved.id, providerId) && saved.name === name && saved.type === type &&
+          sameNotionId(saved.data_source_id, data_source_id) &&
+          sameNotionId(saved.dashboard_view_id, view_id) &&
+          Boolean(layout.configuration?.rows?.some(r =>
+            r.widgets?.some(w => sameNotionId(w.view_id, providerId)))) &&
+          driftFields(saved, readbackMapping.aliases).length === 0;
+      },
+      });
+      if (coordination.kind === "hold" || !guardedResult)
+        return { ok: false, error: coordinationHold(coordination) };
+      created = guardedResult;
+      coordinationVerified = coordination.kind === "verified";
     } catch (error) {
       if (definitelyRejectedViewMutation(error)) {
         forgetPendingWidget(partition, pendingKey);
@@ -1208,30 +1316,9 @@ register({
         fix: "Reconcile native Dashboard membership before another create.",
       } };
     }
-    // Read-after-write verification is best effort; a successful mutation
-    // must NEVER be represented as a failed create merely because reads lag.
-    let verified = false;
-    try {
-      const child = await notion.views.retrieve({ view_id: created.id });
-      const parent = await notion.views.retrieve({ view_id });
-      const p = parent as { configuration?: { rows?: Array<{ widgets?: Array<{view_id?: string}> }> } };
-      const saved = child as (typeof fullViews)[number];
-      // A membership receipt alone does not establish the requested settings.
-      // Resolve aliases after creation if the preflight did not need a schema.
-      let readbackMapping = mapping;
-      let schemaVerified = true;
-      if (Object.keys(properties).length === 0 &&
-          (compiled.filter != null || saved.filter != null || sorts !== undefined || configuration !== undefined)) {
-        const readbackProperties = await resolveViewFilterProperties(notion, data_source_id);
-        schemaVerified = readbackProperties.ok;
-        if (readbackProperties.ok) readbackMapping = buildPropertyAliasMap(readbackProperties.properties);
-      }
-      verified = schemaVerified && readbackMapping.ambiguous.length === 0 &&
-        saved.id === created.id && saved.name === name && saved.type === type &&
-        saved.data_source_id === data_source_id && saved.dashboard_view_id === view_id &&
-        Boolean(p.configuration?.rows?.some((r) => r.widgets?.some((w) => w.view_id === created.id))) &&
-        driftFields(saved, readbackMapping.aliases).length === 0;
-    } catch { /* The created id remains authoritative; do not retry blindly. */ }
+    // The operator-approved guarded adapter already performs native readback.
+    // An unverified or unknown outcome stays fenced by both receipt layers.
+    const verified = coordinationVerified;
     if (verified) forgetPendingWidget(partition, pendingKey);
     else rememberPendingWidget(partition, pendingKey, { kind: "known", id: created.id });
     return { ok: true, data: {

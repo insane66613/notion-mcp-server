@@ -69,41 +69,37 @@ describe("protected Dashboard create idempotency", () => {
     expect(stub.views.retrieve).not.toHaveBeenCalled();
   });
 
-  it("persists keyed Dashboard creation and deduplicates identical re-submissions", async () => {
+  it("denies a keyed Dashboard CREATE without operator approval and durably deduplicates the HOLD", async () => {
     const payload = { ...request, idempotency_key: "protected-dashboard-create-1" };
     const first = await dispatch("create_view", payload);
     expect(first).toMatchObject({
-      ok: true, idempotency_receipt: { decision: "accepted", durable: true },
+      ok: false, error: { code: "dashboard_widget_coordination_hold" },
+      idempotency_receipt: { decision: "accepted", durable: true },
     });
     const again = await dispatch("create_view", payload);
     expect(again).toMatchObject({
-      idempotency_receipt: { decision: "deduplicated", durable: true },
+      ok: false, idempotency_receipt: { decision: "deduplicated", durable: true },
     });
-    expect(stub.views.create).toHaveBeenCalledTimes(1);
+    expect(stub.views.create).not.toHaveBeenCalled();
     const { readFile } = await import("node:fs/promises");
     const state = JSON.parse(await readFile(process.env.NOTION_MCP_IDEMPOTENCY_STATE_PATH!, "utf8"));
-    const phases = Object.values((Object.values(state.entries)[0] as any).phase_progress) as any[];
-    expect(phases.map(phase => [phase.phase, phase.status])).toEqual([
-      ["dashboard.widget_create", "response_verified"],
-    ]);
+    const phases = Object.values((Object.values(state.entries)[0] as any).phase_progress ?? {}) as any[];
+    expect(phases).toEqual([]);
   });
 
-  it("journals ensure_dashboard_widget on the same incumbent protected creation ledger", async () => {
+  it("denies ensure_dashboard_widget before the native CREATE phase when operator approval is missing", async () => {
     const result = await dispatch("ensure_dashboard_widget", {
       ...request, idempotency_key: "R45-ensure-create",
     });
-    expect(result).toMatchObject({ ok: true,
+    expect(result).toMatchObject({
+      ok: false, error: { code: "dashboard_widget_coordination_hold" },
       idempotency_receipt: { decision: "accepted", durable: true },
     });
-    expect(stub.views.create).toHaveBeenCalledTimes(1);
+    expect(stub.views.create).not.toHaveBeenCalled();
     const { readFile } = await import("node:fs/promises");
     const ledger = JSON.parse(await readFile(process.env.NOTION_MCP_IDEMPOTENCY_STATE_PATH!, "utf8"));
     const entry = Object.values(ledger.entries)[0] as any;
-    expect(Object.values(entry.phase_progress)).toEqual(expect.arrayContaining([
-      expect.objectContaining({ phase: "dashboard.widget_create",
-        status: "response_verified",
-        block_id: "2a3b24cd-ab11-48f2-a668-0f1cb6546b2a" }),
-    ]));
+    expect(entry.phase_progress ?? {}).toEqual({});
   });
 
   it("rejects mixed unkeyed batches and item-level keys before SDK access", async () => {
