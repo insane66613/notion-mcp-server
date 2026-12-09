@@ -67,7 +67,9 @@ describe("authorization-scoped dashboard serialization", () => {
         blocked.release();
         await Promise.all([first, second]);
       }
-      expect(await second).toMatchObject({ ok: true });
+      expect(await second).toMatchObject(op === "create_view"
+        ? { ok: false, error: { code: "dashboard_widget_verification_pending" } }
+        : { ok: true });
     }
   );
 
@@ -96,7 +98,8 @@ describe("authorization-scoped dashboard serialization", () => {
       blocked.release();
       await Promise.all([first, second]);
     }
-    expect(await second).toMatchObject({ ok: true });
+    expect(await second).toMatchObject({ ok: false,
+      error: { code: "dashboard_widget_verification_pending" } });
     expect(replacement.views.create).toHaveBeenCalledTimes(1);
     expect(c.views.retrieve).not.toHaveBeenCalled();
     expect(c.views.create).not.toHaveBeenCalled();
@@ -165,7 +168,8 @@ describe("authorization partition lifecycle", () => {
       a.views.retrieve.mockResolvedValue(dashboard(request.view_id));
       a.views.create.mockResolvedValueOnce(one).mockResolvedValueOnce(two);
       for (const name of ["One", "Two"]) {
-        expect(await dispatch("ensure_dashboard_widget", { ...request, name })).toMatchObject({ ok: true, data: { verified: false } });
+        expect(await dispatch("ensure_dashboard_widget", { ...request, name })).toMatchObject({ ok: false,
+          error: { code: "dashboard_widget_verification_pending" } });
       }
       await turn();
       expect(tracker.retained()).toBe(1);
@@ -193,7 +197,8 @@ describe("authorization partition lifecycle", () => {
     try {
       a.views.retrieve.mockResolvedValue(dashboard(request.view_id));
       a.views.create.mockResolvedValueOnce(one);
-      expect(await dispatch("ensure_dashboard_widget", { ...request, name: "First" })).toMatchObject({ ok: true, data: { verified: false } });
+      expect(await dispatch("ensure_dashboard_widget", { ...request, name: "First" })).toMatchObject({ ok: false,
+        error: { code: "dashboard_widget_verification_pending" } });
       a.views.retrieve.mockImplementation(async ({ view_id }) =>
         view_id === request.view_id ? dashboard(view_id, ["first"]) :
           view_id === "first" ? one : dashboard("other-dashboard"));
@@ -209,7 +214,8 @@ describe("authorization partition lifecycle", () => {
         blocked.release();
         await inFlight;
       }
-      expect(await inFlight).toMatchObject({ ok: true, data: { verified: false } });
+      expect(await inFlight).toMatchObject({ ok: false,
+        error: { code: "dashboard_widget_verification_pending" } });
       expect(await dispatch("ensure_dashboard_widget", other)).toMatchObject({ ok: false, error: { code: "dashboard_widget_verification_pending" } });
       expect(a.views.create).toHaveBeenCalledTimes(2);
       await turn();

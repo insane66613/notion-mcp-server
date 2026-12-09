@@ -22,9 +22,9 @@ describe("Dec06 widget partition",()=>{
   it("does not share a pending ID across authenticated clients; retains A hold on return",async()=>{
     const a=make(),b=make();
     active=a;a.views.retrieve.mockResolvedValue(empty);a.views.create.mockResolvedValue({id:"widget-a",name:"Widget",type:"table"});
-    expect(await dispatch("ensure_dashboard_widget",req)).toMatchObject({ok:true,data:{verified:false}});
+    expect(await dispatch("ensure_dashboard_widget",req)).toMatchObject({ok:false,error:{code:"dashboard_widget_verification_pending"}});
     active=b;b.views.retrieve.mockResolvedValue(empty);b.views.create.mockResolvedValue({id:"widget-b",name:"Widget",type:"table"});
-    expect(await dispatch("ensure_dashboard_widget",{...req,data_source_id:"ds-b"})).toMatchObject({ok:true,data:{verified:false}});
+    expect(await dispatch("ensure_dashboard_widget",{...req,data_source_id:"ds-b"})).toMatchObject({ok:false,error:{code:"dashboard_widget_verification_pending"}});
     expect(b.views.create).toHaveBeenCalledTimes(1);
     active=a;
     expect(await dispatch("ensure_dashboard_widget",req)).toMatchObject({ok:false,error:{code:"dashboard_widget_verification_pending"}});
@@ -46,7 +46,7 @@ describe("Dec06 widget partition",()=>{
     active=first;
     first.views.retrieve.mockResolvedValue({...empty,id:input.view_id});
     first.views.create.mockResolvedValue({id:"uncertain-rebound",name:input.name,type:"table"});
-    expect(await dispatch("ensure_dashboard_widget",input)).toMatchObject({ok:true,data:{verified:false}});
+    expect(await dispatch("ensure_dashboard_widget",input)).toMatchObject({ok:false,error:{code:"dashboard_widget_verification_pending"}});
     active=second;
     second.views.retrieve.mockResolvedValue({...empty,id:input.view_id});
     expect(await dispatch("ensure_dashboard_widget",input)).toMatchObject({ok:false,error:{code:"dashboard_widget_verification_pending"}});

@@ -67,7 +67,8 @@ describe("unknown-outcome Dashboard creation fencing", () => {
     stub.views.create.mockResolvedValueOnce({ id: "new-view",
       name: request.name, type: request.type, dashboard_view_id: request.view_id });
     const explicitNew = await dispatch("create_view", request);
-    expect(explicitNew.ok).toBe(true);
+    expect(explicitNew).toMatchObject({ ok: false,
+      error: { code: "dashboard_widget_verification_pending" } });
     expect(stub.views.create).toHaveBeenCalledTimes(2);
   });
 
@@ -104,7 +105,8 @@ describe("known-ID and definitive rejection reconciliation", () => {
       dashboard_view_id: request.view_id,
     });
     const raw = await dispatch("create_view", request);
-    expect(raw.ok).toBe(true);
+    expect(raw).toMatchObject({ ok: false,
+      error: { code: "dashboard_widget_verification_pending" } });
     const immediateEnsure = await dispatch("ensure_dashboard_widget", request);
     const immediateRaw = await dispatch("create_view", request);
     expect(immediateEnsure).toMatchObject({ ok: false, error: {
@@ -128,7 +130,8 @@ describe("known-ID and definitive rejection reconciliation", () => {
       id: "raw-unique-id", name: request.name, type: request.type,
       dashboard_view_id: request.view_id,
     });
-    expect((await dispatch("create_view", request)).ok).toBe(true);
+    expect(await dispatch("create_view", request)).toMatchObject({ ok: false,
+      error: { code: "dashboard_widget_verification_pending" } });
     showCreated(); // Same-name child "reconciled-view", NOT "raw-unique-id".
     const result = await dispatch("ensure_dashboard_widget", request);
     expect(result).toMatchObject({ ok: false, error: {
@@ -155,7 +158,8 @@ describe("known-ID and definitive rejection reconciliation", () => {
         data_source_id: request.data_source_id, dashboard_view_id: request.view_id,
       });
       const second = await dispatch(op, request);
-      expect(second.ok).toBe(true);
+      expect(second).toMatchObject({ ok: false,
+        error: { code: "dashboard_widget_verification_pending" } });
       expect(stub.views.create).toHaveBeenCalledTimes(2);
     },
   );
@@ -185,7 +189,8 @@ describe("definitive SDK view-creation rejection matrix", () => {
     expect(first.error?.code).not.toBe("dashboard_widget_verification_pending");
     stub.views.create.mockResolvedValueOnce({ id: "eventually-created", name: request.name,
       type: request.type, data_source_id: request.data_source_id, dashboard_view_id: request.view_id });
-    expect((await dispatch(op, request)).ok).toBe(true);
+    expect(await dispatch(op, request)).toMatchObject({ ok: false,
+      error: { code: "dashboard_widget_verification_pending" } });
     expect(stub.views.create).toHaveBeenCalledTimes(2);
   });
 });

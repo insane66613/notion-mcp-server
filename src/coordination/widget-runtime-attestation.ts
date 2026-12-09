@@ -25,12 +25,12 @@ export type GuardedWidgetCreate<T> = {
   timeoutMs?: number;
 };
 
-// Source-only reference adapter: no production entrypoint calls this helper.
-// The registered operations use the incumbent protected JSON ledger instead.
-// This separately implemented SQLite ledger is intentionally NOT activated until
-// an approved runtime/owner/ACL attestation and migration architecture exists.
-// users.me executes on the same authenticated client instance that will
-// perform CREATE. The adapter must separately prove CREATE retry suppression.
+// Both production Dashboard CREATE operations use this operator-approved guard
+// IN ADDITION to the incumbent protected JSON idempotency journal. No SQLite
+// ledger is available until an independent Windows SID/ACL, module-hash,
+// workspace/bot and Dashboard allowlist attestation succeeds; never initialize
+// or migrate production storage from this request path. users.me executes on
+// the same authenticated client instance used for CREATE and native readback.
 export async function guardedDashboardWidgetCreate<T>(
   options: GuardedWidgetCreate<T>
 ): Promise<WidgetCreateResult> {
