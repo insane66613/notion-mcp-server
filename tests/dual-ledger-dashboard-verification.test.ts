@@ -12,7 +12,23 @@ import { dispatch } from "../src/dispatch/index.js";
 // Real SQLite protocol and real guarded adapter. Only the operator's Windows
 // activation lookup and provider transport are replaced with disposable fakes.
 // These tests cannot grant production approval, credentials or bypass the gate.
-const h = vi.hoisted(() => ({ client: null as any, ledger: null as any }));
+const h = vi.hoisted(() => ({ client: null as any, ledger: null as any,
+  failJsonAck: false, failJsonSettle: false }));
+vi.mock("../src/dispatch/protected-idempotency.js", async (original) => {
+  const actual = await original<typeof import("../src/dispatch/protected-idempotency.js")>();
+  return { ...actual,
+    acknowledgeProtectedDashboardMutationPhase: async (...args: Parameters<typeof actual.acknowledgeProtectedDashboardMutationPhase>) => {
+      if (h.failJsonAck) throw Object.assign(new Error("synthetic JSON checkpoint unavailable"),
+        { code: "idempotency_json_ack_failed" });
+      return actual.acknowledgeProtectedDashboardMutationPhase(...args);
+    },
+    settleProtectedMutationPhase: async (...args: Parameters<typeof actual.settleProtectedMutationPhase>) => {
+      if (h.failJsonSettle) throw Object.assign(new Error("synthetic final JSON checkpoint unavailable"),
+        { code: "idempotency_json_settle_failed" });
+      return actual.settleProtectedMutationPhase(...args);
+    },
+  };
+});
 vi.mock("../src/services/notion.js", () => ({
   getClient: async () => h.client,
   withPinnedNotionCredential: async (action: () => Promise<unknown>) => action(),
@@ -67,6 +83,7 @@ beforeEach(async () => {
   h.ledger = opened;
   h.client = api;
   mode = "verified"; created = false; parentReads = 0;
+  h.failJsonAck = false; h.failJsonSettle = false;
   api.users.me.mockReset().mockResolvedValue(identity);
   api.views.retrieve.mockReset().mockImplementation(async ({ view_id }: {view_id:string}) => {
     if (canonical(view_id) === canonical(viewId)) {
@@ -170,8 +187,58 @@ describe.each(["create_view", "ensure_dashboard_widget"] as const)(
         error: { code: "dashboard_widget_coordination_hold" } });
       const { entry, phase } = await jsonPhase();
       expect(entry.operation_result_ok).toBe(false);
-      expect(phase.status).toBe("provider_acknowledged");
-      expect(phase.block_id).toBe(canonical(providerId));
+      expect(phase.status).toBe("started");
+      expect(canonical(phase.block_id)).toBe(canonical(viewId));
+      expect(api.views.create).toHaveBeenCalledTimes(1);
+    });
+  }
+);
+
+describe.each(["create_view", "ensure_dashboard_widget"] as const)(
+  "durable provider UUID survives JSON acknowledgment failures: %s", operation => {
+    it("fails JSON provider-ack checkpoint after native UUID without losing SQLite ACK or replay", async () => {
+      h.failJsonAck = true;
+      const originalKey = "json-ack-error-" + randomUUID();
+      const result = await invoke(operation, originalKey);
+      expect(result).toMatchObject({
+        ok: false, error: { code: "dashboard_widget_checkpoint_pending" },
+      });
+      expect(opened.inspect(scope, key)).toMatchObject({
+        kind: "observed", receipt: { state: "PROVIDER_ACK", providerId: canonical(providerId) },
+      });
+      const { entry, phase } = await jsonPhase();
+      expect(entry.operation_result_ok).toBe(false);
+      expect(phase.status).toBe("started");
+      expect(canonical(phase.block_id)).toBe(canonical(viewId));
+      expect(result.error?.code).not.toBe("dashboard_widget_verification_pending");
+      const exact = await invoke(operation, originalKey);
+      expect(exact).toMatchObject({ ok: false,
+        idempotency_receipt: { decision: "deduplicated", durable: true } });
+      const different = await invoke(operation, "new-durable-key-" + randomUUID());
+      expect(different.ok).toBe(false);
+      expect(opened.inspect(scope, key)).toMatchObject({
+        kind: "observed", receipt: { state: "PROVIDER_ACK", providerId: canonical(providerId) },
+      });
+      expect(api.views.create).toHaveBeenCalledTimes(1);
+    });
+    it("holds final JSON settle failure after real SQLite VERIFIED with known UUID and no replay", async () => {
+      h.failJsonSettle = true;
+      const originalKey = "json-final-settle-" + randomUUID();
+      const result = await invoke(operation, originalKey);
+      expect(result).toMatchObject({ ok: false,
+        error: { code: "dashboard_widget_verification_pending" } });
+      expect(opened.inspect(scope, key)).toMatchObject({
+        kind: "observed", receipt: { state: "VERIFIED", providerId: canonical(providerId) },
+      });
+      const { entry, phase } = await jsonPhase();
+      expect(entry.operation_result_ok).toBe(false);
+      expect(phase).toMatchObject({
+        status: "provider_acknowledged", block_id: canonical(providerId),
+      });
+      const same = await invoke(operation, originalKey);
+      expect(same).toMatchObject({ ok: false,
+        idempotency_receipt: { decision: "deduplicated", durable: true } });
+      await invoke(operation, "new-key-after-final-settle-" + randomUUID());
       expect(api.views.create).toHaveBeenCalledTimes(1);
     });
   }

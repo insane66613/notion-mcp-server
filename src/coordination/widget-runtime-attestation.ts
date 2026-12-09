@@ -21,6 +21,7 @@ export type GuardedWidgetCreate<T> = {
   ledger: DashboardWidgetReceipts | undefined;
   intent: T;
   create: (intent: Readonly<T>) => Awaitable<unknown>;
+  onProviderAck?: (providerId: string, intent: Readonly<T>) => Awaitable<void>;
   verify: (providerId: string, intent: Readonly<T>) => Awaitable<boolean>;
   timeoutMs?: number;
 };
@@ -34,7 +35,7 @@ export type GuardedWidgetCreate<T> = {
 export async function guardedDashboardWidgetCreate<T>(
   options: GuardedWidgetCreate<T>
 ): Promise<WidgetCreateResult> {
-  const { client, ledger, create, verify, timeoutMs } = options;
+  const { client, ledger, create, onProviderAck, verify, timeoutMs } = options;
   if (!ledger) return { kind: "hold", reason: "ledger_unavailable" };
   let authenticatedIdentity: unknown;
   let intent: T;
@@ -59,6 +60,7 @@ export async function guardedDashboardWidgetCreate<T>(
     owner: randomUUID(),
     timeoutMs: timeoutMs ?? 20_000,
     create: frozenIntent => withSingleAttemptNotionWrite(() => Promise.resolve(create(frozenIntent))),
+    ...(onProviderAck ? { onProviderAck } : {}),
     verify,
   });
 }

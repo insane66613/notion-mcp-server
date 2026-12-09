@@ -9,7 +9,7 @@ type Awaitable<T> = T | PromiseLike<T>;
 type Ambiguity = "create_threw" | "create_timeout" | "invalid_provider_id";
 type HoldReason = "invalid_input" | "ledger_unavailable" | "admission_refused" |
   "existing_receipt" | "fingerprint_conflict" | "call_not_allowed" |
-  "provider_outcome_unknown" | "ambiguity_not_confirmed" |
+  "provider_outcome_unknown" | "json_checkpoint_not_confirmed" | "ambiguity_not_confirmed" |
   "ack_not_confirmed" | "verification_not_confirmed";
 
 export type WidgetCreateResult =
@@ -27,6 +27,7 @@ export type WidgetCreateOptions<T> = {
   timeoutMs: number;
   // Return only the provider view ID, never a provider response/error object.
   create: (intent: Readonly<T>) => Awaitable<unknown>;
+  onProviderAck?: (providerId: string, intent: Readonly<T>) => Awaitable<void>;
   verify: (providerId: string, intent: Readonly<T>) => Awaitable<boolean>;
 };
 
@@ -63,15 +64,17 @@ export async function executeWidgetCreate<T>(options: WidgetCreateOptions<T>): P
   let ledger: DashboardWidgetReceipts, scope: ReturnType<typeof parseWidgetReceiptScope>,
     identity: ReturnType<typeof fingerprintWidgetIntent>, intent: Readonly<T>,
     owner: string, timeoutMs: number, create: WidgetCreateOptions<T>["create"],
+    onProviderAck: WidgetCreateOptions<T>["onProviderAck"],
     verify: WidgetCreateOptions<T>["verify"];
   try {
     const input = options.ledger;
     if (!(input instanceof DashboardWidgetReceipts))
       return { kind: "hold", reason: "ledger_unavailable" };
     ledger = input;
-    ({ owner, timeoutMs, create, verify } = options);
+    ({ owner, timeoutMs, create, onProviderAck, verify } = options);
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647 ||
-        typeof create !== "function" || typeof verify !== "function")
+        typeof create !== "function" || typeof verify !== "function" ||
+        (onProviderAck !== undefined && typeof onProviderAck !== "function"))
       return { kind: "hold", reason: "invalid_input" };
     scope = parseWidgetReceiptScope(options.authenticatedIdentity);
     const original = options.intent;
@@ -127,6 +130,16 @@ export async function executeWidgetCreate<T>(options: WidgetCreateOptions<T>): P
       return { kind: "hold", reason: "ack_not_confirmed", observedProviderId: id };
     storedId = ack.receipt.providerId;
   } catch { return { kind: "hold", reason: "ack_not_confirmed", observedProviderId: id }; }
+
+  // The exact provider UUID is already durably stored in SQLite PROVIDER_ACK.
+  // A JSON checkpoint failure cannot now be mislabeled as an unknown provider
+  // CREATE: return the UUID in a non-replayable reconciliation HOLD instead.
+  if (onProviderAck) {
+    const checkpoint = await bounded(() => onProviderAck!(storedId, intent), timeoutMs);
+    if (checkpoint.kind !== "returned")
+      return { kind: "hold", reason: "json_checkpoint_not_confirmed",
+        state: "PROVIDER_ACK", providerId: storedId };
+  }
 
   // The trusted callback verifies exact parent membership, source, type, name
   // and configuration against the immutable intent. Read lag is not absence.

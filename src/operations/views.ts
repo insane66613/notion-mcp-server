@@ -764,7 +764,9 @@ function widgetVerificationPending(name: string): OpError {
 function coordinationHold(result: WidgetCreateResult): OpError {
   const reason = result.kind === "hold" ? result.reason : "provider_outcome_unknown";
   return {
-    code: reason === "fingerprint_conflict" ? "dashboard_widget_conflict" : "dashboard_widget_coordination_hold",
+    code: reason === "fingerprint_conflict" ? "dashboard_widget_conflict" :
+      reason === "json_checkpoint_not_confirmed" ? "dashboard_widget_checkpoint_pending" :
+      "dashboard_widget_coordination_hold",
     message: `Dashboard creation held: ${reason}.`,
     fix: "Inspect the authenticated provider, trusted shared receipt and provider-side outcome before authorizing a new CREATE.",
   };
@@ -994,9 +996,11 @@ register({
             if (protectedDashboardPhase !== null && (!guardedResult || typeof guardedResult.id !== "string" ||
                 !/^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.test(guardedResult.id)))
               throw new Error("Dashboard widget CREATE returned no attributable native UUID");
-            if (protectedDashboardPhase !== null)
-              await acknowledgeProtectedDashboardMutationPhase(protectedDashboardPhase, guardedResult.id);
             return guardedResult.id;
+          },
+          onProviderAck: async (providerId) => {
+            if (protectedDashboardPhase !== null)
+              await acknowledgeProtectedDashboardMutationPhase(protectedDashboardPhase, providerId);
           },
       verify: async (providerId, intent) => {
         const [child, parent] = await Promise.all([
@@ -1283,9 +1287,11 @@ register({
           if (protectedDashboardPhase !== null && (!guardedResult || typeof guardedResult.id !== "string" ||
               !/^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.test(guardedResult.id)))
             throw new Error("Dashboard widget CREATE response has no attributable native UUID");
-          if (protectedDashboardPhase !== null)
-            await acknowledgeProtectedDashboardMutationPhase(protectedDashboardPhase, guardedResult.id);
           return guardedResult.id;
+        },
+        onProviderAck: async (providerId) => {
+          if (protectedDashboardPhase !== null)
+            await acknowledgeProtectedDashboardMutationPhase(protectedDashboardPhase, providerId);
         },
       verify: async (providerId) => {
         const [child, parent] = await Promise.all([
