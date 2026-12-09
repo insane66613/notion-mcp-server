@@ -212,7 +212,7 @@ describe("context budget admission", () => {
       { block_id: chain[0], markdown: "bounded" }, handler);
     expect(result.ok).toBe(true);
     expect(handler).toHaveBeenCalledOnce();
-    expect(mocks.block).toHaveBeenCalledTimes(12);
+    expect(mocks.block).toHaveBeenCalledTimes(24);
     expect(mocks.page).toHaveBeenCalledTimes(2);
   });
   it("holds ancestry one level beyond the maximum, before any write", async () => {
@@ -282,7 +282,7 @@ describe("context budget admission", () => {
     const row = "33333333333333333333333333333333";
     const source = "44444444444444444444444444444444";
     const database = "55555555555555555555555555555555";
-    mocks.block.mockResolvedValueOnce({ parent: { type: "data_source_id", data_source_id: source } });
+    mocks.block.mockResolvedValue({ parent: { type: "data_source_id", data_source_id: source } });
     mocks.dataSource.mockResolvedValue({ parent: { type: "database_id", database_id: database } });
     mocks.database.mockResolvedValue({ parent: { type: "page_id", page_id: ID } });
     const handler = vi.fn(async () => ({ ok: true }));
@@ -328,6 +328,78 @@ describe("context budget admission", () => {
     const result = await withContextBudget("append_blocks", { block_id: row, markdown: "new" }, handler);
     expect(result).toMatchObject({ ok: false, error: { code: "context_ancestry_unresolved_hold" } });
     expect(mocks.database).not.toHaveBeenCalled();
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { type: "workspace" },
+    { type: "workspace", workspace: false },
+    { type: "workspace", workspace: "true" },
+  ])("holds malformed workspace parent %j without writing", async (parent) => {
+    mocks.block.mockResolvedValue({ parent });
+    const handler = vi.fn(async () => ({ ok: true }));
+    const result = await withContextBudget("append_blocks",
+      { block_id: UNTRACKED, markdown: "unguarded" }, handler);
+    expect(result).toMatchObject({ ok: false, error: { code: "context_ancestry_unresolved_hold" } });
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it("follows synchronized data source through another source to a protected page", async () => {
+    const row = "33333333333333333333333333333333";
+    const source = "44444444444444444444444444444444";
+    const nested = "66666666666666666666666666666666";
+    const database = "55555555555555555555555555555555";
+    mocks.block.mockResolvedValue({ parent: { type: "data_source_id", data_source_id: source } });
+    mocks.dataSource.mockImplementation(async ({ data_source_id }: { data_source_id: string }) =>
+      ({ parent: data_source_id === source
+        ? { type: "data_source_id", data_source_id: nested }
+        : { type: "database_id", database_id: database } }));
+    mocks.database.mockResolvedValue({ parent: { type: "page_id", page_id: ID } });
+    const handler = vi.fn(async () => ({ ok: true }));
+    const result = await withContextBudget("append_blocks", { block_id: row, markdown: "bounded" }, handler);
+    expect(result.ok).toBe(true);
+    expect(handler).toHaveBeenCalledOnce();
+    expect(mocks.page).toHaveBeenCalledTimes(2);
+    expect(mocks.dataSource).toHaveBeenCalledWith({ data_source_id: nested });
+  });
+
+  it("holds a cycle between synchronized data sources", async () => {
+    const row = "33333333333333333333333333333333";
+    const source = "44444444444444444444444444444444";
+    const nested = "66666666666666666666666666666666";
+    mocks.block.mockResolvedValue({ parent: { type: "data_source_id", data_source_id: source } });
+    mocks.dataSource.mockImplementation(async ({ data_source_id }: { data_source_id: string }) =>
+      ({ parent: { type: "data_source_id", data_source_id: data_source_id === source ? nested : source } }));
+    const handler = vi.fn(async () => ({ ok: true }));
+    const result = await withContextBudget("append_blocks", { block_id: row, markdown: "new" }, handler);
+    expect(result).toMatchObject({ ok: false, error: { code: "context_ancestry_cycle_hold" } });
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it("holds a malformed synchronized data-source parent ID", async () => {
+    const row = "33333333333333333333333333333333";
+    mocks.block.mockResolvedValue({ parent: {
+      type: "data_source_id", data_source_id: "44444444444444444444444444444444",
+    } });
+    mocks.dataSource.mockResolvedValue({ parent: { type: "data_source_id" } });
+    const handler = vi.fn(async () => ({ ok: true }));
+    const result = await withContextBudget("append_blocks", { block_id: row, markdown: "new" }, handler);
+    expect(result).toMatchObject({ ok: false, error: { code: "context_ancestry_unresolved_hold" } });
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it("refuses a descendant append reparented before its queued handler", async () => {
+    const row = "33333333333333333333333333333333";
+    let rowReads = 0;
+    mocks.block.mockImplementation(async ({ block_id }: { block_id: string }) => {
+      if (block_id !== row) return { parent: { type: "workspace", workspace: true } };
+      rowReads += 1;
+      return { parent: { type: "page_id", page_id: rowReads === 1 ? ID : UNTRACKED } };
+    });
+    const handler = vi.fn(async () => ({ ok: true }));
+    const result = await withContextBudget("append_blocks", { block_id: row, markdown: "new" }, handler);
+    expect(result).toMatchObject({ ok: false, error: { code: "context_ancestry_changed_hold" } });
+    expect(rowReads).toBe(2);
     expect(handler).not.toHaveBeenCalled();
   });
 

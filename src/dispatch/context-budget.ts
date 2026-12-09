@@ -191,14 +191,21 @@ async function targetFor(
       }).join("");
     }
     const parent = record(block.parent);
-    // A data source must resolve through its containing database; a synthetic
-    // workspace parent would otherwise silently bypass a protected page.
-    if (kind === "data_source" && parent?.type !== "database_id") {
+    // A source can belong to a database or another synchronized data source.
+    // Neither a source nor an invalid workspace discriminator may terminate
+    // ancestry as an unguarded write.
+    if (kind === "data_source" &&
+        parent?.type !== "database_id" && parent?.type !== "data_source_id") {
       return { hold: error("context_ancestry_unresolved_hold",
-        "A native data-source parent did not resolve to a database.",
-        "Verify the containing database before allowing a write.") };
+        "A native data-source parent is not a database or data source.",
+        "Resolve the containing source/database before allowing a write.") };
     }
-    if (parent?.type === "workspace") return undefined;
+    if (parent?.type === "workspace") {
+      if (parent.workspace === true) return undefined;
+      return { hold: error("context_ancestry_unresolved_hold",
+        "The native workspace terminal discriminator is incomplete.",
+        "Verify the exact native workspace parent before allowing a write.") };
+    }
     const type = parent?.type;
     const next = type === "page_id" ? normalize(parent?.page_id)
       : type === "block_id" ? normalize(parent?.block_id)
@@ -267,13 +274,16 @@ export async function withContextBudget(
   if (target && "hold" in target) return { ok: false, error: target.hold };
   if (!target) return handler();
   return withPageQueue(target.id, async () => {
-    // The first ancestry lookup selects the queue only. For update_block, read
-    // its text AGAIN after the preceding write has completed, inside the queue.
-    // Otherwise the page readback is fresh but originalText can be stale.
+    // The first ancestry lookup selects the queue only. A descendant append or
+    // block update must revalidate ancestry after prior queued writers finish.
+    // For update_block, the original rich-text snapshot must also be fresh.
     let snapshotTarget = target;
-    if (operation === "update_block") {
+    if (operation === "update_block" ||
+        (operation === "append_blocks" && normalize(payload.block_id) !== target.id)) {
       let fresh: ScopeResolution | undefined;
-      try { fresh = await targetFor(operation, payload, budgets, notion, true); }
+      try { fresh = await targetFor(
+        operation, payload, budgets, notion, operation === "update_block"
+      ); }
       catch (cause) {
         return { ok: false, error: error("context_ancestry_readback_hold",
           String(cause), "Reconcile the native block's current ancestry before mutation.") };
