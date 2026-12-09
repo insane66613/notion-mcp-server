@@ -28,3 +28,4 @@
 
 # Claude Code agent worktrees
 .claude/worktrees/
+# SANDBOX_TO_GITHUB_SMOKE_20261209: nonfunctional test comment; branch only.
