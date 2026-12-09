@@ -416,3 +416,66 @@ it("fails without executable context when rename is rejected before replacement"
   expect(await readFile(path, "utf8")).toBe(original);
   expect(native.retrieve).toHaveBeenCalledTimes(2);
 });
+
+it("never retries an ambiguous EBUSY rename when canonical readback fails", async () => {
+  const fs = (await import("node:fs")).promises;
+  const original = await readFile(path, "utf8");
+  const nativeRead = fs.readFile.bind(fs);
+  let faultActive = false;
+  const rename = vi.spyOn(fs, "rename").mockImplementation(async () => {
+    faultActive = true;
+    throw Object.assign(new Error("rename outcome uncertain"), { code: "EBUSY" });
+  });
+  const read = vi.spyOn(fs, "readFile").mockImplementation((async (...args: unknown[]) => {
+    if (faultActive && String(args[0]) === path)
+      throw Object.assign(new Error("canonical temporarily unreadable"), { code: "EIO" });
+    return (nativeRead as (...args: unknown[]) => Promise<unknown>)(...args);
+  }) as typeof fs.readFile);
+  try {
+    await expect(withBoundedAdmission(() =>
+      beginIdempotentRequest("ensure_dashboard_widget", payload(), "ambiguous-ebusy")
+    )).rejects.toMatchObject({ code: "idempotency_commit_outcome_unknown" });
+    expect(rename).toHaveBeenCalledTimes(1);
+  } finally { read.mockRestore(); rename.mockRestore(); }
+  expect(await readFile(path, "utf8")).toBe(original);
+});
+
+it("never retries EBUSY when an unexpected third canonical generation appears", async () => {
+  const fs = (await import("node:fs")).promises;
+  const nativeRead = fs.readFile.bind(fs);
+  let failedRename = false;
+  const rename = vi.spyOn(fs, "rename").mockImplementation(async () => {
+    failedRename = true;
+    throw Object.assign(new Error("conflicting target generation"), { code: "EBUSY" });
+  });
+  const read = vi.spyOn(fs, "readFile").mockImplementation((async (...args: unknown[]) => {
+    if (failedRename && String(args[0]) === path) return Buffer.from("unrecognized-third-generation");
+    return (nativeRead as (...args: unknown[]) => Promise<unknown>)(...args);
+  }) as typeof fs.readFile);
+  try {
+    await expect(withBoundedAdmission(() =>
+      beginIdempotentRequest("ensure_dashboard_widget", payload(), "third-generation")
+    )).rejects.toMatchObject({ code: "idempotency_commit_outcome_unknown" });
+    expect(rename).toHaveBeenCalledTimes(1);
+  } finally { read.mockRestore(); rename.mockRestore(); }
+});
+
+it("permits an EBUSY retry only after exact prior canonical readback", async () => {
+  const fs = (await import("node:fs")).promises;
+  const originalRename = fs.rename.bind(fs);
+  let calls = 0;
+  const rename = vi.spyOn(fs, "rename").mockImplementation(async (...args: any[]) => {
+    calls += 1;
+    if (calls === 1) throw Object.assign(new Error("no replacement yet"), { code: "EBUSY" });
+    return originalRename(args[0], args[1]);
+  });
+  try {
+    const admitted = await withBoundedAdmission(() =>
+      beginIdempotentRequest("ensure_dashboard_widget", payload(), "proven-unchanged-retry")
+    );
+    expect(admitted.action).toBe("execute");
+    expect(rename).toHaveBeenCalledTimes(2);
+    const saved = JSON.parse(await readFile(path, "utf8"));
+    expect(saved.entries[admitted.context.key_hash]).toBeDefined();
+  } finally { rename.mockRestore(); }
+});
