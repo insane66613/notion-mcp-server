@@ -914,14 +914,14 @@ register({
       client: notion,
       ledger: getProtectedDashboardWidgetLedger(),
       intent: body,
-      create: async (intent) => {
-        created = await notion.views.create(asSdk<CreateViewBody>(intent));
+      create: async (client, intent) => {
+        created = await client.views.create(asSdk<CreateViewBody>(intent));
         return created.id;
       },
-      verify: async (providerId, intent) => {
+      verify: async (client, providerId, intent) => {
         const [child, parent] = await Promise.all([
-          notion.views.retrieve({ view_id: providerId }),
-          notion.views.retrieve({ view_id }),
+          client.views.retrieve({ view_id: providerId }),
+          client.views.retrieve({ view_id }),
         ]);
         const saved = child as {
           id?: string; name?: string; type?: string; data_source_id?: string;
@@ -939,7 +939,7 @@ register({
         const needsSchema = intent.filter !== undefined || intent.quick_filters !== undefined ||
           intent.sorts !== undefined || intent.configuration !== undefined;
         const properties = needsSchema
-          ? await resolveViewFilterProperties(notion, resolved.data_source_id!)
+          ? await resolveViewFilterProperties(client, resolved.data_source_id!)
           : { ok: true as const, properties: {} as ViewFilterProperties };
         if (!properties.ok) return false;
         const aliases = buildPropertyAliasMap(properties.properties);
@@ -1126,14 +1126,14 @@ register({
       client: notion,
       ledger: getProtectedDashboardWidgetLedger(),
       intent,
-      create: async (immutableIntent) => {
-        created = await notion.views.create(asSdk<CreateViewBody>(immutableIntent));
+      create: async (client, immutableIntent) => {
+        created = await client.views.create(asSdk<CreateViewBody>(immutableIntent));
         return created.id;
       },
-      verify: async (providerId) => {
+      verify: async (client, providerId) => {
         const [child, parent] = await Promise.all([
-          notion.views.retrieve({ view_id: providerId }),
-          notion.views.retrieve({ view_id }),
+          client.views.retrieve({ view_id: providerId }),
+          client.views.retrieve({ view_id }),
         ]);
         const saved = child as (typeof fullViews)[number];
         const layout = parent as { configuration?: {
@@ -1144,7 +1144,7 @@ register({
         if (Object.keys(properties).length === 0 &&
             (compiled.filter != null || saved.filter != null || quick_filters != null ||
              saved.quick_filters != null || sorts !== undefined || configuration !== undefined)) {
-          const readbackProperties = await resolveViewFilterProperties(notion, data_source_id);
+          const readbackProperties = await resolveViewFilterProperties(client, data_source_id);
           schemaVerified = readbackProperties.ok;
           if (readbackProperties.ok)
             readbackMapping = buildPropertyAliasMap(readbackProperties.properties);

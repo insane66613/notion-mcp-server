@@ -14,11 +14,13 @@ export function getProtectedDashboardWidgetLedger(): DashboardWidgetReceipts | u
 
 type Awaitable<T> = T | PromiseLike<T>;
 export type GuardedWidgetCreate<T> = {
-  client: Pick<Client, "users">;
+  client: Client;
   ledger: DashboardWidgetReceipts | undefined;
   intent: T;
-  create: (intent: Readonly<T>) => Awaitable<unknown>;
-  verify: (providerId: string, intent: Readonly<T>) => Awaitable<boolean>;
+  // Supply the same authenticated Client explicitly to both provider callbacks.
+  // A callback must use this client; never capture a separate Notion account.
+  create: (client: Client, intent: Readonly<T>) => Awaitable<unknown>;
+  verify: (client: Client, providerId: string, intent: Readonly<T>) => Awaitable<boolean>;
   timeoutMs?: number;
 };
 
@@ -28,20 +30,26 @@ export type GuardedWidgetCreate<T> = {
 export async function guardedDashboardWidgetCreate<T>(
   options: GuardedWidgetCreate<T>
 ): Promise<WidgetCreateResult> {
-  if (!options.ledger) return { kind: "hold", reason: "ledger_unavailable" };
+  // Snapshot caller-selected dependencies before any asynchronous identity read.
+  // A caller changing its options object during users.me cannot swap the
+  // authenticated client, ledger, callbacks, or intended operation.
+  const { client, ledger, intent, create, verify, timeoutMs } = options;
+  if (!ledger) return { kind: "hold", reason: "ledger_unavailable" };
   let authenticatedIdentity: unknown;
   try {
-    authenticatedIdentity = await options.client.users.me({});
+    authenticatedIdentity = await client.users.me({});
   } catch {
-    return { kind: "hold", reason: "invalid_input" };
+    // Safe and non-sensitive: a missing/outage/rejected identity is not a
+    // malformed caller input. Never attempt CREATE after this failure.
+    return { kind: "hold", reason: "identity_unavailable" };
   }
   return executeWidgetCreate({
-    ledger: options.ledger,
+    ledger,
     authenticatedIdentity,
-    intent: options.intent,
+    intent,
     owner: randomUUID(),
-    timeoutMs: options.timeoutMs ?? 20_000,
-    create: intent => withSingleAttemptNotionWrite(() => Promise.resolve(options.create(intent))),
-    verify: options.verify,
+    timeoutMs: timeoutMs ?? 20_000,
+    create: snapshot => withSingleAttemptNotionWrite(() => Promise.resolve(create(client, snapshot))),
+    verify: (providerId, snapshot) => verify(client, providerId, snapshot),
   });
 }

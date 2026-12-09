@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { DashboardWidgetReceipts } from "../src/coordination/dashboard-widget-receipts.js";
+import { guardedDashboardWidgetCreate, type GuardedWidgetCreate } from "../src/coordination/widget-runtime-attestation.js";
+import type { Client } from "../src/utils/notion-sdk-runtime.js";
 import { initOperations } from "../src/operations/index.js";
 import { dispatch } from "../src/dispatch/index.js";
 
@@ -119,7 +121,8 @@ describe("protected Dashboard create admission", () => {
     stub.users.me.mockRejectedValue(new Error("synthetic authentication rejection"));
     const result = await dispatch("create_view", widget);
     expect(result).toMatchObject({
-      ok: false, error: { code: "dashboard_widget_coordination_hold" },
+      ok: false, error: { code: "dashboard_widget_coordination_hold",
+        message: "Dashboard creation held: identity_unavailable." },
     });
     expect(stub.users.me).toHaveBeenCalledOnce();
     expect(stub.views.create).not.toHaveBeenCalled();
@@ -136,6 +139,49 @@ describe("protected Dashboard create admission", () => {
       ok: false, error: { code: "dashboard_widget_coordination_hold" },
     });
     expect(stub.views.create).not.toHaveBeenCalled();
+  });
+
+  it("keeps the authenticated client pinned through mutable caller options", async () => {
+    const expectedId = fixtureUuid("pinned-writer");
+    const other = {
+      users: { me: vi.fn(async () => authenticatedBot) },
+      views: { create: vi.fn(async () => ({ id: fixtureUuid("wrong-writer") })) },
+    };
+    let options!: GuardedWidgetCreate<typeof widget>;
+    const bound = {
+      users: { me: vi.fn(async () => {
+        // Simulate another task changing options during an asynchronous
+        // users.me call. The provider callbacks must still use this client.
+        options.client = other as unknown as Client;
+        return authenticatedBot;
+      }) },
+      views: { create: vi.fn(async () => ({ id: expectedId })) },
+    };
+    const observed: Client[] = [];
+    options = {
+      client: bound as unknown as Client,
+      ledger: fixture.ledger,
+      intent: widget,
+      create: async (client, immutableIntent) => {
+        observed.push(client);
+        return (await client.views.create(
+          immutableIntent as Parameters<Client["views"]["create"]>[0]
+        )).id;
+      },
+      verify: async (client, id, immutableIntent) => {
+        observed.push(client);
+        expect(id).toBe(expectedId.replace(/-/g, "").toLowerCase());
+        return immutableIntent.name === widget.name;
+      },
+    };
+    const result = await guardedDashboardWidgetCreate(options);
+    expect(result).toMatchObject({
+      kind: "verified", providerId: expectedId.replace(/-/g, "").toLowerCase(),
+    });
+    expect(observed).toEqual([bound, bound]);
+    expect(bound.views.create).toHaveBeenCalledOnce();
+    expect(other.users.me).not.toHaveBeenCalled();
+    expect(other.views.create).not.toHaveBeenCalled();
   });
 });
 
