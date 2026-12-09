@@ -1,6 +1,16 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { initOperations } from "../src/operations/index.js";
 import { dispatch } from "../src/dispatch/index.js";
+// Test-only injection: exercise legacy queue/readback logic with a synthetic
+// admitted widget gate. Production guard and missing-approval tests stay real.
+vi.mock("../src/coordination/widget-runtime-attestation.js", async () => {
+  const testGate = await import("./fixtures/mock-approved-widget-guard.js");
+  return {
+    guardedDashboardWidgetCreate: testGate.fakeAuthorizedWidgetCreate,
+    getProtectedDashboardWidgetLedger: testGate.fakeOperatorLedger,
+  };
+});
+
 
 const stub = {
   dataSources: { retrieve: vi.fn() },
@@ -62,10 +72,12 @@ describe("create_view Dashboard widgets", () => {
       placement: { type: "existing_row", row_index: 0 },
       where: { Status: "Open" },
     });
-    expect(result.ok).toBe(true);
-    expect(result).toMatchObject({
-      data: { id: "widget-1", dashboard_view_id: "dash-1" },
-    });
+    expect(result).toMatchObject({ ok: false,
+      error: { code: "dashboard_widget_verification_pending" } });
+    // The write was transmitted, but membership was not proven. Never
+    // expose a successful result solely from a provider acknowledgment.
+    expect(result).toMatchObject({ ok: false,
+      error: { code: "dashboard_widget_verification_pending" } });
     expect(stub.views.create).toHaveBeenCalledWith(expect.objectContaining({
       view_id: "dash-1",
       data_source_id: "source-1",
@@ -154,7 +166,8 @@ describe("create_view Dashboard widgets", () => {
     expect(stub.views.create).toHaveBeenCalledTimes(1);
     releaseCreate();
     const [one, two] = await Promise.all([first, second]);
-    expect(one.ok).toBe(true);
+    expect(one).toMatchObject({ ok: false,
+      error: { code: "dashboard_widget_verification_pending" } });
     expect(two).toMatchObject({ ok: false, error: { code: "dashboard_full" } });
     expect(stub.views.create).toHaveBeenCalledTimes(1);
   });
@@ -169,7 +182,8 @@ describe("create_view Dashboard widgets", () => {
       id: "status-widget", name: "Open Items", type: "table", dashboard_view_id: "dash-1",
     });
     const result = await dispatch("create_view", { ...widget, where: { Status: "Open" } });
-    expect(result.ok).toBe(true);
+    expect(result).toMatchObject({ ok: false,
+      error: { code: "dashboard_widget_verification_pending" } });
     expect(stub.views.create).toHaveBeenCalledWith(expect.objectContaining({
       filter: { property: "Status", status: { equals: "Open" } },
     }));
@@ -190,7 +204,8 @@ describe("create_view Dashboard widgets", () => {
     stub.views.retrieve.mockResolvedValue(dashboard([]));
     stub.views.create.mockResolvedValue({ id: "raw-null", type: "table", name: "Open Items" });
     const raw = await dispatch("create_view", { ...widget, filter: null });
-    expect(raw.ok).toBe(true);
+    expect(raw).toMatchObject({ ok: false,
+      error: { code: "dashboard_widget_verification_pending" } });
     expect(stub.views.create).toHaveBeenCalledWith(expect.objectContaining({ filter: null }));
     expect(stub.dataSources.retrieve).not.toHaveBeenCalled();
     stub.views.create.mockClear();
@@ -213,7 +228,8 @@ describe("create_view Dashboard widgets", () => {
     const result = await dispatch("create_view", {
       ...widget, where: { AND: [{ Status: "Open" }, { Count: { gte: 2 } }] },
     });
-    expect(result.ok).toBe(true);
+    expect(result).toMatchObject({ ok: false,
+      error: { code: "dashboard_widget_verification_pending" } });
     expect(stub.views.create).toHaveBeenCalledWith(expect.objectContaining({
       filter: { and: [
         { property: "Status", status: { equals: "Open" } },
@@ -235,7 +251,8 @@ describe("create_view Dashboard widgets", () => {
     const result = await dispatch("create_view", {
       ...widget, where: { OR: [{ NOT: { Status: "Open" } }, { Count: { gt: 5 } }] },
     });
-    expect(result.ok).toBe(true);
+    expect(result).toMatchObject({ ok: false,
+      error: { code: "dashboard_widget_verification_pending" } });
     expect(stub.views.create).toHaveBeenCalledWith(expect.objectContaining({
       filter: { or: [
         { property: "Status", status: { does_not_equal: "Open" } },
@@ -252,7 +269,8 @@ describe("create_view Dashboard widgets", () => {
     const result = await dispatch("create_view", {
       ...widget, type: "list", placement: { type: "new_row", row_index: 1 },
     });
-    expect(result.ok).toBe(true);
+    expect(result).toMatchObject({ ok: false,
+      error: { code: "dashboard_widget_verification_pending" } });
     expect(stub.views.create).toHaveBeenCalledWith(expect.objectContaining({
       placement: { type: "new_row", row_index: 1 },
     }));
@@ -538,7 +556,7 @@ describe("ensure_dashboard_widget", () => {
     });
     const first = await dispatch("ensure_dashboard_widget", pendingRequest);
     expect(first).toMatchObject({
-      ok: true, data: { action: "created", verified: false, verification_required: true },
+      ok: false, error: { code: "dashboard_widget_verification_pending" },
     });
     // A different unhinted where must not defeat an outstanding uncertain
     // membership write by attempting schema resolution or another create.
@@ -581,7 +599,7 @@ describe("ensure_dashboard_widget", () => {
     const input = { ...request, view_id: dashId, sorts: [{ property: "Status", direction: "ascending" }] };
     const first = await dispatch("ensure_dashboard_widget", input);
     expect(first).toMatchObject({
-      ok: true, data: { action: "created", widget: { id: created.id }, verified: false, verification_required: true },
+      ok: false, error: { code: "dashboard_widget_verification_pending" },
     });
     const second = await dispatch("ensure_dashboard_widget", input);
     expect(second).toMatchObject({ ok: false, error: { code: "dashboard_widget_conflict" } });
@@ -594,7 +612,7 @@ describe("ensure_dashboard_widget", () => {
     stub.views.retrieve.mockResolvedValue({ ...dashboard([]), id: dashId });
     stub.views.create.mockResolvedValue({ id: "original-widget", name: "Open Items", type: "table" });
     expect(await dispatch("ensure_dashboard_widget", input)).toMatchObject({
-      ok: true, data: { action: "created", verified: false },
+      ok: false, error: { code: "dashboard_widget_verification_pending" },
     });
     stub.views.retrieve.mockImplementation(async ({ view_id }) =>
       view_id === dashId
@@ -734,7 +752,8 @@ describe("ensure_dashboard_widget", () => {
     const result = await dispatch("ensure_dashboard_widget", {
       ...request, view_id: dashId, where: { Status: "Open" },
     });
-    expect(result.ok).toBe(true);
+    expect(result).toMatchObject({ ok: false,
+      error: { code: "dashboard_widget_verification_pending" } });
     expect(stub.views.create).toHaveBeenCalledTimes(1);
   });
 
@@ -747,11 +766,8 @@ describe("ensure_dashboard_widget", () => {
     });
     const result = await dispatch("ensure_dashboard_widget", { ...request, view_id: dashId });
     expect(result).toMatchObject({
-      ok: true,
-      data: {
-        action: "created", verified: false, verification_required: true,
-        widget: { id: "new-widget" },
-      },
+      ok: false,
+      error: { code: "dashboard_widget_verification_pending" },
     });
   });
 

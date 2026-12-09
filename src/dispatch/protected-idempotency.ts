@@ -1113,6 +1113,37 @@ export async function beginProtectedMutationPhase(phase, details = {}) {
     });
     return sequence;
 }
+// Provider acknowledgment is durable evidence, not final Dashboard verification.
+// A lost SQLite ACK or native readback cannot be represented as a completed
+// JSON phase. The known provider UUID must remain available for reconciliation.
+export async function acknowledgeProtectedDashboardMutationPhase(sequence, providerViewId) {
+    if (sequence === null) return;
+    const active = phaseContext.getStore();
+    if (!active || !Number.isSafeInteger(sequence) || sequence <= 0 ||
+        typeof providerViewId !== "string" ||
+        !/^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.test(providerViewId)) {
+        throw Object.assign(new Error("Invalid Dashboard provider acknowledgment."), {
+            code: "idempotency_dashboard_provider_ack_invalid",
+        });
+    }
+    const providerId = providerViewId.replace(/-/g, "").toLowerCase();
+    await withLedgerMutation(async (ledger) => {
+        const entry = ledger.entries[active.context.key_hash];
+        checkedPhaseContext(entry, active.context);
+        const phase = entry.phase_progress?.[sequence];
+        if (!phase || phase.phase !== "dashboard.widget_create" || phase.status !== "started") {
+            throw Object.assign(new Error("Dashboard provider acknowledgment phase mismatch."), {
+                code: "idempotency_dashboard_provider_ack_mismatch",
+            });
+        }
+        entry.phase_progress[sequence] = {
+            ...phase, status: "provider_acknowledged", block_id: providerId,
+            acknowledged_at: nowIso(),
+        };
+        entry.updated_at = nowIso();
+    });
+}
+
 export async function settleProtectedMutationPhase(sequence, details = {}) {
     if (sequence === null) return;
     const active = phaseContext.getStore();
@@ -1129,8 +1160,15 @@ export async function settleProtectedMutationPhase(sequence, details = {}) {
         const entry = ledger.entries[active.context.key_hash];
         checkedPhaseContext(entry, active.context);
         const progress = entry.phase_progress?.[sequence];
-        if (!progress || progress.status !== "started") {
-            throw Object.assign(new Error("Protected write phase has no pending attempt."), {
+        const dashboard = progress?.phase === "dashboard.widget_create";
+        const acknowledgedId = typeof blockId === "string"
+            ? blockId.replace(/-/g, "").toLowerCase() : null;
+        if (!progress ||
+            (dashboard
+                ? progress.status !== "provider_acknowledged" ||
+                    !acknowledgedId || progress.block_id !== acknowledgedId
+                : progress.status !== "started")) {
+            throw Object.assign(new Error("Protected write phase is not verified or has the wrong native ID."), {
                 code: "idempotency_phase_not_started",
             });
         }
@@ -1296,11 +1334,16 @@ function recoveryFrom(entry) {
         const index = Number(raw);
         if (!Number.isSafeInteger(index) || index <= 0 || !phase ||
             !PROTECTED_PHASES.has(phase.phase) ||
-            !["started", "response_verified"].includes(phase.status)) {
+            !["started", "provider_acknowledged", "response_verified"].includes(phase.status) ||
+            (phase.status === "provider_acknowledged" &&
+                (phase.phase !== "dashboard.widget_create" ||
+                 typeof phase.block_id !== "string" ||
+                 !/^[a-f0-9]{32}$/.test(phase.block_id)))) {
             invalidPhases = true;
             continue;
         }
-        if (phase.status === "started") phaseStarted.push(index);
+        if (phase.status === "started" || phase.status === "provider_acknowledged")
+            phaseStarted.push(index);
         else phaseResponseObserved.push(index);
     }
     const classification = incompleteHistory || invalidPhases ? "insufficient_history" :

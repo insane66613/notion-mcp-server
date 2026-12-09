@@ -4,6 +4,16 @@ let active=make();
 vi.mock("../src/services/notion.js",()=>({getClient:async()=>active}));
 import {initOperations} from "../src/operations/index.js";
 import {dispatch} from "../src/dispatch/index.js";
+// Test-only injection: exercise legacy queue/readback logic with a synthetic
+// admitted widget gate. Production guard and missing-approval tests stay real.
+vi.mock("../src/coordination/widget-runtime-attestation.js", async () => {
+  const testGate = await import("./fixtures/mock-approved-widget-guard.js");
+  return {
+    guardedDashboardWidgetCreate: testGate.fakeAuthorizedWidgetCreate,
+    getProtectedDashboardWidgetLedger: testGate.fakeOperatorLedger,
+  };
+});
+
 import {bindClientAuthorization,clientAuthorizationPartition} from "../src/services/client-partition.js";
 beforeAll(async()=>{await initOperations()});
 const req={view_id:"dash-scope",data_source_id:"ds-a",name:"Widget",type:"table"};
@@ -12,9 +22,9 @@ describe("Dec06 widget partition",()=>{
   it("does not share a pending ID across authenticated clients; retains A hold on return",async()=>{
     const a=make(),b=make();
     active=a;a.views.retrieve.mockResolvedValue(empty);a.views.create.mockResolvedValue({id:"widget-a",name:"Widget",type:"table"});
-    expect(await dispatch("ensure_dashboard_widget",req)).toMatchObject({ok:true,data:{verified:false}});
+    expect(await dispatch("ensure_dashboard_widget",req)).toMatchObject({ok:false,error:{code:"dashboard_widget_verification_pending"}});
     active=b;b.views.retrieve.mockResolvedValue(empty);b.views.create.mockResolvedValue({id:"widget-b",name:"Widget",type:"table"});
-    expect(await dispatch("ensure_dashboard_widget",{...req,data_source_id:"ds-b"})).toMatchObject({ok:true,data:{verified:false}});
+    expect(await dispatch("ensure_dashboard_widget",{...req,data_source_id:"ds-b"})).toMatchObject({ok:false,error:{code:"dashboard_widget_verification_pending"}});
     expect(b.views.create).toHaveBeenCalledTimes(1);
     active=a;
     expect(await dispatch("ensure_dashboard_widget",req)).toMatchObject({ok:false,error:{code:"dashboard_widget_verification_pending"}});
@@ -36,7 +46,7 @@ describe("Dec06 widget partition",()=>{
     active=first;
     first.views.retrieve.mockResolvedValue({...empty,id:input.view_id});
     first.views.create.mockResolvedValue({id:"uncertain-rebound",name:input.name,type:"table"});
-    expect(await dispatch("ensure_dashboard_widget",input)).toMatchObject({ok:true,data:{verified:false}});
+    expect(await dispatch("ensure_dashboard_widget",input)).toMatchObject({ok:false,error:{code:"dashboard_widget_verification_pending"}});
     active=second;
     second.views.retrieve.mockResolvedValue({...empty,id:input.view_id});
     expect(await dispatch("ensure_dashboard_widget",input)).toMatchObject({ok:false,error:{code:"dashboard_widget_verification_pending"}});

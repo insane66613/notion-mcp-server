@@ -2,6 +2,16 @@ import { beforeAll, describe, expect, it, vi } from "vitest";
 import { bindClientAuthorization, clientAuthorizationPartition } from "../src/services/client-partition.js";
 import { initOperations } from "../src/operations/index.js";
 import { dispatch } from "../src/dispatch/index.js";
+// Test-only injection: exercise legacy queue/readback logic with a synthetic
+// admitted widget gate. Production guard and missing-approval tests stay real.
+vi.mock("../src/coordination/widget-runtime-attestation.js", async () => {
+  const testGate = await import("./fixtures/mock-approved-widget-guard.js");
+  return {
+    guardedDashboardWidgetCreate: testGate.fakeAuthorizedWidgetCreate,
+    getProtectedDashboardWidgetLedger: testGate.fakeOperatorLedger,
+  };
+});
+
 
 const make = (token: string) => {
   const client = { views: { retrieve: vi.fn(), create: vi.fn() }, dataSources: { retrieve: vi.fn() } };
@@ -50,12 +60,16 @@ describe("authorization-scoped dashboard serialization", () => {
       try {
         await turn();
         expect(secondDone).toBe(true);
-        expect(b.views.retrieve).toHaveBeenCalledTimes(1);
+        // A write performs two additional native verification reads; the
+        // read-only ensure dry run performs only the capacity preflight.
+        expect(b.views.retrieve).toHaveBeenCalledTimes(op === "create_view" ? 3 : 1);
       } finally {
         blocked.release();
         await Promise.all([first, second]);
       }
-      expect(await second).toMatchObject({ ok: true });
+      expect(await second).toMatchObject(op === "create_view"
+        ? { ok: false, error: { code: "dashboard_widget_verification_pending" } }
+        : { ok: true });
     }
   );
 
@@ -84,7 +98,8 @@ describe("authorization-scoped dashboard serialization", () => {
       blocked.release();
       await Promise.all([first, second]);
     }
-    expect(await second).toMatchObject({ ok: true });
+    expect(await second).toMatchObject({ ok: false,
+      error: { code: "dashboard_widget_verification_pending" } });
     expect(replacement.views.create).toHaveBeenCalledTimes(1);
     expect(c.views.retrieve).not.toHaveBeenCalled();
     expect(c.views.create).not.toHaveBeenCalled();
@@ -153,7 +168,8 @@ describe("authorization partition lifecycle", () => {
       a.views.retrieve.mockResolvedValue(dashboard(request.view_id));
       a.views.create.mockResolvedValueOnce(one).mockResolvedValueOnce(two);
       for (const name of ["One", "Two"]) {
-        expect(await dispatch("ensure_dashboard_widget", { ...request, name })).toMatchObject({ ok: true, data: { verified: false } });
+        expect(await dispatch("ensure_dashboard_widget", { ...request, name })).toMatchObject({ ok: false,
+          error: { code: "dashboard_widget_verification_pending" } });
       }
       await turn();
       expect(tracker.retained()).toBe(1);
@@ -181,7 +197,8 @@ describe("authorization partition lifecycle", () => {
     try {
       a.views.retrieve.mockResolvedValue(dashboard(request.view_id));
       a.views.create.mockResolvedValueOnce(one);
-      expect(await dispatch("ensure_dashboard_widget", { ...request, name: "First" })).toMatchObject({ ok: true, data: { verified: false } });
+      expect(await dispatch("ensure_dashboard_widget", { ...request, name: "First" })).toMatchObject({ ok: false,
+        error: { code: "dashboard_widget_verification_pending" } });
       a.views.retrieve.mockImplementation(async ({ view_id }) =>
         view_id === request.view_id ? dashboard(view_id, ["first"]) :
           view_id === "first" ? one : dashboard("other-dashboard"));
@@ -197,7 +214,8 @@ describe("authorization partition lifecycle", () => {
         blocked.release();
         await inFlight;
       }
-      expect(await inFlight).toMatchObject({ ok: true, data: { verified: false } });
+      expect(await inFlight).toMatchObject({ ok: false,
+        error: { code: "dashboard_widget_verification_pending" } });
       expect(await dispatch("ensure_dashboard_widget", other)).toMatchObject({ ok: false, error: { code: "dashboard_widget_verification_pending" } });
       expect(a.views.create).toHaveBeenCalledTimes(2);
       await turn();
