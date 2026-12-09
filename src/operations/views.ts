@@ -18,6 +18,8 @@ import {
   type DeleteViewQueryBody,
 } from "../utils/notion-types.js";
 import { notionId } from "../schema/id.js";
+import { guardedDashboardWidgetCreate, getProtectedDashboardWidgetLedger } from "../coordination/widget-runtime-attestation.js";
+import type { WidgetCreateResult } from "../coordination/widget-create-protocol.js";
 
 const VERBOSE = z.boolean().optional();
 // Hydration fans out one pages.retrieve / views.retrieve per id. The dispatch
@@ -437,6 +439,10 @@ const DEFAULT_PAGE_SIZE = 100;
 const MAX_PAGE_SIZE = 100;
 const DEFAULT_ITEM_LIMIT = 1000;
 const MAX_ITEM_LIMIT = 1000;
+// A row quota must never permit 1000 empty provider requests.
+// Exhaustion is explicitly reported as incomplete, never as a complete query.
+const MAX_PAGE_WALK = 64;
+const MAX_NO_PROGRESS_PAGES = 4;
 
 const QueryViewParams = z.object({
   view_id: notionId("view").describe("View ID. Executes the view's stored filters/sorts server-side."),
@@ -492,16 +498,20 @@ register({
     const doHydrate = hydrate !== false;
 
     const hydrateIds = async (refs: Array<{ id: string }>) => {
-      if (!doHydrate) return refs.map((r) => ({ id: r.id }));
-      return mapWithConcurrency(refs, HYDRATE_CONCURRENCY, async (ref) => {
+      if (!doHydrate) return { rows: refs.map((r) => ({ id: r.id })), hydrationFailedCount: 0 };
+      let hydrationFailedCount = 0;
+      const rows = await mapWithConcurrency(refs, HYDRATE_CONCURRENCY, async (ref) => {
         try {
           const page = await notion.pages.retrieve({ page_id: ref.id });
           return slimPage(page, verbose ?? false, true);
         } catch {
-          // A row deleted between query and hydrate — surface the id, keep going.
+          // Any hydration failure makes the result incomplete; preserve the ID
+          // without exposing provider errors or assuming the row was deleted.
+          hydrationFailedCount += 1;
           return { id: ref.id, _hydration_failed: true };
         }
       });
+      return { rows, hydrationFailedCount };
     };
 
     const first = (await notion.views.queries.create(
@@ -546,10 +556,12 @@ register({
       const malformedFirst = validatePage(first, true);
       if (malformedFirst) return malformedFirst;
       if (!paginate) {
-        const rows = await hydrateIds(first.results);
+        const { rows, hydrationFailedCount } = await hydrateIds(first.results);
         // This is a one-shot read: the query job is deleted in finally.
         // Never expose a continuation cursor that has already been invalidated.
-        const incomplete = first.request_status?.type === "incomplete";
+        const upstreamIncomplete = first.request_status?.type === "incomplete";
+        const upstreamReason = upstreamIncomplete ? first.request_status?.incomplete_reason : undefined;
+        const incomplete = upstreamIncomplete || hydrationFailedCount > 0;
         const truncated = incomplete || Boolean(first.has_more) ||
           (totalCount !== undefined && totalCount > rows.length);
         return {
@@ -561,8 +573,12 @@ register({
             continuation_available: false,
             truncated,
             ...(incomplete ? { incomplete: true } : {}),
-            ...(incomplete && first.request_status?.incomplete_reason
-              ? { incomplete_reason: first.request_status.incomplete_reason } : {}),
+            ...(upstreamReason ? { incomplete_reason: upstreamReason } : {}),
+            ...(hydrationFailedCount > 0 ? {
+              incomplete_reason: upstreamReason || "hydration_failed",
+              incomplete_reasons: [...new Set([...(upstreamReason ? [upstreamReason] : []), "hydration_failed"])],
+              hydration_failed_count: hydrationFailedCount,
+            } : {}),
           },
           ...truncatedRowWarnings(rows),
         };
@@ -573,6 +589,7 @@ register({
       const refs: Array<{ id: string }> = [];
       let page: ViewQueryPage = first;
       let pagesWalked = 1;
+      let consecutiveEmptyPages = first.results.length === 0 ? 1 : 0;
       let incomplete = first.request_status?.type === "incomplete";
       const incompleteReasons = new Set<string>();
       if (incomplete && first.request_status?.incomplete_reason)
@@ -596,9 +613,14 @@ register({
           incompleteReasons.add("missing_cursor");
           break;
         }
-        // An empty or repeated page need not advance the row count. Bound
-        // the number of provider calls independently of returned rows.
-        if (seenCursors.has(cursor) || pagesWalked >= MAX_ITEM_LIMIT) {
+        // A long run of empty pages signals no progress even with fresh cursors.
+        // Keep this distinct from the ordinary 1000-row caller limit.
+        if (consecutiveEmptyPages >= MAX_NO_PROGRESS_PAGES) {
+          incomplete = true;
+          incompleteReasons.add("no_progress");
+          break;
+        }
+        if (seenCursors.has(cursor) || pagesWalked >= MAX_PAGE_WALK) {
           incomplete = true;
           incompleteReasons.add(seenCursors.has(cursor)
             ? "repeated_cursor" : "page_walk_limit");
@@ -616,6 +638,7 @@ register({
         pagesWalked += 1;
         const malformedPage = validatePage(page);
         if (malformedPage) return malformedPage;
+        consecutiveEmptyPages = page.results.length === 0 ? consecutiveEmptyPages + 1 : 0;
         if (page.request_status?.type === "incomplete") {
           incomplete = true;
           if (page.request_status.incomplete_reason)
@@ -629,7 +652,11 @@ register({
           refs.push({ id: r.id });
         }
       }
-      const rows = await hydrateIds(refs);
+      const { rows, hydrationFailedCount } = await hydrateIds(refs);
+      if (hydrationFailedCount > 0) {
+        incomplete = true;
+        incompleteReasons.add("hydration_failed");
+      }
       const truncated =
         incomplete ||
         cutWithinPage ||
@@ -645,6 +672,7 @@ register({
           continuation_available: false,
           ...(incomplete ? { incomplete: true } : {}),
           ...(incompleteReasons.size ? { incomplete_reasons: [...incompleteReasons] } : {}),
+          ...(hydrationFailedCount > 0 ? { hydration_failed_count: hydrationFailedCount } : {}),
         },
         ...truncatedRowWarnings(rows),
       };
@@ -674,6 +702,21 @@ function serializeDashboardWrite<T>(viewId: string, run: () => Promise<T>): Prom
     if (dashboardWrites.get(viewId) === settled) dashboardWrites.delete(viewId);
   });
   return current;
+}
+
+// Process-local serialization improves read consistency but is not admission.
+// SQLite receipt ownership is always checked before a Dashboard provider CREATE.
+function sameNotionId(a: unknown, b: unknown): boolean {
+  return typeof a === "string" && typeof b === "string" &&
+    a.replace(/-/g, "").toLowerCase() === b.replace(/-/g, "").toLowerCase();
+}
+function coordinationHold(result: WidgetCreateResult): OpError {
+  const reason = result.kind === "hold" ? result.reason : "provider_outcome_unknown";
+  return {
+    code: reason === "fingerprint_conflict" ? "dashboard_widget_conflict" : "dashboard_widget_coordination_hold",
+    message: `Dashboard creation held: ${reason}.`,
+    fix: "Inspect the authenticated provider, trusted shared receipt and provider-side outcome before authorizing a new CREATE.",
+  };
 }
 
 // Notion exposes dashboard rows as read-only layout metadata. Never guess
@@ -766,8 +809,11 @@ register({
     where: { Status: "Open" },
   },
   rollback: async (data) => {
-    const id = (data as { id?: string } | null)?.id;
-    if (!id) return;
+    const result = data as { id?: string; dashboard_view_id?: string } | null;
+    // Protected Dashboard receipts are not undone by unrelated batch rollback:
+    // the provider write may have succeeded even when subsequent reads failed.
+    if (!result?.id || result.dashboard_view_id) return;
+    const id = result.id;
     const notion = await getClient();
     try {
       await notion.views.delete({ view_id: id });
@@ -858,8 +904,63 @@ register({
       ...(sorts !== undefined ? { sorts } : {}),
       ...(configuration !== undefined ? { configuration } : {}),
     };
-    const view = await notion.views.create(asSdk<CreateViewBody>(body));
-    return { ok: true, data: slimView(view, verbose ?? false) };
+    // Non-Dashboard view creation retains its existing behavior.
+    if (!view_id) {
+      const view = await notion.views.create(asSdk<CreateViewBody>(body));
+      return { ok: true, data: slimView(view, verbose ?? false) };
+    }
+    let created: Awaited<ReturnType<typeof notion.views.create>> | undefined;
+    const coordination = await guardedDashboardWidgetCreate({
+      client: notion,
+      ledger: getProtectedDashboardWidgetLedger(),
+      intent: body,
+      create: async (client, intent) => {
+        created = await client.views.create(asSdk<CreateViewBody>(intent));
+        return created.id;
+      },
+      verify: async (client, providerId, intent) => {
+        const [child, parent] = await Promise.all([
+          client.views.retrieve({ view_id: providerId }),
+          client.views.retrieve({ view_id }),
+        ]);
+        const saved = child as {
+          id?: string; name?: string; type?: string; data_source_id?: string;
+          dashboard_view_id?: string; filter?: unknown; quick_filters?: unknown;
+          sorts?: unknown; configuration?: unknown;
+        };
+        const layout = parent as { configuration?: {
+          rows?: Array<{ widgets?: Array<{ view_id?: string }> }>
+        } };
+        if (!sameNotionId(saved.id, providerId) || saved.name !== name ||
+            saved.type !== type || !sameNotionId(saved.data_source_id, resolved.data_source_id) ||
+            !sameNotionId(saved.dashboard_view_id, view_id) ||
+            !layout.configuration?.rows?.some(r => r.widgets?.some(w => sameNotionId(w.view_id, providerId))))
+          return false;
+        const needsSchema = intent.filter !== undefined || intent.quick_filters !== undefined ||
+          intent.sorts !== undefined || intent.configuration !== undefined;
+        const properties = needsSchema
+          ? await resolveViewFilterProperties(client, resolved.data_source_id!)
+          : { ok: true as const, properties: {} as ViewFilterProperties };
+        if (!properties.ok) return false;
+        const aliases = buildPropertyAliasMap(properties.properties);
+        if (aliases.ambiguous.length > 0) return false;
+        return canonicalViewFilter(saved.filter, aliases.aliases) === canonicalViewFilter(intent.filter, aliases.aliases) &&
+          canonicalQuickFilters(saved.quick_filters, aliases.aliases) === canonicalQuickFilters(intent.quick_filters, aliases.aliases) &&
+          (intent.sorts === undefined ||
+            canonicalViewSorts(saved.sorts, aliases.aliases) === canonicalViewSorts(intent.sorts, aliases.aliases)) &&
+          (intent.configuration === undefined ||
+            canonicalViewConfiguration(saved.configuration, aliases.aliases) === canonicalViewConfiguration(intent.configuration, aliases.aliases));
+      },
+    });
+    if (coordination.kind === "hold" || !created)
+      return { ok: false, error: coordinationHold(coordination) };
+    return { ok: true, data: {
+      ...(slimView(created, verbose ?? false) as Record<string, unknown>),
+      // Durable Dashboard creates are never eligible for batch auto-delete.
+      dashboard_view_id: view_id,
+      ...(coordination.kind === "verified" ? {} : { verification_required: true }),
+    } };
+
     };
     return view_id ? serializeDashboardWrite(view_id, run) : run();
   }),
@@ -1012,38 +1113,54 @@ register({
       action: "would_create", dashboard_view_id: view_id,
       data_source_id, name, type, placement: placement ?? { type: "new_row" },
     } };
-    const created = await notion.views.create(asSdk<CreateViewBody>({
+    const intent = {
       view_id, data_source_id, name, type,
       ...(placement ? { placement } : {}),
       ...(compiled.filter !== undefined ? { filter: compiled.filter } : {}),
       ...(quick_filters !== undefined ? { quick_filters } : {}),
-      ...(sorts ? { sorts } : {}),
+      ...(sorts !== undefined ? { sorts } : {}),
       ...(configuration !== undefined ? { configuration } : {}),
-    }));
-    // Read-after-write verification is best effort; a successful mutation
-    // must NEVER be represented as a failed create merely because reads lag.
-    let verified = false;
-    try {
-      const child = await notion.views.retrieve({ view_id: created.id });
-      const parent = await notion.views.retrieve({ view_id });
-      const p = parent as { configuration?: { rows?: Array<{ widgets?: Array<{view_id?: string}> }> } };
-      const saved = child as (typeof fullViews)[number];
-      // A membership receipt alone does not establish the requested settings.
-      // Resolve aliases after creation if the preflight did not need a schema.
-      let readbackMapping = mapping;
-      let schemaVerified = true;
-      if (Object.keys(properties).length === 0 &&
-          (compiled.filter != null || saved.filter != null || quick_filters != null || saved.quick_filters != null || sorts !== undefined || configuration !== undefined)) {
-        const readbackProperties = await resolveViewFilterProperties(notion, data_source_id);
-        schemaVerified = readbackProperties.ok;
-        if (readbackProperties.ok) readbackMapping = buildPropertyAliasMap(readbackProperties.properties);
-      }
-      verified = schemaVerified && readbackMapping.ambiguous.length === 0 &&
-        saved.id === created.id && saved.name === name && saved.type === type &&
-        saved.data_source_id === data_source_id && saved.dashboard_view_id === view_id &&
-        Boolean(p.configuration?.rows?.some((r) => r.widgets?.some((w) => w.view_id === created.id))) &&
-        driftFields(saved, readbackMapping.aliases).length === 0;
-    } catch { /* The created id remains authoritative; do not retry blindly. */ }
+    };
+    let created: Awaited<ReturnType<typeof notion.views.create>> | undefined;
+    const coordination = await guardedDashboardWidgetCreate({
+      client: notion,
+      ledger: getProtectedDashboardWidgetLedger(),
+      intent,
+      create: async (client, immutableIntent) => {
+        created = await client.views.create(asSdk<CreateViewBody>(immutableIntent));
+        return created.id;
+      },
+      verify: async (client, providerId) => {
+        const [child, parent] = await Promise.all([
+          client.views.retrieve({ view_id: providerId }),
+          client.views.retrieve({ view_id }),
+        ]);
+        const saved = child as (typeof fullViews)[number];
+        const layout = parent as { configuration?: {
+          rows?: Array<{ widgets?: Array<{view_id?: string}> }>
+        } };
+        let readbackMapping = mapping;
+        let schemaVerified = true;
+        if (Object.keys(properties).length === 0 &&
+            (compiled.filter != null || saved.filter != null || quick_filters != null ||
+             saved.quick_filters != null || sorts !== undefined || configuration !== undefined)) {
+          const readbackProperties = await resolveViewFilterProperties(client, data_source_id);
+          schemaVerified = readbackProperties.ok;
+          if (readbackProperties.ok)
+            readbackMapping = buildPropertyAliasMap(readbackProperties.properties);
+        }
+        return schemaVerified && readbackMapping.ambiguous.length === 0 &&
+          sameNotionId(saved.id, providerId) && saved.name === name && saved.type === type &&
+          sameNotionId(saved.data_source_id, data_source_id) &&
+          sameNotionId(saved.dashboard_view_id, view_id) &&
+          Boolean(layout.configuration?.rows?.some(r =>
+            r.widgets?.some(w => sameNotionId(w.view_id, providerId)))) &&
+          driftFields(saved, readbackMapping.aliases).length === 0;
+      },
+    });
+    if (coordination.kind === "hold" || !created)
+      return { ok: false, error: coordinationHold(coordination) };
+    const verified = coordination.kind === "verified";
     if (verified) pendingDashboardWidgetIds.delete(pendingKey);
     else pendingDashboardWidgetIds.set(pendingKey, created.id);
     return { ok: true, data: {

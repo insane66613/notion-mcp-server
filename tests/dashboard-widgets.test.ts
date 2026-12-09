@@ -1,8 +1,35 @@
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { DashboardWidgetReceipts } from "../src/coordination/dashboard-widget-receipts.js";
+import { guardedDashboardWidgetCreate, type GuardedWidgetCreate } from "../src/coordination/widget-runtime-attestation.js";
+import type { Client } from "../src/utils/notion-sdk-runtime.js";
 import { initOperations } from "../src/operations/index.js";
 import { dispatch } from "../src/dispatch/index.js";
 
+const fixture = vi.hoisted(() => ({ ledger: undefined as DashboardWidgetReceipts | undefined }));
+vi.mock("../src/coordination/widget-runtime-attestation.js", async importOriginal => ({
+  ...(await importOriginal<typeof import("../src/coordination/widget-runtime-attestation.js")>()),
+  getProtectedDashboardWidgetLedger: () => fixture.ledger,
+}));
+
+const workspace = randomUUID(), principal = randomUUID();
+const authenticatedBot = {
+  object: "user", type: "bot", id: principal, bot: { workspace_id: workspace },
+};
+let fixtureDirectory = "";
+// Deterministic synthetic UUIDs preserve readable fixture labels and satisfy
+// the exact v1 receipt protocol's provider-ID validation.
+function fixtureUuid(label: string): string {
+  const hash = createHash("sha256").update("test-widget-id:" + label).digest("hex");
+  return [hash.slice(0, 8), hash.slice(8, 12), "4" + hash.slice(13, 16),
+    "8" + hash.slice(17, 20), hash.slice(20, 32)].join("-");
+}
+
 const stub = {
+  users: { me: vi.fn() },
   dataSources: { retrieve: vi.fn() },
   databases: { retrieve: vi.fn() },
   views: {
@@ -13,7 +40,11 @@ const stub = {
   },
 };
 
-vi.mock("../src/services/notion.js", () => ({ getClient: async () => stub }));
+vi.mock("../src/services/notion.js", () => ({
+  getClient: async () => stub,
+  // Retry behavior is covered with the real paced SDK in retry-http.test.ts.
+  withSingleAttemptNotionWrite: async <T>(create: () => Promise<T>) => create(),
+}));
 
 beforeAll(async () => {
   await initOperations();
@@ -23,11 +54,28 @@ beforeEach(() => {
   for (const group of Object.values(stub)) {
     for (const fn of Object.values(group)) fn.mockReset();
   }
+  stub.users.me.mockResolvedValue(authenticatedBot);
+  fixtureDirectory = realpathSync.native(mkdtempSync(path.join(tmpdir(), "widget-integr-")));
+  const result = DashboardWidgetReceipts.open({
+    databasePath: path.join(fixtureDirectory, "receipts.sqlite"),
+    mode: "initialize",
+    verifyLocalPath: file => path.dirname(file) === fixtureDirectory,
+    verifyScope: scope => scope.workspaceId === workspace.replace(/-/g, "") &&
+      scope.principalId === principal.replace(/-/g, ""),
+  });
+  if (result.kind !== "opened") throw Error("synthetic protected receipt fixture unavailable");
+  fixture.ledger = result.ledger;
+});
+
+afterEach(() => {
+  fixture.ledger?.close();
+  fixture.ledger = undefined;
+  rmSync(fixtureDirectory, { recursive: true, force: true });
 });
 
 const dashboard = (counts: number[] = []) => ({
   object: "view",
-  id: "dash-1",
+  id: fixtureUuid("dash-1"),
   type: "dashboard",
   configuration: {
     type: "dashboard",
@@ -38,20 +86,137 @@ const dashboard = (counts: number[] = []) => ({
 });
 
 const widget = {
-  view_id: "dash-1",
-  data_source_id: "source-1",
+  view_id: fixtureUuid("dash-1"),
+  data_source_id: fixtureUuid("source-1"),
   name: "Open Items",
   type: "table",
 };
+
+describe("protected Dashboard create admission", () => {
+  it("refuses direct Dashboard CREATE with no trusted shared ledger", async () => {
+    fixture.ledger?.close();
+    fixture.ledger = undefined;
+    stub.views.retrieve.mockResolvedValue(dashboard([]));
+    const result = await dispatch("create_view", widget);
+    expect(result).toMatchObject({
+      ok: false, error: { code: "dashboard_widget_coordination_hold" },
+    });
+    expect(stub.users.me).not.toHaveBeenCalled();
+    expect(stub.views.create).not.toHaveBeenCalled();
+  });
+
+  it("refuses missing-widget ensure without trusted shared ledger", async () => {
+    fixture.ledger?.close();
+    fixture.ledger = undefined;
+    stub.views.retrieve.mockResolvedValue(dashboard([]));
+    const result = await dispatch("ensure_dashboard_widget", widget);
+    expect(result).toMatchObject({
+      ok: false, error: { code: "dashboard_widget_coordination_hold" },
+    });
+    expect(stub.views.create).not.toHaveBeenCalled();
+  });
+
+  it("refuses CREATE when users.me cannot authenticate the writing client", async () => {
+    stub.views.retrieve.mockResolvedValue(dashboard([]));
+    stub.users.me.mockRejectedValue(new Error("synthetic authentication rejection"));
+    const result = await dispatch("create_view", widget);
+    expect(result).toMatchObject({
+      ok: false, error: { code: "dashboard_widget_coordination_hold",
+        message: "Dashboard creation held: identity_unavailable." },
+    });
+    expect(stub.users.me).toHaveBeenCalledOnce();
+    expect(stub.views.create).not.toHaveBeenCalled();
+  });
+
+  it("refuses cross-workspace identity even with a valid SQLite ledger", async () => {
+    stub.views.retrieve.mockResolvedValue(dashboard([]));
+    stub.users.me.mockResolvedValue({
+      ...authenticatedBot,
+      bot: { workspace_id: randomUUID() },
+    });
+    const result = await dispatch("ensure_dashboard_widget", widget);
+    expect(result).toMatchObject({
+      ok: false, error: { code: "dashboard_widget_coordination_hold" },
+    });
+    expect(stub.views.create).not.toHaveBeenCalled();
+  });
+
+  it("pins client, callbacks, CREATE and real readback through a mutated users.me", async () => {
+    const expectedId = fixtureUuid("pinned-writer");
+    const immutableName = widget.name;
+    const requestIntent = { ...widget };
+    const other = {
+      users: { me: vi.fn(async () => authenticatedBot) },
+      views: {
+        create: vi.fn(async () => ({ id: fixtureUuid("wrong-writer") })),
+        retrieve: vi.fn(async () => ({ id: fixtureUuid("wrong-readback") })),
+      },
+    };
+    const wrongCreate = vi.fn(async () => fixtureUuid("wrong-writer"));
+    const wrongVerify = vi.fn(async () => true);
+    let options!: GuardedWidgetCreate<typeof widget>;
+    const bound = {
+      users: { me: vi.fn(async () => {
+        // A concurrent caller may change every option while users.me yields.
+        options.client = other as unknown as Client;
+        options.create = wrongCreate;
+        options.verify = wrongVerify;
+        requestIntent.name = "Mutated after authentication began";
+        return authenticatedBot;
+      }) },
+      views: {
+        create: vi.fn(async () => ({ id: expectedId })),
+        retrieve: vi.fn(async () => ({ id: expectedId })),
+      },
+    };
+    const observed: Client[] = [];
+    const originalCreate = vi.fn(async (client: Client, snapshot: Readonly<typeof widget>) => {
+      observed.push(client);
+      expect(snapshot.name).toBe(immutableName);
+      return (await client.views.create(
+        snapshot as Parameters<Client["views"]["create"]>[0]
+      )).id;
+    });
+    const originalVerify = vi.fn(async (
+      client: Client, id: string, snapshot: Readonly<typeof widget>
+    ) => {
+      observed.push(client);
+      expect(snapshot.name).toBe(immutableName);
+      const readback = await client.views.retrieve({ view_id: id });
+      return readback.id.replace(/-/g, "").toLowerCase() === id;
+    });
+    options = {
+      client: bound as unknown as Client,
+      ledger: fixture.ledger,
+      intent: requestIntent,
+      create: originalCreate,
+      verify: originalVerify,
+    };
+    const result = await guardedDashboardWidgetCreate(options);
+    expect(result).toMatchObject({
+      kind: "verified", providerId: expectedId.replace(/-/g, "").toLowerCase(),
+    });
+    expect(observed).toEqual([bound, bound]);
+    expect(originalCreate).toHaveBeenCalledOnce();
+    expect(originalVerify).toHaveBeenCalledOnce();
+    expect(bound.views.create).toHaveBeenCalledOnce();
+    expect(bound.views.retrieve).toHaveBeenCalledOnce();
+    expect(other.users.me).not.toHaveBeenCalled();
+    expect(other.views.create).not.toHaveBeenCalled();
+    expect(other.views.retrieve).not.toHaveBeenCalled();
+    expect(wrongCreate).not.toHaveBeenCalled();
+    expect(wrongVerify).not.toHaveBeenCalled();
+  });
+});
 
 describe("create_view Dashboard widgets", () => {
   it("creates a widget using view_id and placement, not database_id", async () => {
     stub.views.retrieve.mockResolvedValue(dashboard([1]));
     stub.dataSources.retrieve.mockResolvedValue({
-      id: "source-1", properties: { Status: { id: "status-id", type: "status" } },
+      id: fixtureUuid("source-1"), properties: { Status: { id: "status-id", type: "status" } },
     });
     stub.views.create.mockResolvedValue({
-      id: "widget-1", name: "Open Items", type: "table", dashboard_view_id: "dash-1",
+      id: fixtureUuid("widget-1"), name: "Open Items", type: "table", dashboard_view_id: fixtureUuid("dash-1"),
     });
     const result = await dispatch("create_view", {
       ...widget,
@@ -60,26 +225,26 @@ describe("create_view Dashboard widgets", () => {
     });
     expect(result.ok).toBe(true);
     expect(result).toMatchObject({
-      data: { id: "widget-1", dashboard_view_id: "dash-1" },
+      data: { id: fixtureUuid("widget-1"), dashboard_view_id: fixtureUuid("dash-1") },
     });
     expect(stub.views.create).toHaveBeenCalledWith(expect.objectContaining({
-      view_id: "dash-1",
-      data_source_id: "source-1",
+      view_id: fixtureUuid("dash-1"),
+      data_source_id: fixtureUuid("source-1"),
       placement: { type: "existing_row", row_index: 0 },
     }));
     expect(stub.views.create.mock.calls[0][0]).not.toHaveProperty("database_id");
     expect(stub.views.create.mock.calls[0][0]).toMatchObject({
       filter: { property: "Status", status: { equals: "Open" } },
     });
-    expect(stub.dataSources.retrieve).toHaveBeenCalledExactlyOnceWith({ data_source_id: "source-1" });
+    expect(stub.dataSources.retrieve).toHaveBeenCalledExactlyOnceWith({ data_source_id: fixtureUuid("source-1") });
   });
 
   it("rejects ambiguous, invalid, or unsafe targets before creation", async () => {
     const bad = [
       { ...widget, database_id: "db-1" },
-      { view_id: "dash-1", name: "X", type: "table" },
+      { view_id: fixtureUuid("dash-1"), name: "X", type: "table" },
       { ...widget, type: "dashboard" },
-      { data_source_id: "source-1", name: "X", type: "table", placement: { type: "new_row" } },
+      { data_source_id: fixtureUuid("source-1"), name: "X", type: "table", placement: { type: "new_row" } },
     ];
     for (const params of bad) {
       const res = await dispatch("create_view", params);
@@ -90,14 +255,14 @@ describe("create_view Dashboard widgets", () => {
   });
 
   it("rejects a non-Dashboard target", async () => {
-    stub.views.retrieve.mockResolvedValue({ object: "view", id: "dash-1", type: "table" });
+    stub.views.retrieve.mockResolvedValue({ object: "view", id: fixtureUuid("dash-1"), type: "table" });
     const result = await dispatch("create_view", widget);
     expect(result).toMatchObject({ ok: false, error: { code: "not_dashboard" } });
     expect(stub.views.create).not.toHaveBeenCalled();
   });
 
   it("fails closed if the Dashboard layout cannot be inspected", async () => {
-    stub.views.retrieve.mockResolvedValue({ object: "view", id: "dash-1", type: "dashboard" });
+    stub.views.retrieve.mockResolvedValue({ object: "view", id: fixtureUuid("dash-1"), type: "dashboard" });
     const result = await dispatch("create_view", widget);
     expect(result).toMatchObject({
       ok: false, error: { code: "dashboard_layout_unavailable" },
@@ -140,7 +305,7 @@ describe("create_view Dashboard widgets", () => {
       signalEntered();
       await gate;
       filled = true;
-      return { id: "last-slot", type: "table", name: "Open Items" };
+      return { id: fixtureUuid("last-slot"), type: "table", name: "Open Items" };
     });
 
     const first = dispatch("create_view", widget);
@@ -158,11 +323,11 @@ describe("create_view Dashboard widgets", () => {
   it("compiles unhinted Dashboard where using its declared status type", async () => {
     stub.views.retrieve.mockResolvedValue(dashboard([]));
     stub.dataSources.retrieve.mockResolvedValue({
-      id: "source-1",
+      id: fixtureUuid("source-1"),
       properties: { Status: { id: "%3DV%5BM", type: "status" } },
     });
     stub.views.create.mockResolvedValue({
-      id: "status-widget", name: "Open Items", type: "table", dashboard_view_id: "dash-1",
+      id: fixtureUuid("status-widget"), name: "Open Items", type: "table", dashboard_view_id: fixtureUuid("dash-1"),
     });
     const result = await dispatch("create_view", { ...widget, where: { Status: "Open" } });
     expect(result.ok).toBe(true);
@@ -173,18 +338,18 @@ describe("create_view Dashboard widgets", () => {
 
   it("fails closed on an unavailable property schema for typed creation", async () => {
     stub.views.retrieve.mockResolvedValue(dashboard([]));
-    stub.dataSources.retrieve.mockResolvedValue({ id: "source-1" });
+    stub.dataSources.retrieve.mockResolvedValue({ id: fixtureUuid("source-1") });
     const result = await dispatch("create_view", { ...widget, where: { Status: "Open" } });
     expect(result).toMatchObject({
       ok: false, error: { code: "view_filter_schema_unavailable" },
     });
     expect(stub.views.create).not.toHaveBeenCalled();
-    expect(stub.dataSources.retrieve).toHaveBeenCalledExactlyOnceWith({ data_source_id: "source-1" });
+    expect(stub.dataSources.retrieve).toHaveBeenCalledExactlyOnceWith({ data_source_id: fixtureUuid("source-1") });
   });
 
   it("preserves raw null and rejects where combined with raw null", async () => {
     stub.views.retrieve.mockResolvedValue(dashboard([]));
-    stub.views.create.mockResolvedValue({ id: "raw-null", type: "table", name: "Open Items" });
+    stub.views.create.mockResolvedValue({ id: fixtureUuid("raw-null"), type: "table", name: "Open Items" });
     const raw = await dispatch("create_view", { ...widget, filter: null });
     expect(raw.ok).toBe(true);
     expect(stub.views.create).toHaveBeenCalledWith(expect.objectContaining({ filter: null }));
@@ -200,12 +365,12 @@ describe("create_view Dashboard widgets", () => {
   it("compiles a compound AND with status and number using the schema", async () => {
     stub.views.retrieve.mockResolvedValue(dashboard([]));
     stub.dataSources.retrieve.mockResolvedValue({
-      id: "source-1", properties: {
+      id: fixtureUuid("source-1"), properties: {
         Status: { id: "id-status", type: "status" },
         Count: { id: "id-count", type: "number" },
       },
     });
-    stub.views.create.mockResolvedValue({ id: "compound-view", name: "Open Items", type: "table" });
+    stub.views.create.mockResolvedValue({ id: fixtureUuid("compound-view"), name: "Open Items", type: "table" });
     const result = await dispatch("create_view", {
       ...widget, where: { AND: [{ Status: "Open" }, { Count: { gte: 2 } }] },
     });
@@ -216,18 +381,18 @@ describe("create_view Dashboard widgets", () => {
         { property: "Count", number: { greater_than_or_equal_to: 2 } },
       ] },
     }));
-    expect(stub.dataSources.retrieve).toHaveBeenCalledExactlyOnceWith({ data_source_id: "source-1" });
+    expect(stub.dataSources.retrieve).toHaveBeenCalledExactlyOnceWith({ data_source_id: fixtureUuid("source-1") });
   });
 
   it("compiles nested OR/NOT status filters with the declared schema type", async () => {
     stub.views.retrieve.mockResolvedValue(dashboard([]));
     stub.dataSources.retrieve.mockResolvedValue({
-      id: "source-1", properties: {
+      id: fixtureUuid("source-1"), properties: {
         Status: { id: "status-id", type: "status" },
         Count: { id: "count-id", type: "number" },
       },
     });
-    stub.views.create.mockResolvedValue({ id: "v-nested", name: "Open Items", type: "table" });
+    stub.views.create.mockResolvedValue({ id: fixtureUuid("v-nested"), name: "Open Items", type: "table" });
     const result = await dispatch("create_view", {
       ...widget, where: { OR: [{ NOT: { Status: "Open" } }, { Count: { gt: 5 } }] },
     });
@@ -243,7 +408,7 @@ describe("create_view Dashboard widgets", () => {
   it("allows a new row when the Dashboard has capacity", async () => {
     stub.views.retrieve.mockResolvedValue(dashboard([4]));
     stub.views.create.mockResolvedValue({
-      id: "v", name: "Open Items", type: "list", dashboard_view_id: "dash-1",
+      id: fixtureUuid("v"), name: "Open Items", type: "list", dashboard_view_id: fixtureUuid("dash-1"),
     });
     const result = await dispatch("create_view", {
       ...widget, type: "list", placement: { type: "new_row", row_index: 1 },
@@ -263,12 +428,12 @@ describe("ensure_dashboard_widget", () => {
       id: "w-1",
       name: "Open Items",
       type: "table",
-      data_source_id: "source-1",
+      data_source_id: fixtureUuid("source-1"),
       filter: null,
-      dashboard_view_id: "dash-1",
+      dashboard_view_id: fixtureUuid("dash-1"),
     };
     stub.views.retrieve.mockImplementation(async ({ view_id }) =>
-      view_id === "dash-1"
+      view_id === fixtureUuid("dash-1")
         ? { ...dashboard(), configuration: { rows: [{ widgets: [{ view_id: "w-1" }] }] } }
         : existing
     );
@@ -282,18 +447,18 @@ describe("ensure_dashboard_widget", () => {
 
   it("equates requested property names with saved encoded property IDs", async () => {
     stub.dataSources.retrieve.mockResolvedValue({
-      id: "source-1",
+      id: fixtureUuid("source-1"),
       properties: { Status: { id: "%3DV%5BM", type: "select" } },
     });
     stub.views.retrieve.mockImplementation(async ({ view_id }) =>
-      view_id === "dash-1"
+      view_id === fixtureUuid("dash-1")
         ? { ...dashboard(), configuration: { rows: [{ widgets: [{ view_id: "w-1" }] }] } }
         : {
             id: "w-1",
             name: "Open Items",
             type: "table",
-            data_source_id: "source-1",
-            dashboard_view_id: "dash-1",
+            data_source_id: fixtureUuid("source-1"),
+            dashboard_view_id: fixtureUuid("dash-1"),
             filter: { property: "=V[M", select: { equals: "Open" } },
           }
     );
@@ -305,20 +470,20 @@ describe("ensure_dashboard_widget", () => {
       ok: true, data: { action: "existing", widget: { id: "w-1" } },
     });
     expect(stub.dataSources.retrieve).toHaveBeenCalledWith({
-      data_source_id: "source-1",
+      data_source_id: fixtureUuid("source-1"),
     });
     expect(stub.views.create).not.toHaveBeenCalled();
   });
 
   it("reuses equivalent pinned quick filters under normalized property IDs", async () => {
     stub.dataSources.retrieve.mockResolvedValue({
-      id: "source-1", properties: { Status: { id: "%3DV%5BM", type: "status" } },
+      id: fixtureUuid("source-1"), properties: { Status: { id: "%3DV%5BM", type: "status" } },
     });
     stub.views.retrieve.mockImplementation(async ({ view_id }) =>
-      view_id === "dash-1"
+      view_id === fixtureUuid("dash-1")
         ? { ...dashboard(), configuration: { rows: [{ widgets: [{ view_id: "w-1" }] }] } }
         : {
-            id: "w-1", name: "Open Items", type: "table", data_source_id: "source-1",
+            id: "w-1", name: "Open Items", type: "table", data_source_id: fixtureUuid("source-1"),
             filter: null,
             quick_filters: { "=V[M": { status: { equals: "Open" } } },
           }
@@ -336,7 +501,7 @@ describe("ensure_dashboard_widget", () => {
   it("creates a pinned quick-filter widget without weakening write serialization", async () => {
     stub.views.retrieve.mockResolvedValue(dashboard([]));
     stub.views.create.mockResolvedValue({
-      id: "new-pinned", name: "Pinned Items", type: "table", dashboard_view_id: "dash-1",
+      id: fixtureUuid("new-pinned"), name: "Pinned Items", type: "table", dashboard_view_id: fixtureUuid("dash-1"),
     });
     const quick_filters = { Status: { status: { equals: "Open" } } };
     const res = await dispatch("ensure_dashboard_widget", { ...request, name: "Pinned Items", quick_filters });
@@ -346,14 +511,14 @@ describe("ensure_dashboard_widget", () => {
 
   it("holds created widgets with missing or malformed saved quick filters", async () => {
     for (const [suffix, savedQuickFilters] of [["missing", undefined], ["malformed", []]] as const) {
-      const dashId = "dash-quick-" + suffix;
-      const childId = "child-quick-" + suffix;
+      const dashId = fixtureUuid("dash-quick-" + suffix);
+      const childId = fixtureUuid("child-quick-" + suffix);
       const name = "Quick " + suffix;
-      const created = { id: childId, name, type: "table", data_source_id: "source-1", dashboard_view_id: dashId };
+      const created = { id: childId, name, type: "table", data_source_id: fixtureUuid("source-1"), dashboard_view_id: dashId };
       stub.views.retrieve.mockResolvedValueOnce({ ...dashboard([]), id: dashId })
         .mockResolvedValueOnce({ ...created, quick_filters: savedQuickFilters })
         .mockResolvedValueOnce({ ...dashboard(), id: dashId, configuration: { rows: [{ widgets: [{ view_id: childId }] }] } });
-      stub.dataSources.retrieve.mockResolvedValue({ id: "source-1", properties: { Status: { id: "status", type: "status" } } });
+      stub.dataSources.retrieve.mockResolvedValue({ id: fixtureUuid("source-1"), properties: { Status: { id: "status", type: "status" } } });
       stub.views.create.mockResolvedValue(created);
       const result = await dispatch("ensure_dashboard_widget", {
         ...request, view_id: dashId, name, quick_filters: { Status: { status: { equals: "Open" } } },
@@ -369,8 +534,8 @@ describe("ensure_dashboard_widget", () => {
     const quick_filters = { Status: { status: { equals: "Open" } } };
     stub.views.retrieve.mockResolvedValue(dashboard([]));
     stub.views.create.mockResolvedValue({
-      id: "raw-filter-created", name: "New Raw Widget", type: "table",
-      dashboard_view_id: "dash-1", filter, quick_filters,
+      id: fixtureUuid("raw-filter-created"), name: "New Raw Widget", type: "table",
+      dashboard_view_id: fixtureUuid("dash-1"), filter, quick_filters,
     });
     const result = await dispatch("ensure_dashboard_widget", {
       ...request, name: "New Raw Widget", filter, quick_filters,
@@ -385,12 +550,12 @@ describe("ensure_dashboard_widget", () => {
 
   it("rejects duplicate same-name widgets before property lookup or create", async () => {
     stub.views.retrieve.mockImplementation(async ({ view_id }) =>
-      view_id === "dash-1"
+      view_id === fixtureUuid("dash-1")
         ? { ...dashboard(), configuration: {
             rows: [{ widgets: [{ view_id: "d-1" }, { view_id: "d-2" }] }],
           } }
         : { id: view_id, name: "Ambiguous Widget", type: "table",
-            data_source_id: "source-1" }
+            data_source_id: fixtureUuid("source-1") }
     );
     const result = await dispatch("ensure_dashboard_widget", {
       ...request, name: "Ambiguous Widget",
@@ -405,15 +570,15 @@ describe("ensure_dashboard_widget", () => {
 
   it("reuses status widgets for equivalent hinted and unhinted where", async () => {
     stub.dataSources.retrieve.mockResolvedValue({
-      id: "source-1",
+      id: fixtureUuid("source-1"),
       properties: { Status: { id: "%3DV%5BM", type: "status" } },
     });
     stub.views.retrieve.mockImplementation(async ({ view_id }) =>
-      view_id === "dash-1"
+      view_id === fixtureUuid("dash-1")
         ? { ...dashboard(), configuration: { rows: [{ widgets: [{ view_id: "w-1" }] }] } }
         : {
             id: "w-1", name: "Open Items", type: "table",
-            data_source_id: "source-1",
+            data_source_id: fixtureUuid("source-1"),
             filter: { property: "=V[M", status: { equals: "Open" } },
           }
     );
@@ -432,13 +597,13 @@ describe("ensure_dashboard_widget", () => {
     expect(different).toMatchObject({
       ok: false, error: { code: "dashboard_widget_conflict" },
     });
-    expect(stub.dataSources.retrieve).toHaveBeenCalledWith({ data_source_id: "source-1" });
+    expect(stub.dataSources.retrieve).toHaveBeenCalledWith({ data_source_id: fixtureUuid("source-1") });
     expect(stub.views.create).not.toHaveBeenCalled();
   });
 
   it("fails closed for unhinted ensure when the data-source schema is empty", async () => {
     stub.views.retrieve.mockResolvedValue(dashboard([]));
-    stub.dataSources.retrieve.mockResolvedValue({ id: "source-1", properties: {} });
+    stub.dataSources.retrieve.mockResolvedValue({ id: fixtureUuid("source-1"), properties: {} });
     const result = await dispatch("ensure_dashboard_widget", {
       ...request, where: { Status: "Open" },
     });
@@ -450,16 +615,16 @@ describe("ensure_dashboard_widget", () => {
 
   it("preserves unknown-property errors rather than false widget conflict", async () => {
     stub.views.retrieve.mockImplementation(async ({ view_id }) =>
-      view_id === "dash-1"
+      view_id === fixtureUuid("dash-1")
         ? { ...dashboard(), configuration: { rows: [{ widgets: [{ view_id: "w-1" }] }] } }
         : {
             id: "w-1", name: "Open Items", type: "table",
-            data_source_id: "source-1",
+            data_source_id: fixtureUuid("source-1"),
             filter: { property: "known", status: { equals: "Open" } },
           }
     );
     stub.dataSources.retrieve.mockResolvedValue({
-      id: "source-1", properties: { Known: { id: "known", type: "status" } },
+      id: fixtureUuid("source-1"), properties: { Known: { id: "known", type: "status" } },
     });
     const result = await dispatch("ensure_dashboard_widget", {
       ...request, where: { NotAProperty: "Open" },
@@ -470,9 +635,9 @@ describe("ensure_dashboard_widget", () => {
 
   it("rejects same-name wrong type and duplicate widgets without schema reads", async () => {
     stub.views.retrieve.mockImplementation(async ({ view_id }) =>
-      view_id === "dash-1"
+      view_id === fixtureUuid("dash-1")
         ? { ...dashboard(), configuration: { rows: [{ widgets: [{ view_id: "w-1" }] }] } }
-        : { id: "w-1", name: "Open Items", type: "list", data_source_id: "source-1" }
+        : { id: "w-1", name: "Open Items", type: "list", data_source_id: fixtureUuid("source-1") }
     );
     const wrongType = await dispatch("ensure_dashboard_widget", {
       ...request, where: { Status: "Open" },
@@ -480,9 +645,9 @@ describe("ensure_dashboard_widget", () => {
     expect(wrongType).toMatchObject({ ok: false, error: { code: "dashboard_widget_conflict" } });
     expect(stub.dataSources.retrieve).not.toHaveBeenCalled();
     stub.views.retrieve.mockImplementation(async ({ view_id }) =>
-      view_id === "dash-1"
+      view_id === fixtureUuid("dash-1")
         ? { ...dashboard(), configuration: { rows: [{ widgets: [{ view_id: "w-1" }, { view_id: "w-2" }] }] } }
-        : { id: view_id, name: "Open Items", type: "table", data_source_id: "source-1" }
+        : { id: view_id, name: "Open Items", type: "table", data_source_id: fixtureUuid("source-1") }
     );
     const duplicated = await dispatch("ensure_dashboard_widget", {
       ...request, where: { Status: "Open" },
@@ -494,7 +659,7 @@ describe("ensure_dashboard_widget", () => {
 
   it("holds a same-name widget with mismatched source", async () => {
     stub.views.retrieve.mockImplementation(async ({ view_id }) =>
-      view_id === "dash-1"
+      view_id === fixtureUuid("dash-1")
         ? { ...dashboard(), configuration: { rows: [{ widgets: [{ view_id: "w-2" }] }] } }
         : {
             id: "w-2",
@@ -516,17 +681,17 @@ describe("ensure_dashboard_widget", () => {
 
   it("holds a same-name widget with a different saved filter", async () => {
     stub.dataSources.retrieve.mockResolvedValue({
-      id: "source-1",
+      id: fixtureUuid("source-1"),
       properties: { Status: { id: "%3DV%5BM", type: "select" } },
     });
     stub.views.retrieve.mockImplementation(async ({ view_id }) =>
-      view_id === "dash-1"
+      view_id === fixtureUuid("dash-1")
         ? { ...dashboard(), configuration: { rows: [{ widgets: [{ view_id: "w-1" }] }] } }
         : {
             id: "w-1",
             name: "Open Items",
             type: "table",
-            data_source_id: "source-1",
+            data_source_id: fixtureUuid("source-1"),
             filter: { property: "=V[M", select: { equals: "Closed" } },
           }
     );
@@ -546,7 +711,7 @@ describe("ensure_dashboard_widget", () => {
       ...request, dry_run: true,
     });
     expect(result).toMatchObject({
-      ok: true, data: { action: "would_create", dashboard_view_id: "dash-1" },
+      ok: true, data: { action: "would_create", dashboard_view_id: fixtureUuid("dash-1") },
     });
     expect(stub.views.create).not.toHaveBeenCalled();
   });
@@ -554,13 +719,13 @@ describe("ensure_dashboard_widget", () => {
   it("creates once and verifies Dashboard membership", async () => {
     let dashboardReads = 0;
     stub.views.retrieve.mockImplementation(async ({ view_id }) => {
-      if (view_id !== "dash-1") {
+      if (view_id !== fixtureUuid("dash-1")) {
         return {
-          id: "new-widget",
+          id: fixtureUuid("new-widget"),
           name: "Open Items",
           type: "table",
-          data_source_id: "source-1",
-          dashboard_view_id: "dash-1",
+          data_source_id: fixtureUuid("source-1"),
+          dashboard_view_id: fixtureUuid("dash-1"),
         };
       }
       dashboardReads++;
@@ -568,11 +733,11 @@ describe("ensure_dashboard_widget", () => {
         ? dashboard([])
         : {
             ...dashboard(),
-            configuration: { rows: [{ widgets: [{ view_id: "new-widget" }] }] },
+            configuration: { rows: [{ widgets: [{ view_id: fixtureUuid("new-widget") }] }] },
           };
     });
     stub.views.create.mockResolvedValue({
-      id: "new-widget", name: "Open Items", type: "table", dashboard_view_id: "dash-1",
+      id: fixtureUuid("new-widget"), name: "Open Items", type: "table", dashboard_view_id: fixtureUuid("dash-1"),
     });
     const result = await dispatch("ensure_dashboard_widget", request);
     expect(result).toMatchObject({
@@ -588,11 +753,11 @@ describe("ensure_dashboard_widget", () => {
     const entered = new Promise<void>((resolve) => { signalEntered = resolve; });
     let visible = false;
     const created = {
-      id: "serial-widget", name: "Open Items", type: "table",
-      data_source_id: "source-1", dashboard_view_id: "dash-1", filter: null,
+      id: fixtureUuid("serial-widget"), name: "Open Items", type: "table",
+      data_source_id: fixtureUuid("source-1"), dashboard_view_id: fixtureUuid("dash-1"), filter: null,
     };
     stub.views.retrieve.mockImplementation(async ({ view_id }) =>
-      view_id === "dash-1"
+      view_id === fixtureUuid("dash-1")
         ? visible
           ? { ...dashboard(), configuration: { rows: [{ widgets: [{ view_id: created.id }] }] } }
           : dashboard([])
@@ -619,11 +784,11 @@ describe("ensure_dashboard_widget", () => {
   });
 
   it("holds an unverified creation rather than blindly creating again", async () => {
-    const pendingRequest = { ...request, view_id: "dash-pending" };
-    stub.views.retrieve.mockResolvedValue({ ...dashboard([]), id: "dash-pending" });
+    const pendingRequest = { ...request, view_id: fixtureUuid("dash-pending") };
+    stub.views.retrieve.mockResolvedValue({ ...dashboard([]), id: fixtureUuid("dash-pending") });
     stub.views.create.mockResolvedValue({
-      id: "pending-widget", name: "Open Items",
-      type: "table", dashboard_view_id: "dash-pending",
+      id: fixtureUuid("pending-widget"), name: "Open Items",
+      type: "table", dashboard_view_id: fixtureUuid("dash-pending"),
     });
     const first = await dispatch("ensure_dashboard_widget", pendingRequest);
     expect(first).toMatchObject({
@@ -639,11 +804,11 @@ describe("ensure_dashboard_widget", () => {
     });
     expect(stub.dataSources.retrieve).not.toHaveBeenCalled();
     stub.views.retrieve.mockImplementation(async ({ view_id }) =>
-      view_id === "dash-pending"
-        ? { ...dashboard(), id: "dash-pending",
-            configuration: { rows: [{ widgets: [{ view_id: "pending-widget" }] }] } }
-        : { id: "pending-widget", name: "Open Items", type: "table",
-            data_source_id: "source-1", filter: null, dashboard_view_id: "dash-pending" }
+      view_id === fixtureUuid("dash-pending")
+        ? { ...dashboard(), id: fixtureUuid("dash-pending"),
+            configuration: { rows: [{ widgets: [{ view_id: fixtureUuid("pending-widget") }] }] } }
+        : { id: fixtureUuid("pending-widget"), name: "Open Items", type: "table",
+            data_source_id: fixtureUuid("source-1"), filter: null, dashboard_view_id: fixtureUuid("dash-pending") }
     );
     const third = await dispatch("ensure_dashboard_widget", pendingRequest);
     expect(third).toMatchObject({ ok: true, data: { action: "existing" } });
@@ -651,14 +816,14 @@ describe("ensure_dashboard_widget", () => {
   });
 
   it("does not verify a created widget with drifted saved configuration", async () => {
-    const dashId = "dash-post-create-drift";
+    const dashId = fixtureUuid("dash-post-create-drift");
     const created = {
-      id: "drift-widget", name: "Open Items", type: "table",
-      data_source_id: "source-1", dashboard_view_id: dashId, filter: null,
+      id: fixtureUuid("drift-widget"), name: "Open Items", type: "table",
+      data_source_id: fixtureUuid("source-1"), dashboard_view_id: dashId, filter: null,
       sorts: [{ property: "Status", direction: "descending" }],
     };
     stub.dataSources.retrieve.mockResolvedValue({
-      id: "source-1", properties: { Status: { id: "status-id", type: "status" } },
+      id: fixtureUuid("source-1"), properties: { Status: { id: "status-id", type: "status" } },
     });
     let visible = false;
     stub.views.retrieve.mockImplementation(async ({ view_id }) =>
@@ -678,17 +843,17 @@ describe("ensure_dashboard_widget", () => {
   });
 
   it("does not clear a pending creation for a different matching widget ID", async () => {
-    const dashId = "dash-pending-other";
+    const dashId = fixtureUuid("dash-pending-other");
     const input = { ...request, view_id: dashId };
     stub.views.retrieve.mockResolvedValue({ ...dashboard([]), id: dashId });
-    stub.views.create.mockResolvedValue({ id: "original-widget", name: "Open Items", type: "table" });
+    stub.views.create.mockResolvedValue({ id: fixtureUuid("original-widget"), name: "Open Items", type: "table" });
     expect(await dispatch("ensure_dashboard_widget", input)).toMatchObject({
       ok: true, data: { action: "created", verified: false },
     });
     stub.views.retrieve.mockImplementation(async ({ view_id }) =>
       view_id === dashId
-        ? { ...dashboard([]), id: dashId, configuration: { rows: [{ widgets: [{ view_id: "other-widget" }] }] } }
-        : { id: "other-widget", name: "Open Items", type: "table", data_source_id: "source-1", filter: null, dashboard_view_id: dashId }
+        ? { ...dashboard([]), id: dashId, configuration: { rows: [{ widgets: [{ view_id: fixtureUuid("other-widget") }] }] } }
+        : { id: fixtureUuid("other-widget"), name: "Open Items", type: "table", data_source_id: fixtureUuid("source-1"), filter: null, dashboard_view_id: dashId }
     );
     expect(await dispatch("ensure_dashboard_widget", input)).toMatchObject({
       ok: false, error: { code: "dashboard_widget_verification_pending" },
@@ -697,18 +862,18 @@ describe("ensure_dashboard_widget", () => {
   });
 
   it("rejects ambiguous name/ID aliases regardless of schema enumeration order", async () => {
-    const dashId = "dash-alias-collision";
+    const dashId = fixtureUuid("dash-alias-collision");
     stub.views.retrieve.mockImplementation(async ({ view_id }) =>
       view_id === dashId
-        ? { ...dashboard([]), id: dashId, configuration: { rows: [{ widgets: [{ view_id: "alias-widget" }] }] } }
-        : { id: "alias-widget", name: "Open Items", type: "table", data_source_id: "source-1",
+        ? { ...dashboard([]), id: dashId, configuration: { rows: [{ widgets: [{ view_id: fixtureUuid("alias-widget") }] }] } }
+        : { id: fixtureUuid("alias-widget"), name: "Open Items", type: "table", data_source_id: fixtureUuid("source-1"),
             filter: { property: "second-id", status: { equals: "Open" } } }
     );
     for (const properties of [
       { collision: { id: "first-id", type: "status" }, Other: { id: "collision", type: "status" }, Second: { id: "second-id", type: "status" } },
       { Other: { id: "collision", type: "status" }, collision: { id: "first-id", type: "status" }, Second: { id: "second-id", type: "status" } },
     ]) {
-      stub.dataSources.retrieve.mockResolvedValue({ id: "source-1", properties });
+      stub.dataSources.retrieve.mockResolvedValue({ id: fixtureUuid("source-1"), properties });
       const result = await dispatch("ensure_dashboard_widget", {
         ...request, view_id: dashId, filter: { property: "collision", status: { equals: "Open" } },
       });
@@ -718,35 +883,35 @@ describe("ensure_dashboard_widget", () => {
   });
 
   it("preserves the created ID when immediate readback is unavailable", async () => {
-    const dashId = "dash-readback-unavailable";
+    const dashId = fixtureUuid("dash-readback-unavailable");
     stub.views.retrieve.mockResolvedValueOnce({ ...dashboard([]), id: dashId })
       .mockRejectedValue(new Error("temporarily unavailable"));
     stub.views.create.mockResolvedValue({
-      id: "new-widget", name: "Open Items", type: "table",
+      id: fixtureUuid("new-widget"), name: "Open Items", type: "table",
     });
     const result = await dispatch("ensure_dashboard_widget", { ...request, view_id: dashId });
     expect(result).toMatchObject({
       ok: true,
       data: {
         action: "created", verified: false, verification_required: true,
-        widget: { id: "new-widget" },
+        widget: { id: fixtureUuid("new-widget") },
       },
     });
   });
 
   it("reuses a widget when sorts and configuration match across encoded/raw property IDs, and detects configuration/sort drift", async () => {
     stub.dataSources.retrieve.mockResolvedValue({
-      id: "source-1",
+      id: fixtureUuid("source-1"),
       properties: {
         Status: { id: "%3DV%5BM", type: "status" },
         Due: { id: "due_id", type: "date" },
       },
     });
     const savedWidget = {
-      id: "w-cfg",
+      id: fixtureUuid("w-cfg"),
       name: "Open Items",
       type: "calendar",
-      data_source_id: "source-1",
+      data_source_id: fixtureUuid("source-1"),
       filter: null,
       sorts: [{ property: "=V[M", direction: "ascending" }],
       configuration: {
@@ -755,28 +920,28 @@ describe("ensure_dashboard_widget", () => {
         date_property_name: "Due",
         view_range: "month",
       },
-      dashboard_view_id: "dash-1",
+      dashboard_view_id: fixtureUuid("dash-1"),
     };
     stub.views.retrieve.mockImplementation(async ({ view_id }) =>
-      view_id === "dash-1"
-        ? { ...dashboard(), configuration: { rows: [{ widgets: [{ view_id: "w-cfg" }] }] } }
+      view_id === fixtureUuid("dash-1")
+        ? { ...dashboard(), configuration: { rows: [{ widgets: [{ view_id: fixtureUuid("w-cfg") }] }] } }
         : savedWidget
     );
 
     const matched = await dispatch("ensure_dashboard_widget", {
-      view_id: "dash-1",
-      data_source_id: "source-1",
+      view_id: fixtureUuid("dash-1"),
+      data_source_id: fixtureUuid("source-1"),
       name: "Open Items",
       type: "calendar",
       sorts: [{ property: "Status", direction: "ascending" }],
       configuration: { type: "calendar", date_property_id: "Due", view_range: "month" },
       dry_run: false,
     });
-    expect(matched).toMatchObject({ ok: true, data: { action: "existing", widget: { id: "w-cfg" } } });
+    expect(matched).toMatchObject({ ok: true, data: { action: "existing", widget: { id: fixtureUuid("w-cfg") } } });
 
     const configDrift = await dispatch("ensure_dashboard_widget", {
-      view_id: "dash-1",
-      data_source_id: "source-1",
+      view_id: fixtureUuid("dash-1"),
+      data_source_id: fixtureUuid("source-1"),
       name: "Open Items",
       type: "calendar",
       sorts: [{ property: "Status", direction: "ascending" }],
@@ -789,8 +954,8 @@ describe("ensure_dashboard_widget", () => {
     });
 
     const sortDrift = await dispatch("ensure_dashboard_widget", {
-      view_id: "dash-1",
-      data_source_id: "source-1",
+      view_id: fixtureUuid("dash-1"),
+      data_source_id: fixtureUuid("source-1"),
       name: "Open Items",
       type: "calendar",
       sorts: [{ property: "Status", direction: "descending" }],
@@ -805,13 +970,13 @@ describe("ensure_dashboard_widget", () => {
 
     // Chart reference_lines server-assigned id & empty sorts [] vs null must not falsely conflict.
     stub.views.retrieve.mockImplementation(async ({ view_id }) =>
-      view_id === "dash-1"
+      view_id === fixtureUuid("dash-1")
         ? { ...dashboard(), configuration: { rows: [{ widgets: [{ view_id: "w-chart" }] }] } }
         : {
             id: "w-chart",
             name: "Metrics",
             type: "chart",
-            data_source_id: "source-1",
+            data_source_id: fixtureUuid("source-1"),
             filter: null,
             sorts: null,
             configuration: {
@@ -822,8 +987,8 @@ describe("ensure_dashboard_widget", () => {
           }
     );
     const chartMatch = await dispatch("ensure_dashboard_widget", {
-      view_id: "dash-1",
-      data_source_id: "source-1",
+      view_id: fixtureUuid("dash-1"),
+      data_source_id: fixtureUuid("source-1"),
       name: "Metrics",
       type: "chart",
       sorts: [],
@@ -838,10 +1003,10 @@ describe("ensure_dashboard_widget", () => {
 
     // A malformed/changed API readback must not be equated with no sorts.
     stub.views.retrieve.mockImplementation(async ({ view_id }) =>
-      view_id === "dash-1"
+      view_id === fixtureUuid("dash-1")
         ? { ...dashboard(), configuration: { rows: [{ widgets: [{ view_id: "w-chart" }] }] } }
         : {
-            id: "w-chart", name: "Metrics", type: "chart", data_source_id: "source-1",
+            id: "w-chart", name: "Metrics", type: "chart", data_source_id: fixtureUuid("source-1"),
             filter: null, sorts: { property: "Status", direction: "ascending" },
             configuration: {
               type: "chart", chart_type: "column",
@@ -850,7 +1015,7 @@ describe("ensure_dashboard_widget", () => {
           }
     );
     const malformedSortReadback = await dispatch("ensure_dashboard_widget", {
-      view_id: "dash-1", data_source_id: "source-1", name: "Metrics", type: "chart",
+      view_id: fixtureUuid("dash-1"), data_source_id: fixtureUuid("source-1"), name: "Metrics", type: "chart",
       sorts: [],
       configuration: {
         type: "chart", chart_type: "column",

@@ -1,0 +1,394 @@
+import { createHash, randomUUID } from "node:crypto";
+import { closeSync, lstatSync, openSync, realpathSync } from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+
+// Single trusted local filesystem, single persistent database, cooperating processes.
+// No cross-host, network filesystem, backup/restore, or hostile directory guarantees.
+// The trusted integrator must verify scope from authenticated provider identity, and
+// attest a protected fixed local volume (including mount/drive type and permissions).
+// Never recreate a missing production ledger: initialization is a separate operation.
+// A caller MUST obtain call_allowed once before invoking the provider, and never retry
+// an uncertain call. Recovery requires exclusion of the previous execution owner.
+// Neither the provider call nor verification runs inside a database transaction.
+// GitHub-first research (2026-12-01): original implementation, no imported code.
+// References: Node v22.13 SQLite API; paper-daemon/idempotency-receipt-ledger
+// and lucid-softworks/queue-store-sqlite (design references only, no dependency).
+
+export type ReceiptScope = { workspaceId: string; principalId: string };
+export type WidgetKey = { dashboardId: string; widgetName: string };
+export type Fingerprint = { version: number; sha256: string };
+export type ReceiptState = "PREPARED" | "CALL_STARTED" | "PROVIDER_ACK" | "VERIFIED" | "AMBIGUOUS" | "CONFLICT";
+type StoredState = Exclude<ReceiptState, "CONFLICT">;
+export type Receipt = {
+  state: StoredState;
+  fingerprint: Fingerprint;
+  epoch: number;
+  providerId: string | null;
+};
+export type Lease = { owner: string; token: string; epoch: number };
+export type Refusal = { kind: "refused"; reason: "invalid_input_or_scope" | "backend_unavailable" | "stale_or_invalid_transition" | "unsupported_runtime" };
+export type ReceiptResult =
+  | { kind: "prepared"; receipt: Receipt; lease: Lease }
+  | { kind: "call_allowed"; receipt: Receipt }
+  | { kind: "verify_only"; receipt: Receipt; lease: Lease }
+  | { kind: "updated" | "hold" | "verified" | "observed"; receipt: Receipt }
+  | { kind: "conflict"; state: "CONFLICT"; receipt: Receipt }
+  | { kind: "not_found" }
+  | Refusal;
+
+export type LedgerOptions = {
+  databasePath: string;
+  mode?: "open" | "initialize";
+  // This is an integration trust boundary, not a user-supplied boolean.
+  verifyLocalPath: (canonicalPath: string) => boolean;
+  verifyScope: (canonicalScope: Readonly<ReceiptScope>) => boolean;
+};
+type Identity = { workspace: string; principal: string; key: string };
+type Row = {
+  state: StoredState; version: number; fingerprint: string; owner: string;
+  token: string; epoch: number; provider_id: string | null;
+};
+const APP_ID = 0x57475231;
+// V2 adds an atomic per-Dashboard create gate using a reserved row namespace.
+// Refuse V1 databases: their older receipts lack dashboard-wide reservations.
+const SCHEMA_VERSION = 2;
+const receiptDDL = `CREATE TABLE widget_receipts (
+  workspace TEXT NOT NULL, principal TEXT NOT NULL, widget_key TEXT NOT NULL,
+  version INTEGER NOT NULL CHECK(version > 0), fingerprint TEXT NOT NULL,
+  owner TEXT NOT NULL, token TEXT NOT NULL, epoch INTEGER NOT NULL CHECK(epoch > 0),
+  state TEXT NOT NULL CHECK(state IN ('PREPARED','CALL_STARTED','PROVIDER_ACK','VERIFIED','AMBIGUOUS')),
+  provider_id TEXT,
+  CHECK((state IN ('PROVIDER_ACK','VERIFIED') AND provider_id IS NOT NULL)
+     OR (state IN ('PREPARED','CALL_STARTED','AMBIGUOUS') AND provider_id IS NULL)),
+  PRIMARY KEY(workspace, principal, widget_key)
+) STRICT`;
+const conflictDDL = `CREATE TABLE widget_receipt_conflicts (
+  workspace TEXT NOT NULL, principal TEXT NOT NULL, widget_key TEXT NOT NULL,
+  version INTEGER NOT NULL, fingerprint TEXT NOT NULL,
+  PRIMARY KEY(workspace, principal, widget_key, version, fingerprint)
+) STRICT`;
+
+const uuid = (value: unknown): string => {
+  if (typeof value !== "string" || !/^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.test(value))
+    throw new Error("invalid identifier");
+  return value.replace(/-/g, "").toLowerCase();
+};
+const digest = (value: string) => createHash("sha256").update(value).digest("hex");
+function validFingerprint(value: Fingerprint): Fingerprint {
+  if (!value || !Number.isSafeInteger(value.version) || value.version < 1 ||
+      typeof value.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(value.sha256))
+    throw new Error("invalid fingerprint");
+  return { version: value.version, sha256: value.sha256 };
+}
+function identity(scope: ReceiptScope, key: WidgetKey, verify: LedgerOptions["verifyScope"]): Identity {
+  const canonical = Object.freeze({ workspaceId: uuid(scope.workspaceId), principalId: uuid(scope.principalId) });
+  if (verify(canonical) !== true) throw new Error("unverified scope");
+  if (typeof key.widgetName !== "string" || key.widgetName.length > 1024)
+    throw new Error("invalid widget name");
+  const name = key.widgetName.normalize("NFKC").trim().replace(/\s+/gu, " ").toLowerCase();
+  if (!name || name.length > 256 || /\p{C}/u.test(name)) throw new Error("invalid widget name");
+  // Persist the logical key digest, not the potentially sensitive widget name.
+  return { workspace: canonical.workspaceId, principal: canonical.principalId,
+    key: digest(JSON.stringify([uuid(key.dashboardId), name])) };
+}
+// Real widget keys are 64-character hex digests. This reserved, non-hex
+// Dashboard gate key cannot collide with any user-selected logical name.
+// It fences distinct widget names in the SAME Dashboard as one CREATE lane.
+function dashboardGate(id: Identity, key: WidgetKey): Identity {
+  // Dashboard capacity belongs to the workspace, not to the individual bot.
+  // Distinct authenticated principals in one workspace share this gate.
+  // The reserved principal cannot equal a canonical 32-hex bot principal ID.
+  return { workspace: id.workspace, principal: "_dashboard_gate_v2_",
+    key: "dashboard-gate-v2:" + uuid(key.dashboardId) };
+}
+const params = (id: Identity) => [id.workspace, id.principal, id.key] as const;
+const where = "workspace=? AND principal=? AND widget_key=?";
+const refused = (reason: Refusal["reason"]): Refusal => ({ kind: "refused", reason });
+const receipt = (row: Row): Receipt => ({ state: row.state,
+  fingerprint: { version: row.version, sha256: row.fingerprint }, epoch: row.epoch, providerId: row.provider_id });
+const lease = (row: Row, rawToken: string): Lease => ({ owner: row.owner, token: rawToken, epoch: row.epoch });
+const matches = (row: Row, fp: Fingerprint) => row.version === fp.version && row.fingerprint === fp.sha256;
+const isMissing = (e: unknown) => (e as NodeJS.ErrnoException)?.code === "ENOENT";
+const samePath = (a: string, b: string) => process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+
+function canonicalPath(file: string, verify: LedgerOptions["verifyLocalPath"]): string {
+  if (typeof file !== "string" || !path.isAbsolute(file) || file.includes("\0") ||
+      !samePath(path.normalize(file), file) || file.startsWith("//") || file.startsWith("\\\\") ||
+      (process.platform === "win32" && (!/^[a-z]:\\/i.test(file) ||
+        file.slice(2).includes(":") || file.split("\\").slice(1).some(part => !part || /[. ]$/.test(part) ||
+        /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part)))))
+    throw new Error("ambiguous path");
+  const dir = path.dirname(file);
+  if (!samePath(realpathSync.native(dir), dir) || !lstatSync(dir).isDirectory() ||
+      verify(file) !== true) throw new Error("unverified local backend");
+  return file;
+}
+function fileIdentity(file: string): string {
+  const s = lstatSync(file, { bigint: true });
+  if (!s.isFile() || s.isSymbolicLink() || s.nlink !== 1n || s.ino === 0n ||
+      !samePath(realpathSync.native(file), file)) throw new Error("ambiguous database file");
+  return `${s.dev}:${s.ino}`;
+}
+function checkSidecars(file: string): void {
+  for (const suffix of ["-journal", "-wal", "-shm"]) {
+    try {
+      fileIdentity(file + suffix);
+      if (suffix !== "-journal") throw new Error("unexpected WAL backend");
+    } catch (e) { if (!isMissing(e)) throw e; }
+  }
+}
+function loadSQLite(): typeof import("node:sqlite").DatabaseSync | undefined {
+  const [major, minor] = process.versions.node.split(".").map(Number);
+  if (major < 22 || (major === 22 && minor < 13)) return undefined;
+  try {
+    const ctor = createRequire(import.meta.url)("node:sqlite").DatabaseSync;
+    return typeof ctor === "function" && typeof ctor.prototype.prepare === "function" &&
+      typeof ctor.prototype.exec === "function" && typeof ctor.prototype.close === "function" ? ctor : undefined;
+  } catch { return undefined; }
+}
+
+export class DashboardWidgetReceipts {
+  private usable = true;
+  private readonly db: DatabaseSync;
+  private readonly options: LedgerOptions;
+  private readonly fileId: string;
+  private constructor(db: DatabaseSync, options: LedgerOptions, fileId: string) {
+    this.db = db;
+    this.options = options;
+    this.fileId = fileId;
+  }
+
+  static open(options: LedgerOptions): { kind: "opened"; ledger: DashboardWidgetReceipts } | Refusal {
+    const SQLite = loadSQLite();
+    if (!SQLite) return refused("unsupported_runtime");
+    let db: DatabaseSync | undefined;
+    try {
+      if (!options || typeof options.verifyScope !== "function" || typeof options.verifyLocalPath !== "function" ||
+          (options.mode !== undefined && options.mode !== "open" && options.mode !== "initialize"))
+        return refused("invalid_input_or_scope");
+      const fixed = { ...options };
+      const file = canonicalPath(fixed.databasePath, fixed.verifyLocalPath);
+      checkSidecars(file);
+      if (fixed.mode === "initialize") {
+        // Exclusive creation: never truncate or adopt a preexisting/empty file.
+        closeSync(openSync(file, "wx", 0o600));
+      }
+      const fileId = fileIdentity(file);
+      db = new SQLite(file);
+      db.exec("PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF");
+      if (db.prepare("PRAGMA journal_mode").get()?.journal_mode !== "delete" ||
+          db.prepare("PRAGMA synchronous").get()?.synchronous !== 2)
+        throw new Error("unsafe journal mode");
+      const ledger = new DashboardWidgetReceipts(db, fixed, fileId);
+      db.exec("BEGIN IMMEDIATE");
+      if (fixed.mode === "initialize") {
+        db.exec(receiptDDL + ";" + conflictDDL + `; PRAGMA application_id=${APP_ID}; PRAGMA user_version=${SCHEMA_VERSION}`);
+      }
+      ledger.checkSchema();
+      if (db.prepare("PRAGMA quick_check").get()?.quick_check !== "ok") throw new Error("database check failed");
+      db.exec("COMMIT");
+      ledger.checkBackend();
+      return { kind: "opened", ledger };
+    } catch {
+      try { db?.close(); } catch { /* preserve failure */ }
+      return refused("backend_unavailable");
+    }
+  }
+
+  close(): void {
+    if (this.usable) { this.usable = false; this.db.close(); }
+  }
+  private checkBackend(): void {
+    const file = canonicalPath(this.options.databasePath, this.options.verifyLocalPath);
+    if (fileIdentity(file) !== this.fileId) throw new Error("database replaced");
+    checkSidecars(file);
+  }
+  private checkSchema(): void {
+    const db = this.db;
+    if (db.prepare("PRAGMA application_id").get()?.application_id !== APP_ID ||
+        db.prepare("PRAGMA user_version").get()?.user_version !== SCHEMA_VERSION)
+      throw new Error("wrong schema version");
+    const rows = db.prepare("SELECT name, type, sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name").all();
+    if (rows.length !== 2 || rows[0].name !== "widget_receipt_conflicts" || rows[0].type !== "table" ||
+        rows[0].sql !== conflictDDL || rows[1].name !== "widget_receipts" || rows[1].type !== "table" ||
+        rows[1].sql !== receiptDDL) throw new Error("wrong schema");
+  }
+  private transaction(scope: ReceiptScope, key: WidgetKey, fp: Fingerprint | undefined,
+    action: (id: Identity, fingerprint: Fingerprint | undefined) => ReceiptResult): ReceiptResult {
+    let id: Identity;
+    try { id = identity(scope, key, this.options.verifyScope); if (fp !== undefined) fp = validFingerprint(fp); }
+    catch { return refused("invalid_input_or_scope"); }
+    if (!this.usable) return refused("backend_unavailable");
+    try {
+      this.checkBackend();
+      this.db.exec("BEGIN IMMEDIATE");
+      this.checkSchema();
+      const result = action(id, fp);
+      this.db.exec("COMMIT");
+      this.checkBackend();
+      return result;
+    } catch {
+      // A failed COMMIT may be ambiguous. Never return a call permit on error.
+      try { this.db.exec("ROLLBACK"); } catch { /* may already have committed */ }
+      try { this.close(); } catch { /* poisoned connection */ }
+      return refused("backend_unavailable");
+    }
+  }
+  private read(id: Identity): Row | undefined {
+    const row = this.db.prepare("SELECT state, version, fingerprint, owner, token, epoch, provider_id FROM widget_receipts WHERE " + where).get(...params(id)) as Row | undefined;
+    if (row && (!Number.isSafeInteger(row.epoch) || row.epoch < 1 || !matches(row, validFingerprint({ version: row.version, sha256: row.fingerprint })) ||
+        uuid(row.owner) !== row.owner || !/^[a-f0-9]{64}$/.test(row.token) ||
+        !["PREPARED", "CALL_STARTED", "PROVIDER_ACK", "VERIFIED", "AMBIGUOUS"].includes(row.state) ||
+        ((row.state === "PROVIDER_ACK" || row.state === "VERIFIED") !== (row.provider_id !== null)) ||
+        (row.provider_id !== null && uuid(row.provider_id) !== row.provider_id)))
+      throw new Error("invalid receipt");
+    return row;
+  }
+  private conflict(id: Identity, row: Row, fp: Fingerprint): ReceiptResult {
+    // Conflicts are durable observations, not overwrites of the original receipt.
+    // In particular, never erase an acknowledged provider identifier.
+    this.db.prepare("INSERT INTO widget_receipt_conflicts VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING")
+      .run(...params(id), fp.version, fp.sha256);
+    return { kind: "conflict", state: "CONFLICT", receipt: receipt(row) };
+  }
+  admit(scope: ReceiptScope, key: WidgetKey, fingerprint: Fingerprint, owner: string): ReceiptResult {
+    let worker: string;
+    try { worker = uuid(owner); fingerprint = validFingerprint(fingerprint); } catch { return refused("invalid_input_or_scope"); }
+    return this.transaction(scope, key, fingerprint, (id, fp) => {
+      const current = this.read(id);
+      if (current) {
+        if (!matches(current, fp!)) return this.conflict(id, current, fp!);
+        return { kind: current.state === "VERIFIED" ? "verified" : "hold", receipt: receipt(current) };
+      }
+      const gateId = dashboardGate(id, key);
+      const previousGate = this.read(gateId);
+      // Only independently verified completion of the prior Dashboard CREATE
+      // may open another name's admission. An ambiguous or merely ACKed
+      // provider call blocks the entire Dashboard until operator reconciliation.
+      if (previousGate && previousGate.state !== "VERIFIED")
+        return { kind: "hold", receipt: receipt(previousGate) };
+      const epoch = previousGate ? previousGate.epoch + 1 : 1;
+      if (!Number.isSafeInteger(epoch)) throw new Error("dashboard gate epoch exhausted");
+      const rawToken = uuid(randomUUID());
+      const row: Row = { state: "PREPARED", version: fp!.version, fingerprint: fp!.sha256,
+        owner: worker, token: digest(rawToken), epoch, provider_id: null };
+      if (previousGate) {
+        const changedGate = this.db.prepare(
+          "UPDATE widget_receipts SET version=?,fingerprint=?,owner=?,token=?,epoch=?,state='PREPARED',provider_id=NULL WHERE " +
+          where + " AND epoch=? AND state='VERIFIED'"
+        ).run(row.version, row.fingerprint, row.owner, row.token, row.epoch,
+          ...params(gateId), previousGate.epoch);
+        if (Number(changedGate.changes) !== 1) throw new Error("dashboard gate reuse fence failed");
+      } else {
+        this.db.prepare("INSERT INTO widget_receipts (workspace,principal,widget_key,version,fingerprint,owner,token,epoch,state,provider_id) VALUES (?,?,?,?,?,?,?,?,?,?)")
+          .run(...params(gateId), row.version, row.fingerprint, row.owner, row.token, row.epoch, row.state, null);
+      }
+      this.db.prepare("INSERT INTO widget_receipts (workspace,principal,widget_key,version,fingerprint,owner,token,epoch,state,provider_id) VALUES (?,?,?,?,?,?,?,?,?,?)")
+        .run(...params(id), row.version, row.fingerprint, row.owner, row.token, row.epoch, row.state, null);
+      return { kind: "prepared", receipt: receipt(row), lease: lease(row, rawToken) };
+    });
+  }
+  inspect(scope: ReceiptScope, key: WidgetKey): ReceiptResult {
+    return this.transaction(scope, key, undefined, id => {
+      const row = this.read(id);
+      return row ? { kind: "observed", receipt: receipt(row) } : { kind: "not_found" };
+    });
+  }
+  // Explicit recovery, only after the old worker has been excluded. A PREPARED
+  // receipt has not granted a call permit; CALL_STARTED never grants another.
+  recover(scope: ReceiptScope, key: WidgetKey, fingerprint: Fingerprint, expectedEpoch: number, owner: string): ReceiptResult {
+    let worker: string;
+    try {
+      worker = uuid(owner); fingerprint = validFingerprint(fingerprint);
+      if (!Number.isSafeInteger(expectedEpoch) || expectedEpoch < 1) throw new Error("invalid epoch");
+    } catch { return refused("invalid_input_or_scope"); }
+    return this.transaction(scope, key, fingerprint, (id, fp) => {
+      const row = this.read(id);
+      if (!row) return { kind: "not_found" };
+      if (!matches(row, fp!)) return this.conflict(id, row, fp!);
+      if (row.epoch !== expectedEpoch) return refused("stale_or_invalid_transition");
+      if (row.state === "VERIFIED" || row.state === "AMBIGUOUS")
+        return { kind: row.state === "VERIFIED" ? "verified" : "hold", receipt: receipt(row) };
+      const rawToken = uuid(randomUUID());
+      const next: Row = { ...row, owner: worker, token: digest(rawToken), epoch: row.epoch + 1,
+        state: row.state === "CALL_STARTED" ? "AMBIGUOUS" : row.state };
+      if (!Number.isSafeInteger(next.epoch)) throw new Error("epoch exhausted");
+      // An explicit pre-CREATE owner recovery, or provider ACK recovery for
+      // readback only, must rotate the Dashboard gate in the SAME transaction.
+      // CALL_STARTED recovery becomes AMBIGUOUS and deliberately leaves its
+      // Dashboard gate blocked. No automatic second CREATE is authorized.
+      if (row.state === "PREPARED" || row.state === "PROVIDER_ACK") {
+        const gateId = dashboardGate(id, key);
+        const gate = this.read(gateId);
+        const required = row.state === "PREPARED" ? "PREPARED" : "CALL_STARTED";
+        if (!gate || gate.state !== required || !matches(gate, fp!) ||
+            gate.owner !== row.owner || gate.token !== row.token || gate.epoch !== row.epoch)
+          return refused("stale_or_invalid_transition");
+        const gateChanged = this.db.prepare(
+          "UPDATE widget_receipts SET owner=?,token=?,epoch=? WHERE " + where +
+          " AND state=? AND owner=? AND token=? AND epoch=?"
+        ).run(next.owner, next.token, next.epoch, ...params(gateId),
+          required, gate.owner, gate.token, gate.epoch);
+        if (Number(gateChanged.changes) !== 1) throw new Error("dashboard gate owner recovery failed");
+      }
+      const changed = this.db.prepare("UPDATE widget_receipts SET owner=?,token=?,epoch=?,state=? WHERE " + where + " AND epoch=? AND token=? AND state=?")
+        .run(next.owner, next.token, next.epoch, next.state, ...params(id), row.epoch, row.token, row.state);
+      if (Number(changed.changes) !== 1) throw new Error("recovery fence failed");
+      if (next.state === "AMBIGUOUS") return { kind: "hold", receipt: receipt(next) };
+      return { kind: next.state === "PREPARED" ? "prepared" : "verify_only", receipt: receipt(next), lease: lease(next, rawToken) };
+    });
+  }
+  private transition(scope: ReceiptScope, key: WidgetKey, fingerprint: Fingerprint, held: Lease,
+    from: StoredState, to: StoredState, providerId?: string): ReceiptResult {
+    let owner: string, token: string;
+    try {
+      owner = uuid(held.owner); token = digest(uuid(held.token)); fingerprint = validFingerprint(fingerprint);
+      if (!Number.isSafeInteger(held.epoch) || held.epoch < 1) throw new Error("invalid epoch");
+      if (to === "PROVIDER_ACK") providerId = uuid(providerId);
+    } catch { return refused("invalid_input_or_scope"); }
+    const epoch = held.epoch;
+    return this.transaction(scope, key, fingerprint, (id, fp) => {
+      const row = this.read(id);
+      if (!row) return { kind: "not_found" };
+      if (!matches(row, fp!)) return this.conflict(id, row, fp!);
+      if (row.state !== from || row.epoch !== epoch || row.owner !== owner || row.token !== token)
+        return refused("stale_or_invalid_transition");
+      const next = { ...row, state: to, provider_id: providerId ?? row.provider_id };
+      // The Dashboard-wide permit is committed atomically with the widget
+      // CALL_STARTED (provider may be called), and only released on VERIFIED.
+      // PROVIDER_ACK alone is insufficient; absent readback means HOLD.
+      if (to === "CALL_STARTED" || to === "VERIFIED") {
+        const gateId = dashboardGate(id, key);
+        const gate = this.read(gateId);
+        const gateFrom: StoredState = to === "CALL_STARTED" ? "PREPARED" : "CALL_STARTED";
+        if (!gate || gate.state !== gateFrom || !matches(gate, fp!) ||
+            gate.owner !== owner || gate.token !== token || gate.epoch !== epoch)
+          return refused("stale_or_invalid_transition");
+        const gateProviderId = to === "VERIFIED" ? next.provider_id : null;
+        const gateChanged = this.db.prepare(
+          "UPDATE widget_receipts SET state=?,provider_id=? WHERE " + where +
+          " AND state=? AND owner=? AND token=? AND epoch=?"
+        ).run(to, gateProviderId, ...params(gateId), gateFrom, owner, token, epoch);
+        if (Number(gateChanged.changes) !== 1) throw new Error("dashboard gate transition failed");
+      }
+      const changed = this.db.prepare("UPDATE widget_receipts SET state=?,provider_id=? WHERE " + where + " AND state=? AND owner=? AND token=? AND epoch=?")
+        .run(next.state, next.provider_id, ...params(id), from, owner, token, epoch);
+      if (Number(changed.changes) !== 1) throw new Error("transition fence failed");
+      return { kind: to === "CALL_STARTED" ? "call_allowed" : "updated", receipt: receipt(next) };
+    });
+  }
+  markCallStarted(scope: ReceiptScope, key: WidgetKey, fp: Fingerprint, held: Lease): ReceiptResult {
+    return this.transition(scope, key, fp, held, "PREPARED", "CALL_STARTED");
+  }
+  recordProviderSuccess(scope: ReceiptScope, key: WidgetKey, fp: Fingerprint, held: Lease, providerId: string): ReceiptResult {
+    return this.transition(scope, key, fp, held, "CALL_STARTED", "PROVIDER_ACK", providerId);
+  }
+  markVerified(scope: ReceiptScope, key: WidgetKey, fp: Fingerprint, held: Lease): ReceiptResult {
+    return this.transition(scope, key, fp, held, "PROVIDER_ACK", "VERIFIED");
+  }
+  markAmbiguous(scope: ReceiptScope, key: WidgetKey, fp: Fingerprint, held: Lease): ReceiptResult {
+    return this.transition(scope, key, fp, held, "CALL_STARTED", "AMBIGUOUS");
+  }
+}

@@ -3,10 +3,20 @@ import nodeFetch from "node-fetch";
 import type { RequestInfo, RequestInit, Response } from "node-fetch";
 import { HttpsProxyAgent } from "https-proxy-agent";
 import { Readable } from "node:stream";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { authProvider } from "./auth.js";
 import { currentCall, markWrite } from "./call-context.js";
 import { rateLimiter } from "../dispatch/rate-limit.js";
 import { requestRetryOpts, withRetry } from "../dispatch/retry.js";
+
+// A durable CALL_STARTED receipt must correspond to at most one provider
+// transmission. For its CREATE callback, never use the normal HTTP retry
+// policy, including 429/529. SDK retries are independently disabled below.
+const singleAttemptWrite = new AsyncLocalStorage<boolean>();
+
+export function withSingleAttemptNotionWrite<T>(create: () => Promise<T>): Promise<T> {
+  return singleAttemptWrite.run(true, create);
+}
 
 let cachedClient: Client | null = null;
 let cachedToken: string | null = null;
@@ -104,10 +114,13 @@ class PacedClient extends Client {
   override request<ResponseBody extends object>(
     args: Parameters<Client["request"]>[0]
   ): Promise<ResponseBody> {
+    const retry = requestRetryOpts(args.method, currentCall());
     return withRetry(async () => {
       await rateLimiter.acquire();
       return super.request<ResponseBody>(args);
-    }, requestRetryOpts(args.method, currentCall()));
+    }, singleAttemptWrite.getStore() === true
+      ? { ...retry, attempts: 1 }
+      : retry);
   }
 }
 
