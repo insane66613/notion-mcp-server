@@ -114,6 +114,27 @@ flag/path, generated receipt, or a test's path verifier.
   provider ID is read-only unless the controller independently proves the
   previous owner is gone and grants the separate recovery operation.
 
+The approval specifies schema version 2, a unique approval ID, an exact
+Notion workspace ID and bot root user ID verified using `users.me`, an
+allowlist of at most eight exact Dashboard view IDs, a SHA-256 digest of
+the separately verified and SOURCE-PINNED approved service's Windows SID,
+and SHA-256 hashes of **all seven** compiled modules on the CREATE path (ledger, guard, adapter,
+protocol, identity, view operations and Notion transport). The same client
+that authenticates must be used for CREATE and readback. Hash changes, extra
+approval fields, changed Dashboard IDs and wrong bot/workspace identities
+fail closed. A synthetic fixture must not be reused as production approval.
+
+On every new guarded request, native Windows attestation proves the
+effective process SID hashes to the approved, immutable source-pinned SID
+digest (not the running process's arbitrary self-selected SID), and checks
+that the directory is on a fixed local NTFS drive; the directory and file
+owners and ACLs permit only that verified service SID and SYSTEM; the
+directory DACL is protected; and database/configuration paths are not reparse
+points. Database file identity and SQLite schema are rechecked by the receipt
+protocol on every transaction. An approval change requires a controlled
+process drain; it must never silently switch live SQLite connections.
+No secrets or provider credentials are stored in the approval file.
+
 ### Operation and acceptance
 
 Both widget creation entrypoints must use one guarded adapter only after

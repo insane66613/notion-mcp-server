@@ -17,7 +17,9 @@ const modules = [
 function approved() {
   return {
     schema_version: 2, approval_id: randomUUID(), workspace_id: randomUUID(),
-    principal_id: randomUUID(), allowed_dashboard_view_ids: [randomUUID()],
+    principal_id: randomUUID(),
+    windows_service_sid_sha256: "500fc917a1a4ab8da4cbc487a0da50c1c37cfa3b445705debdb50bf89653bdf9",
+    allowed_dashboard_view_ids: [randomUUID()],
     approved_modules: Object.fromEntries(modules.map(s =>
       [s, createHash("sha256").update(s).digest("hex")])),
   };
@@ -30,6 +32,9 @@ describe("protected Dashboard ledger activation policy", () => {
     expect(parseApprovedWidgetPolicy(bytes(p))).toMatchObject(p);
     expect(parseApprovedWidgetPolicy(bytes({ ...p, schema_version: 1 }))).toBeUndefined();
     expect(parseApprovedWidgetPolicy(bytes({ ...p, enabled: true }))).toBeUndefined();
+    expect(parseApprovedWidgetPolicy(bytes({ ...p,
+      windows_service_sid_sha256: "a".repeat(64),
+    }))).toBeUndefined();
     expect(parseApprovedWidgetPolicy(bytes({ ...p, approved_modules: {} }))).toBeUndefined();
     expect(parseApprovedWidgetPolicy(bytes({ ...p, approved_modules: {
       ...p.approved_modules, "extra.js": "a".repeat(64),

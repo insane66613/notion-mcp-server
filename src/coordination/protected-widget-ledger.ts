@@ -13,6 +13,10 @@ const DIR_PARTS = ["AppData", "Local", "SanityCloud", "NotionAwkoy", "widget-rec
 const APPROVAL_NAME = "dashboard-widget-approval.json";
 const DATABASE_NAME = "dashboard-widget-receipts.sqlite";
 const HEX64 = /^[0-9a-f]{64}$/;
+// Independently pinned from the approved live service's Windows token SID,
+// not the current process or mutable local approval. Its digest avoids
+// publishing the raw machine/account SID in this fork's source.
+const EXPECTED_SERVICE_SID_SHA256 = "500fc917a1a4ab8da4cbc487a0da50c1c37cfa3b445705debdb50bf89653bdf9";
 const MODULES = [
   "coordination/dashboard-widget-receipts.js",
   "coordination/widget-runtime-attestation.js",
@@ -27,7 +31,8 @@ const canonical = (value: string) => value.replace(/-/g, "").toLowerCase();
 
 type Approval = Readonly<{
   schema_version: 2; approval_id: string; workspace_id: string;
-  principal_id: string; allowed_dashboard_view_ids: string[];
+  principal_id: string; windows_service_sid_sha256: string;
+  allowed_dashboard_view_ids: string[];
   approved_modules: Record<(typeof MODULES)[number], string>;
 }>;
 
@@ -47,8 +52,9 @@ export function parseApprovedWidgetPolicy(raw: Buffer): Approval | undefined {
   if (!a || typeof a !== "object" || Array.isArray(a) ||
       Object.keys(a).sort().join(",") !== [
         "allowed_dashboard_view_ids", "approval_id", "approved_modules",
-        "principal_id", "schema_version", "workspace_id",
+        "principal_id", "schema_version", "windows_service_sid_sha256", "workspace_id",
       ].sort().join(",") || a.schema_version !== 2 ||
+      a.windows_service_sid_sha256 !== EXPECTED_SERVICE_SID_SHA256 ||
       typeof a.approval_id !== "string" || !UUID.test(a.approval_id) ||
       typeof a.workspace_id !== "string" || !UUID.test(a.workspace_id) ||
       typeof a.principal_id !== "string" || !UUID.test(a.principal_id) ||
@@ -122,7 +128,10 @@ function nativeAttestation(directory: string, approval: string, database: string
     if (proc.status !== 0) return false;
     const result = JSON.parse(proc.stdout) as Record<string, unknown>;
     return result.verified === true && result.ntfs_fixed === true && result.dacl_scoped === true &&
-      typeof result.windows_sid === "string" && /^S-1-5-[0-9-]+$/.test(result.windows_sid);
+      typeof result.windows_sid === "string" && /^S-1-5-[0-9-]+$/.test(result.windows_sid) &&
+      // A self-owned directory under ANOTHER Windows user is never approval.
+      createHash("sha256").update(result.windows_sid, "utf8").digest("hex") ===
+        EXPECTED_SERVICE_SID_SHA256;
   } catch { return false; }
 }
 
