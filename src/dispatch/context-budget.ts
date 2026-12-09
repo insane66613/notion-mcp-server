@@ -158,21 +158,30 @@ async function targetFor(
   let id = normalize(name === "update_page_markdown" ? payload.page_id : payload.block_id);
   if (!id) return undefined;
   let originalText: string | undefined;
+  // Database rows are parented by a data source, which is parented by a database.
+  // Keep traversing the native object chain until a configured page or workspace.
+  let kind: "block" | "data_source" | "database" = "block";
   const visited = new Set<string>();
   // A registered ancestor exactly 12 parent edges away is still in scope.
   for (let depth = 0; depth <= 12; depth++) {
-    if (visited.has(id)) return { hold: error("context_ancestry_cycle_hold",
+    const nodeKey = kind + ":" + id;
+    if (visited.has(nodeKey)) return { hold: error("context_ancestry_cycle_hold",
       "Cycle in the target block's parent chain.", "Resolve native block ancestry before mutation.") };
-    visited.add(id);
-    const limit = budgets.get(id);
+    visited.add(nodeKey);
+    const limit = kind === "block" ? budgets.get(id) : undefined;
     if (limit !== undefined) return { id, limit, originalText };
     if (name === "update_page_markdown") return undefined;
     if (depth === 12) return { hold: error("context_ancestry_depth_hold",
       "Ancestry did not resolve within 12 parent edges.",
       "Reconcile the native parent chain before any write; never infer an unguarded page.") };
     let block: Dict;
-    try { block = await notion.blocks.retrieve({ block_id: id }) as unknown as Dict; }
-    catch { throw new Error("Unable to establish page ancestry before guarded write"); }
+    try {
+      block = kind === "data_source"
+        ? await notion.dataSources.retrieve({ data_source_id: id }) as unknown as Dict
+        : kind === "database"
+          ? await notion.databases.retrieve({ database_id: id }) as unknown as Dict
+          : await notion.blocks.retrieve({ block_id: id }) as unknown as Dict;
+    } catch { throw new Error("Unable to establish page ancestry before guarded write"); }
     if (depth === 0 && name === "update_block" && captureOriginalText) {
       const typed = record(block[block.type as string]);
       const rich = typed?.rich_text;
@@ -182,13 +191,33 @@ async function targetFor(
       }).join("");
     }
     const parent = record(block.parent);
-    const next = normalize(parent?.page_id ?? parent?.block_id);
-    if (!next) {
-      if (parent?.type === "workspace") return undefined;
+    // A source can belong to a database or another synchronized data source.
+    // Neither a source nor an invalid workspace discriminator may terminate
+    // ancestry as an unguarded write.
+    if (kind === "data_source" &&
+        parent?.type !== "database_id" && parent?.type !== "data_source_id") {
       return { hold: error("context_ancestry_unresolved_hold",
-        "The native block parent is incomplete or not a supported page/block ancestor.",
-        "Resolve native ownership before mutation.") };
+        "A native data-source parent is not a database or data source.",
+        "Resolve the containing source/database before allowing a write.") };
     }
+    if (parent?.type === "workspace") {
+      if (parent.workspace === true) return undefined;
+      return { hold: error("context_ancestry_unresolved_hold",
+        "The native workspace terminal discriminator is incomplete.",
+        "Verify the exact native workspace parent before allowing a write.") };
+    }
+    const type = parent?.type;
+    const next = type === "page_id" ? normalize(parent?.page_id)
+      : type === "block_id" ? normalize(parent?.block_id)
+      : type === "data_source_id" ? normalize(parent?.data_source_id)
+      : type === "database_id" ? normalize(parent?.database_id) : undefined;
+    if (!next) {
+      return { hold: error("context_ancestry_unresolved_hold",
+        "The native parent is incomplete or its object kind is unsupported.",
+        "Resolve native page, block, data-source, and database ownership before mutation.") };
+    }
+    kind = type === "data_source_id" ? "data_source"
+      : type === "database_id" ? "database" : "block";
     id = next;
   }
   return { hold: error("context_ancestry_depth_hold",
@@ -245,13 +274,16 @@ export async function withContextBudget(
   if (target && "hold" in target) return { ok: false, error: target.hold };
   if (!target) return handler();
   return withPageQueue(target.id, async () => {
-    // The first ancestry lookup selects the queue only. For update_block, read
-    // its text AGAIN after the preceding write has completed, inside the queue.
-    // Otherwise the page readback is fresh but originalText can be stale.
+    // The first ancestry lookup selects the queue only. A descendant append or
+    // block update must revalidate ancestry after prior queued writers finish.
+    // For update_block, the original rich-text snapshot must also be fresh.
     let snapshotTarget = target;
-    if (operation === "update_block") {
+    if (operation === "update_block" ||
+        (operation === "append_blocks" && normalize(payload.block_id) !== target.id)) {
       let fresh: ScopeResolution | undefined;
-      try { fresh = await targetFor(operation, payload, budgets, notion, true); }
+      try { fresh = await targetFor(
+        operation, payload, budgets, notion, operation === "update_block"
+      ); }
       catch (cause) {
         return { ok: false, error: error("context_ancestry_readback_hold",
           String(cause), "Reconcile the native block's current ancestry before mutation.") };
