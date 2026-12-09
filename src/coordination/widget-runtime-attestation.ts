@@ -24,17 +24,23 @@ export type GuardedWidgetCreate<T> = {
   timeoutMs?: number;
 };
 
-// Both Dashboard mutation entrypoints MUST use this one admission boundary.
-// users.me executes on the same authenticated client instance that will
-// perform CREATE. The adapter must separately prove CREATE retry suppression.
+// Trusted internal operations only. This is NOT a hard capability sandbox:
+// callback closures can reference a different SDK client, regardless of their
+// argument types. Only reviewed entrypoints in views.ts may supply callbacks;
+// those entrypoints must use the injected client for every provider call.
+// Guard-owned operations are required before extending this as a public API.
+// The production ledger remains unavailable pending independent attestation.
 export async function guardedDashboardWidgetCreate<T>(
   options: GuardedWidgetCreate<T>
 ): Promise<WidgetCreateResult> {
-  // Snapshot caller-selected dependencies before any asynchronous identity read.
-  // A caller changing its options object during users.me cannot swap the
-  // authenticated client, ledger, callbacks, or intended operation.
+  // Capture dependencies and CLONE the compiled intent before any await.
+  // A caller mutating its options or original intent during users.me must not
+  // change the authenticated client, callbacks or admitted operation.
   const { client, ledger, intent, create, verify, timeoutMs } = options;
   if (!ledger) return { kind: "hold", reason: "ledger_unavailable" };
+  let intentSnapshot: T;
+  try { intentSnapshot = structuredClone(intent); }
+  catch { return { kind: "hold", reason: "invalid_input" }; }
   let authenticatedIdentity: unknown;
   try {
     authenticatedIdentity = await client.users.me({});
@@ -46,7 +52,7 @@ export async function guardedDashboardWidgetCreate<T>(
   return executeWidgetCreate({
     ledger,
     authenticatedIdentity,
-    intent,
+    intent: intentSnapshot,
     owner: randomUUID(),
     timeoutMs: timeoutMs ?? 20_000,
     create: snapshot => withSingleAttemptNotionWrite(() => Promise.resolve(create(client, snapshot))),

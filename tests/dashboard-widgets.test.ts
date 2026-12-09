@@ -141,47 +141,71 @@ describe("protected Dashboard create admission", () => {
     expect(stub.views.create).not.toHaveBeenCalled();
   });
 
-  it("keeps the authenticated client pinned through mutable caller options", async () => {
+  it("pins client, callbacks, CREATE and real readback through a mutated users.me", async () => {
     const expectedId = fixtureUuid("pinned-writer");
+    const immutableName = widget.name;
+    const requestIntent = { ...widget };
     const other = {
       users: { me: vi.fn(async () => authenticatedBot) },
-      views: { create: vi.fn(async () => ({ id: fixtureUuid("wrong-writer") })) },
+      views: {
+        create: vi.fn(async () => ({ id: fixtureUuid("wrong-writer") })),
+        retrieve: vi.fn(async () => ({ id: fixtureUuid("wrong-readback") })),
+      },
     };
+    const wrongCreate = vi.fn(async () => fixtureUuid("wrong-writer"));
+    const wrongVerify = vi.fn(async () => true);
     let options!: GuardedWidgetCreate<typeof widget>;
     const bound = {
       users: { me: vi.fn(async () => {
-        // Simulate another task changing options during an asynchronous
-        // users.me call. The provider callbacks must still use this client.
+        // A concurrent caller may change every option while users.me yields.
         options.client = other as unknown as Client;
+        options.create = wrongCreate;
+        options.verify = wrongVerify;
+        requestIntent.name = "Mutated after authentication began";
         return authenticatedBot;
       }) },
-      views: { create: vi.fn(async () => ({ id: expectedId })) },
+      views: {
+        create: vi.fn(async () => ({ id: expectedId })),
+        retrieve: vi.fn(async () => ({ id: expectedId })),
+      },
     };
     const observed: Client[] = [];
+    const originalCreate = vi.fn(async (client: Client, snapshot: Readonly<typeof widget>) => {
+      observed.push(client);
+      expect(snapshot.name).toBe(immutableName);
+      return (await client.views.create(
+        snapshot as Parameters<Client["views"]["create"]>[0]
+      )).id;
+    });
+    const originalVerify = vi.fn(async (
+      client: Client, id: string, snapshot: Readonly<typeof widget>
+    ) => {
+      observed.push(client);
+      expect(snapshot.name).toBe(immutableName);
+      const readback = await client.views.retrieve({ view_id: id });
+      return readback.id.replace(/-/g, "").toLowerCase() === id;
+    });
     options = {
       client: bound as unknown as Client,
       ledger: fixture.ledger,
-      intent: widget,
-      create: async (client, immutableIntent) => {
-        observed.push(client);
-        return (await client.views.create(
-          immutableIntent as Parameters<Client["views"]["create"]>[0]
-        )).id;
-      },
-      verify: async (client, id, immutableIntent) => {
-        observed.push(client);
-        expect(id).toBe(expectedId.replace(/-/g, "").toLowerCase());
-        return immutableIntent.name === widget.name;
-      },
+      intent: requestIntent,
+      create: originalCreate,
+      verify: originalVerify,
     };
     const result = await guardedDashboardWidgetCreate(options);
     expect(result).toMatchObject({
       kind: "verified", providerId: expectedId.replace(/-/g, "").toLowerCase(),
     });
     expect(observed).toEqual([bound, bound]);
+    expect(originalCreate).toHaveBeenCalledOnce();
+    expect(originalVerify).toHaveBeenCalledOnce();
     expect(bound.views.create).toHaveBeenCalledOnce();
+    expect(bound.views.retrieve).toHaveBeenCalledOnce();
     expect(other.users.me).not.toHaveBeenCalled();
     expect(other.views.create).not.toHaveBeenCalled();
+    expect(other.views.retrieve).not.toHaveBeenCalled();
+    expect(wrongCreate).not.toHaveBeenCalled();
+    expect(wrongVerify).not.toHaveBeenCalled();
   });
 });
 
