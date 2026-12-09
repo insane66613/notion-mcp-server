@@ -356,3 +356,63 @@ it("expired admission leaves canonical unchanged after delayed ledger disk read"
   expect(await readFile(path, "utf8")).toBe(original);
   expect(native.retrieve).not.toHaveBeenCalled();
 }, 8_000);
+
+it("reports indeterminate when canonical rename commits but resolves after deadline", async () => {
+  const fs = (await import("node:fs")).promises;
+  const realRename = fs.rename.bind(fs);
+  const spy = vi.spyOn(fs, "rename").mockImplementation(async (...args: any[]) => {
+    await realRename(args[0], args[1]);
+    await new Promise((resolve) => setTimeout(resolve, 3250));
+  });
+  const original = JSON.parse(await readFile(path, "utf8"));
+  try {
+    vi.stubEnv("NOTION_MCP_ADMISSION_LOCK_BUDGET_MS", "2850");
+    await expect(withBoundedAdmission(() =>
+      beginIdempotentRequest("ensure_dashboard_widget", payload(), "late-committed-rename")
+    )).rejects.toMatchObject({ code: "idempotency_commit_outcome_unknown" });
+  } finally {
+    spy.mockRestore();
+  }
+  await new Promise((resolve) => setTimeout(resolve, 650));
+  const canonical = JSON.parse(await readFile(path, "utf8"));
+  expect(Object.keys(canonical.entries)).toHaveLength(Object.keys(original.entries).length + 1);
+  expect(Object.keys(canonical.target_claims)).toHaveLength(1);
+  expect(canonical.entries[ORIGINAL]).toMatchObject({
+    operation: "ensure_dashboard_widget", state: "completed",
+    downstream_write_attempted: true, operation_result_ok: true,
+  });
+}, 8_000);
+
+it("returns committed admission if rename reports failure after canonical replacement", async () => {
+  const fs = (await import("node:fs")).promises;
+  const realRename = fs.rename.bind(fs);
+  const spy = vi.spyOn(fs, "rename").mockImplementation(async (...args: any[]) => {
+    await realRename(args[0], args[1]);
+    throw Object.assign(new Error("fault after durable replacement"), { code: "EIO" });
+  });
+  try {
+    const admission = await withBoundedAdmission(() =>
+      beginIdempotentRequest("ensure_dashboard_widget", payload(), "rename-lost-ack"));
+    expect(admission.action).toBe("execute");
+    const canonical = JSON.parse(await readFile(path, "utf8"));
+    expect(canonical.entries[admission.context.key_hash]).toBeDefined();
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+it("fails without executable context when rename is rejected before replacement", async () => {
+  const original = await readFile(path, "utf8");
+  const fs = (await import("node:fs")).promises;
+  const spy = vi.spyOn(fs, "rename").mockRejectedValue(
+    Object.assign(new Error("access denied"), { code: "EACCES" }));
+  try {
+    await expect(withBoundedAdmission(() =>
+      beginIdempotentRequest("ensure_dashboard_widget", payload(), "rename-definitely-absent")
+    )).rejects.toMatchObject({ code: "idempotency_persistence_failed" });
+  } finally {
+    spy.mockRestore();
+  }
+  expect(await readFile(path, "utf8")).toBe(original);
+  expect(native.retrieve).toHaveBeenCalledTimes(2);
+});

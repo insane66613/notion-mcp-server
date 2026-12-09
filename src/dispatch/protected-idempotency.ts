@@ -5,7 +5,7 @@ import { promises as fs, readFileSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { currentAdmission, assertAdmissionActive, awaitAdmission,
+import { currentAdmission, assertAdmissionActive, awaitAdmission, markAdmissionCommitStage,
     ADMISSION_HARD_CEILING_MS, ADMISSION_COMMIT_RESERVE_MS } from "./admission-deadline.js";
 
 const LEDGER_VERSION = 1;
@@ -397,6 +397,15 @@ async function atomicWriteJson(path, value, options = {}) {
     assertAdmissionDeadline(options.deadlineAt);
     const tempPath = `${path}.tmp-${process.pid}-${Date.now()}-${randomUUID()}`;
     const serialized = `${JSON.stringify(value, null, 2)}\n`;
+    const expectedSha = sha256(serialized);
+    // Capture the exact pre-rename generation for a fail-closed comparison.
+    // Do not infer a successful replacement solely from an OS error code.
+    let priorSha = null;
+    if (options.deadlineAt) {
+        try { priorSha = sha256(await fs.readFile(path)); }
+        catch (error) { if (error?.code !== "ENOENT") throw error; }
+        assertAdmissionDeadline(options.deadlineAt);
+    }
     const handle = await fs.open(tempPath, "wx");
     try {
         await handle.writeFile(serialized, "utf8");
@@ -407,21 +416,39 @@ async function atomicWriteJson(path, value, options = {}) {
     }
     assertAdmissionDeadline(options.deadlineAt);
     let lastError;
+    let confirmedAbsent = false;
     for (let attempt = 0; attempt < WRITE_RETRIES; attempt++) {
         assertAdmissionDeadline(options.deadlineAt);
         try {
+            // Rename is the durable admission's linearization point. Never
+            // claim "not admitted" merely because the clock elapsed AFTER it.
+            markAdmissionCommitStage("rename_inflight");
             await rename(tempPath, path);
-            assertAdmissionDeadline(options.deadlineAt);
+            markAdmissionCommitStage("committed");
             return;
-        }
-        catch (error) {
+        } catch (error) {
             lastError = error;
-            if (!["EPERM", "EACCES", "EBUSY", "EEXIST"].includes(error?.code) || attempt === WRITE_RETRIES - 1) break;
+            let observedSha = null, observedMissing = false;
+            try { observedSha = sha256(await fs.readFile(path)); }
+            catch (readError) { observedMissing = readError?.code === "ENOENT"; }
+            if (observedSha === expectedSha) {
+                // An OS error after a successful replacement is still a
+                // committed reservation, verified by exact canonical bytes.
+                markAdmissionCommitStage("committed");
+                return;
+            }
+            confirmedAbsent = (priorSha !== null && observedSha === priorSha) ||
+                (priorSha === null && observedMissing);
+            markAdmissionCommitStage("outcome_unknown");
+            if (!["EPERM", "EACCES", "EBUSY", "EEXIST"].includes(error?.code) ||
+                attempt === WRITE_RETRIES - 1) break;
             await delay(RETRY_BASE_MS * (attempt + 1));
         }
     }
-    throw Object.assign(new Error(`Unable to atomically persist idempotency ledger: ${lastError?.message ?? "unknown error"}`), {
-        code: "idempotency_persistence_failed",
+    throw Object.assign(new Error(confirmedAbsent
+        ? "Protected ledger replacement was rejected; canonical generation is unchanged."
+        : "Protected ledger replacement outcome is uncertain; reconcile canonical bytes."), {
+        code: confirmedAbsent ? "idempotency_persistence_failed" : "idempotency_commit_outcome_unknown",
         temp_path: tempPath,
         cause: lastError,
     });
