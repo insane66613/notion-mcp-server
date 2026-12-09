@@ -213,6 +213,42 @@ function targetedMutationScopes(operation, payload) {
     return [...found].sort();
 }
 
+// Operator-backed evidence may establish that ONE native Dashboard view was
+// created after all unattributed historical writes. It never clears history,
+// grants access to other views, or authorizes non-widget operations.
+function unattributedTargetHistory(ledger) {
+    return Object.entries(ledger.entries).filter(([, e]) =>
+        TARGETED_OPERATIONS.has(e.operation) && e.downstream_write_attempted &&
+        !Array.isArray(e.target_claim_scopes));
+}
+export function legacyWitnessAllowsNewTarget(ledger, operation, payload, history = unattributedTargetHistory(ledger)) {
+    if (operation !== "ensure_dashboard_widget" || !history.length) return false;
+    if (history.some(([, e]) => e.state !== "completed" ||
+        typeof e.operation_result_ok !== "boolean" || !Number.isFinite(Date.parse(e.updated_at)))) return false;
+    const latest = Math.max(...history.map(([, e]) => Date.parse(e.updated_at)));
+    const projection = history.map(([key, e]) => [key, e.operation, e.updated_at, e.state])
+        .sort((a, b) => a[0].localeCompare(b[0]));
+    const historyDigest = sha256(stableJson(projection));
+    const items = Array.isArray(payload?.items) ? payload.items : [payload];
+    return items.length > 0 && items.every((item) => {
+        const view = normalizedTargetId(item?.view_id, "view");
+        if (!view || !/^[a-f0-9]{32}$/.test(view)) return false;
+        const proof = ledger.target_admission_witnesses?.[view];
+        if (!proof || proof.version !== 1 || proof.view_id !== view ||
+            proof.evidence_kind !== "operator_native_posthistory_empty_view" ||
+            proof.legacy_history_digest !== historyDigest) return false;
+        const created = Date.parse(proof.target_created_time);
+        const readTimes = proof.native_read_times;
+        const requestIds = proof.native_request_ids;
+        return Number.isFinite(created) && latest + 86400000 < created &&
+            Array.isArray(readTimes) && readTimes.length === 2 &&
+            readTimes.every((t) => Number.isFinite(Date.parse(t)) && Date.parse(t) > created) &&
+            Array.isArray(requestIds) && requestIds.length === 2 &&
+            requestIds[0] !== requestIds[1] &&
+            requestIds.every((id) => /^[a-f0-9-]{36}$/i.test(id));
+    });
+}
+
 function newLedger() {
     return {
         version: LEDGER_VERSION,
@@ -239,7 +275,15 @@ function validateLedger(value) {
              !Array.isArray(value.target_claims) &&
              Object.entries(value.target_claims).every(([scope, owner]) =>
                  /^sha256:[a-f0-9]{64}$/i.test(scope) &&
-                 typeof owner === "string" && /^[a-f0-9]{64}$/i.test(owner)))),
+                 typeof owner === "string" && /^[a-f0-9]{64}$/i.test(owner)))) &&
+        (value.target_admission_witnesses === undefined ||
+            (value.target_admission_witnesses &&
+             typeof value.target_admission_witnesses === "object" &&
+             !Array.isArray(value.target_admission_witnesses) &&
+             Object.entries(value.target_admission_witnesses).every(([view, proof]) =>
+                 /^[a-f0-9]{32}$/.test(view) && proof?.view_id === view &&
+                 proof?.version === 1 &&
+                 /^[a-f0-9]{64}$/.test(proof?.legacy_history_digest ?? "")))),
     );
 }
 
@@ -384,6 +428,9 @@ function pruneLedger(ledger) {
     // original provider attempt. Keep the evidence until owner-led native
     // reconciliation; no TTL/size eviction of claimed history is safe.
     const claimedOwners = new Set(Object.values(ledger.target_claims ?? {}));
+    // Historical unattributed writes remain evidence for unrelated targets.
+    // Evicting them would silently remove the very guard the witness narrows.
+    for (const [hash] of unattributedTargetHistory(ledger)) claimedOwners.add(hash);
     const cutoff = Date.now() - ttlMs;
     for (const [hash, entry] of Object.entries(ledger.entries)) {
         if (entry.state !== "completed" || claimedOwners.has(hash)) continue;
@@ -584,15 +631,13 @@ export async function beginIdempotentRequest(operation, payload, rawKey) {
                         message: "The protected target registry is at its immutable safety limit.",
                         fix: "Reconcile and retire verified historical target claims under an approved owner procedure; never evict unknown writes." } };
             }
-            const legacyUnattributed = Object.values(ledger.entries).some((older) =>
-                ["render_visual_component", "apply_dashboard_manifest",
-                 "reconcile_dashboard", "ensure_dashboard_widget"].includes(older.operation) &&
-                older.downstream_write_attempted &&
-                !Array.isArray(older.target_claim_scopes));
+            const legacyHistory = unattributedTargetHistory(ledger);
+            const legacyBlocked = legacyHistory.length > 0 &&
+                !legacyWitnessAllowsNewTarget(ledger, operation, payload, legacyHistory);
             const collision = scopes.find((scope) =>
                 ledger.target_claims[scope] && ledger.target_claims[scope] !== fullKeyHash);
             const orphan = !entry && scopes.some((scope) => ledger.target_claims[scope] === fullKeyHash);
-            if (legacyUnattributed || collision || orphan) {
+            if (legacyBlocked || collision || orphan) {
                 return {
                     action: "rejected",
                     receipt: { ...ephemeralIndeterminateReceipt(operation, payload,
