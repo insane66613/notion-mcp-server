@@ -1,0 +1,178 @@
+import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { DashboardWidgetReceipts } from "./dashboard-widget-receipts.js";
+
+// Source-level guarded activation contract. This package does not initialize
+// or migrate any production SQLite file. A profile label, arbitrary path, or
+// env boolean alone never authorizes a Dashboard CREATE.
+const DIR_PARTS = ["AppData", "Local", "SanityCloud", "NotionAwkoy", "widget-receipts-v2"];
+const APPROVAL_NAME = "dashboard-widget-approval.json";
+const DATABASE_NAME = "dashboard-widget-receipts.sqlite";
+const HEX64 = /^[0-9a-f]{64}$/;
+const MODULES = [
+  "coordination/dashboard-widget-receipts.js",
+  "coordination/widget-runtime-attestation.js",
+  "coordination/protected-widget-ledger.js",
+  "coordination/widget-create-protocol.js",
+  "coordination/widget-identity.js",
+  "operations/views.js",
+  "services/notion.js",
+] as const;
+const UUID = /^(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i;
+const canonical = (value: string) => value.replace(/-/g, "").toLowerCase();
+
+type Approval = Readonly<{
+  schema_version: 2; approval_id: string; workspace_id: string;
+  principal_id: string; allowed_dashboard_view_ids: string[];
+  approved_modules: Record<(typeof MODULES)[number], string>;
+}>;
+
+function protectedFile(file: string): boolean {
+  try {
+    const s = lstatSync(file);
+    return s.isFile() && !s.isSymbolicLink() && s.nlink === 1 &&
+      path.normalize(realpathSync.native(file)).toLowerCase() === path.normalize(file).toLowerCase();
+  } catch { return false; }
+}
+
+export function parseApprovedWidgetPolicy(raw: Buffer): Approval | undefined {
+  if (raw.length === 0 || raw.length > 8192) return undefined;
+  let a: Record<string, unknown>;
+  try { a = JSON.parse(raw.toString("utf8")) as Record<string, unknown>; }
+  catch { return undefined; }
+  if (!a || typeof a !== "object" || Array.isArray(a) ||
+      Object.keys(a).sort().join(",") !== [
+        "allowed_dashboard_view_ids", "approval_id", "approved_modules",
+        "principal_id", "schema_version", "workspace_id",
+      ].sort().join(",") || a.schema_version !== 2 ||
+      typeof a.approval_id !== "string" || !UUID.test(a.approval_id) ||
+      typeof a.workspace_id !== "string" || !UUID.test(a.workspace_id) ||
+      typeof a.principal_id !== "string" || !UUID.test(a.principal_id) ||
+      !a.approved_modules || typeof a.approved_modules !== "object" ||
+      Array.isArray(a.approved_modules) ||
+      Object.keys(a.approved_modules).sort().join(",") !== [...MODULES].sort().join(",") ||
+      !MODULES.every(name => typeof (a.approved_modules as Record<string, unknown>)[name] === "string" &&
+        HEX64.test((a.approved_modules as Record<string, string>)[name])) ||
+      !Array.isArray(a.allowed_dashboard_view_ids) ||
+      a.allowed_dashboard_view_ids.length === 0 || a.allowed_dashboard_view_ids.length > 8 ||
+      !a.allowed_dashboard_view_ids.every((v): v is string => typeof v === "string" && UUID.test(v)) ||
+      new Set(a.allowed_dashboard_view_ids.map(v => canonical(v as string))).size !==
+        a.allowed_dashboard_view_ids.length) return undefined;
+  return a as Approval;
+}
+
+// Use a fixed pwsh binary and programmatic arguments. No token values, path
+// templates or requests are ever interpolated into PowerShell source.
+const WINDOWS_ATTEST = String.raw`$ErrorActionPreference='Stop'
+$dir=$env:SC_WIDGET_DIR; $approval=$env:SC_WIDGET_APPROVAL; $db=$env:SC_WIDGET_DB
+if(-not (Test-Path -LiteralPath $dir -PathType Container)) { exit 11 }
+$me=[Security.Principal.WindowsIdentity]::GetCurrent()
+$mine=$me.User.Value
+$allowed=@($mine,'S-1-5-18')
+function CheckObject([string]$p,[bool]$isDir,[bool]$mustProtect) {
+  $obj=Get-Item -LiteralPath $p -Force
+  if($isDir -and -not $obj.PSIsContainer) { throw 'wrong type' }
+  if(-not $isDir -and $obj.PSIsContainer) { throw 'wrong type' }
+  if(($obj.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'reparse point' }
+  if([IO.Path]::GetFullPath($obj.FullName) -ine [IO.Path]::GetFullPath($p)) { throw 'path alias' }
+  $acl=Get-Acl -LiteralPath $p
+  if($mustProtect -and -not $acl.AreAccessRulesProtected) { throw 'DACL not protected' }
+  $owner=([Security.Principal.NTAccount]::new($acl.Owner)).Translate([Security.Principal.SecurityIdentifier]).Value
+  if($owner -notin $allowed) { throw 'unapproved owner' }
+  $aces=@($acl.Access)
+  if($aces.Count -lt 2 -or $aces.Count -gt 4) { throw 'unexpected DACL size' }
+  $sids=@()
+  foreach($ace in $aces) {
+    $sid=([Security.Principal.NTAccount]::new($ace.IdentityReference.Value)).Translate([Security.Principal.SecurityIdentifier]).Value
+    if($sid -notin $allowed -or $ace.AccessControlType -ne 'Allow') { throw 'unapproved ACE' }
+    if(($ace.FileSystemRights -band [Security.AccessControl.FileSystemRights]::FullControl) -ne [Security.AccessControl.FileSystemRights]::FullControl) { throw 'not full control' }
+    $sids+= $sid
+  }
+  if($mine -notin $sids -or 'S-1-5-18' -notin $sids) { throw 'missing trusted principal' }
+}
+CheckObject $dir $true $true
+CheckObject $approval $false $false
+CheckObject $db $false $false
+$drive=[IO.Path]::GetPathRoot($dir).TrimEnd('\')
+$volume=Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$drive'"
+if($volume.DriveType -ne 3 -or $volume.FileSystem -ne 'NTFS') { throw 'not fixed NTFS' }
+@{ verified=$true; windows_sid=$mine; ntfs_fixed=$true; dacl_scoped=$true }|ConvertTo-Json -Compress`;
+
+function nativeAttestation(directory: string, approval: string, database: string): boolean {
+  if (process.platform !== "win32") return false;
+  const pwsh = "C:\\Program Files\\PowerShell\\7\\pwsh.exe";
+  if (!protectedFile(pwsh)) return false;
+  try {
+    const proc = spawnSync(pwsh, [
+      "-NoProfile", "-NonInteractive", "-Command", WINDOWS_ATTEST,
+    ], {
+      windowsHide: true, timeout: 12000, maxBuffer: 4096, encoding: "utf8",
+      env: {
+        SystemRoot: process.env.SystemRoot ?? "C:\\Windows",
+        USERPROFILE: os.homedir(),
+        SC_WIDGET_DIR: directory,
+        SC_WIDGET_APPROVAL: approval,
+        SC_WIDGET_DB: database,
+      },
+    });
+    if (proc.status !== 0) return false;
+    const result = JSON.parse(proc.stdout) as Record<string, unknown>;
+    return result.verified === true && result.ntfs_fixed === true && result.dacl_scoped === true &&
+      typeof result.windows_sid === "string" && /^S-1-5-[0-9-]+$/.test(result.windows_sid);
+  } catch { return false; }
+}
+
+type Cached = { approvalDigest: string; ledger: DashboardWidgetReceipts };
+let cached: Cached | undefined;
+
+// The allowed Dashboard ID is checked before any provider authentication or
+// transmission. The ledger's verifyScope pins the raw users.me bot identity,
+// which is obtained from the SAME Client that executes CREATE and readback.
+export function getApprovedDashboardWidgetLedger(dashboardViewId: string): DashboardWidgetReceipts | undefined {
+  if (process.platform !== "win32" || typeof dashboardViewId !== "string" ||
+      !UUID.test(dashboardViewId)) return undefined;
+  const directory = path.join(os.homedir(), ...DIR_PARTS);
+  const file = path.join(directory, DATABASE_NAME);
+  const manifest = path.join(directory, APPROVAL_NAME);
+  if (!protectedFile(file) || !protectedFile(manifest)) return undefined;
+  let raw: Buffer;
+  try { raw = readFileSync(manifest); }
+  catch { return undefined; }
+  const approval = parseApprovedWidgetPolicy(raw);
+  if (!approval || !approval.allowed_dashboard_view_ids.some(id =>
+    canonical(id) === canonical(dashboardViewId))) return undefined;
+  // Bind approval to EVERY executable element on the Dashboard CREATE path.
+  // A changed adapter, guard, receipt, intent, view handler or transport must
+  // require a fresh signed-off immutable release manifest, not reuse approval.
+  const buildDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+  try {
+    for (const name of MODULES) {
+      const code = path.join(buildDir, ...name.split("/"));
+      if (!protectedFile(code) ||
+          createHash("sha256").update(readFileSync(code)).digest("hex") !== approval.approved_modules[name])
+        return undefined;
+    }
+  } catch { return undefined; }
+  if (!nativeAttestation(directory, manifest, file)) return undefined;
+  const approvalDigest = createHash("sha256").update(raw).digest("hex");
+  if (cached?.approvalDigest === approvalDigest) return cached.ledger;
+  // An approval change during a running service requires a controlled drain.
+  if (cached) return undefined;
+  const opened = DashboardWidgetReceipts.open({
+    databasePath: file,
+    verifyLocalPath: current =>
+      current.toLowerCase() === file.toLowerCase() &&
+      protectedFile(manifest) &&
+      createHash("sha256").update(readFileSync(manifest)).digest("hex") === approvalDigest,
+    verifyScope: scope =>
+      scope.workspaceId === canonical(approval.workspace_id) &&
+      scope.principalId === canonical(approval.principal_id),
+  });
+  if (opened.kind !== "opened") return undefined;
+  cached = { approvalDigest, ledger: opened.ledger };
+  return cached.ledger;
+}

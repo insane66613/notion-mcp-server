@@ -46,8 +46,12 @@ check-then-create races. A later ensure for the same name cannot clear a
 pending creation using a different matching widget ID; it is held with
 `dashboard_widget_verification_pending` until the original ID is visible.
 Conflicting settings on the original ID remain a conflict. The
-pending-ID guard lives in memory, not in a distributed transaction: another
-server process, a restart, or an external Notion writer can still race.
+pending-ID guard is still process-local, but the reviewed guarded CREATE
+source additionally uses a durable SQLite v2 Dashboard gate across cooperating
+local processes, widget names and bot principals. The old live R47b adapter
+was disabled and must not be treated as automatically upgraded merely because
+source was merged. An unguarded external writer can still race. Never treat
+a stable idempotency_key alone as a provider-accepted idempotent CREATE.
 Keep a stable idempotency_key where supported; reconcile uncertain outcomes
 before retrying and do not run cross-case filter migrations.
 
@@ -57,3 +61,43 @@ geometry. Retrieve views with `verbose:true` to inspect full rows.
 Ordinary `get_view` exposes a small `layout` summary for Dashboard
 views and `dashboard_view_id` on widget views. Live Notion subscription
 and connection permissions may still reject Dashboard API writes.
+
+## Governed production ledger activation (Windows)
+
+The protected adapter is **deny-by-default** and does not initialize, migrate,
+truncate, or adopt a database. An arbitrary environment variable, account
+label or database path does not enable Dashboard CREATE. Operator-controlled
+activation requires a pre-existing SQLite **schema v2** database and a separate
+ACL-protected `dashboard-widget-approval.json` in the fixed local directory:
+`%USERPROFILE%\AppData\Local\SanityCloud\NotionAwkoy\widget-receipts-v2`.
+
+The approval specifies schema version 2, a unique approval ID, an exact
+Notion workspace ID and bot root user ID verified using `users.me`, an
+allowlist of at most eight exact Dashboard view IDs, and SHA-256 hashes of
+**all seven** compiled modules on the CREATE path (ledger, guard, adapter,
+protocol, identity, view operations and Notion transport). The same client
+that authenticates must be used for CREATE and readback. Hash changes, extra
+approval fields, changed Dashboard IDs and wrong bot/workspace identities
+fail closed. A synthetic fixture must not be reused as production approval.
+
+On every new guarded request, native Windows attestation checks that the
+directory is on a fixed local NTFS drive; the directory and file owners and
+ACLs permit only the effective service-owning Windows SID and SYSTEM; the
+directory DACL is protected; and database/configuration paths are not reparse
+points. Database file identity and SQLite schema are rechecked by the receipt
+protocol on every transaction. An approval change requires a controlled
+process drain; it must never silently switch live SQLite connections.
+No secrets or provider credentials are stored in the approval file.
+
+**Mandatory separate release gates:** an authorized launcher pins the exact
+immutable code/approval/database file identities and checks recovery history;
+the service's effective token and selected profile match the approved bot;
+the legacy JSON ledger and all unknown outcomes are reconciled without
+blind replay; only one approved writer family may issue CREATE for an
+allowlisted Dashboard; the Notion API accepts a real test widget and native
+readback confirms its parent/layout/settings; transport-level lost responses
+produce no second provider CREATE; and rollback preserves the ledger and
+provider-created widget. This adapter alone is **not** permission to deploy,
+restart, initialize a live ledger, or issue provider CREATE. It cannot prevent
+an uncooperative external Notion writer or a hostile process running as the
+same approved Windows account.

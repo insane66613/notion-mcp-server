@@ -912,7 +912,7 @@ register({
     let created: Awaited<ReturnType<typeof notion.views.create>> | undefined;
     const coordination = await guardedDashboardWidgetCreate({
       client: notion,
-      ledger: getProtectedDashboardWidgetLedger(),
+      ledger: getProtectedDashboardWidgetLedger(view_id),
       intent: body,
       create: async (client, intent) => {
         created = await client.views.create(asSdk<CreateViewBody>(intent));
@@ -1124,7 +1124,7 @@ register({
     let created: Awaited<ReturnType<typeof notion.views.create>> | undefined;
     const coordination = await guardedDashboardWidgetCreate({
       client: notion,
-      ledger: getProtectedDashboardWidgetLedger(),
+      ledger: getProtectedDashboardWidgetLedger(view_id),
       intent,
       create: async (client, immutableIntent) => {
         created = await client.views.create(asSdk<CreateViewBody>(immutableIntent));
