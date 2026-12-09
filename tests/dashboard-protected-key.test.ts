@@ -17,6 +17,7 @@ let activeClient = { ...stub };
 vi.mock("../src/services/notion.js", () => ({
   getClient: async () => activeClient,
   withPinnedNotionCredential: async (action: () => Promise<unknown>) => action(),
+  currentPinnedNotionToken: async () => "isolated-mocked-dashboard-account",
 }));
 
 const request = {

@@ -173,9 +173,11 @@ it("rejects A-to-B-to-A auth rotation and proves both reads use one bound token"
   const decision = await beginIdempotentRequest("ensure_dashboard_widget",
     payload(), "a-b-a-credential-flap");
   expect(decision.action).toBe("rejected");
-  expect(native.boundTokens).toEqual(["profile-A"]);
+  // Direct low-level calls without the outer pin may read B, but the
+  // stored account binding A and final provider token A cannot authorize B.
+  expect(native.boundTokens).toEqual(["profile-B"]);
   expect(native.retrieve).toHaveBeenCalledTimes(2);
-  expect(native.token).toHaveBeenCalledTimes(2);
+  expect(native.token).toHaveBeenCalledTimes(3);
 });
 
 it("aborts an unresolved native read by the admission deadline without starting a second", async () => {
@@ -215,4 +217,72 @@ it("fails closed on malformed historical target records before pruning", async (
       code: "idempotency_state_corrupt",
     });
   }
+});
+
+it("rejects cross-account exact-key dedup and resume before provider access", async () => {
+  native.token.mockReset().mockResolvedValue("account-A");
+  const request = payload();
+  const first = await beginIdempotentRequest("ensure_dashboard_widget", request, "cross-account-key");
+  expect(first.action).toBe("execute");
+  if (first.action !== "execute") throw Error("missing original reservation");
+  await completeIdempotentRequest(first.context, { ok: true });
+  const readsBefore = native.retrieve.mock.calls.length;
+  native.token.mockReset().mockResolvedValue("account-B");
+  for (const modified of [
+    request,
+    { ...request, resume_pending: true },
+  ]) {
+    const other = await beginIdempotentRequest("ensure_dashboard_widget", modified, "cross-account-key");
+    expect(other.action).toBe("rejected");
+    expect(other.error.code).toBe("credential_scope_mismatch");
+  }
+  expect(native.retrieve.mock.calls.length).toBe(readsBefore);
+  const ledger = JSON.parse(await readFile(path, "utf8"));
+  expect(ledger.entries[first.context.key_hash].credential_binding_hash).toMatch(/^[a-f0-9]{64}$/);
+});
+
+it("refuses malformed canonical even when a valid older temporary backup exists", async () => {
+  const backup = path + ".tmp-valid-older";
+  const old = JSON.stringify(originalLedger());
+  await writeFile(backup, old);
+  const corrupt = originalLedger() as any;
+  corrupt.entries[ORIGINAL] = { ...older(), downstream_write_attempted: "true" };
+  const badCanonical = JSON.stringify(corrupt);
+  await writeFile(path, badCanonical);
+  await expect(beginIdempotentRequest("ensure_dashboard_widget",
+    payload(), "malformed-canonical-new-key")).rejects.toMatchObject({
+    code: "idempotency_state_corrupt",
+  });
+  expect(await readFile(path, "utf8")).toBe(badCanonical);
+  expect(await readFile(backup, "utf8")).toBe(old);
+  expect(native.retrieve).not.toHaveBeenCalled();
+});
+
+it("enforces admission lock budget before writing a reservation or pruning history", async () => {
+  vi.stubEnv("NOTION_MCP_ADMISSION_LOCK_BUDGET_MS", "2900");
+  const original = await readFile(path, "utf8");
+  native.retrieve.mockImplementation(() => new Promise((_resolve, reject) => {
+    native.signal?.addEventListener("abort", () => reject(new Error("deadline abort")), { once: true });
+  }));
+  const began = Date.now();
+  await expect(beginIdempotentRequest("ensure_dashboard_widget",
+    payload(), "bounded-admission-key")).rejects.toMatchObject({
+    code: "idempotency_admission_deadline_exceeded",
+  });
+  expect(Date.now() - began).toBeLessThan(4000);
+  expect(await readFile(path, "utf8")).toBe(original);
+});
+
+it("refuses downstream mutation after credential context is altered", async () => {
+  native.token.mockReset().mockResolvedValue("account-A");
+  const first = await beginIdempotentRequest("ensure_dashboard_widget",
+    payload(), "tampered-context-key");
+  expect(first.action).toBe("execute");
+  if (first.action !== "execute") throw Error("missing durable context");
+  const { markDownstreamAttempt } = await import("../src/dispatch/protected-idempotency.js");
+  await expect(markDownstreamAttempt({
+    ...first.context, credential_binding_hash: "0".repeat(64),
+  }, 0, payload())).rejects.toMatchObject({
+    code: "idempotency_account_scope_mismatch",
+  });
 });
