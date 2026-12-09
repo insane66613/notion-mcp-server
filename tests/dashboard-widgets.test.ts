@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { DashboardWidgetReceipts } from "../src/coordination/dashboard-widget-receipts.js";
+import { guardedDashboardWidgetCreate, type GuardedWidgetCreate } from "../src/coordination/widget-runtime-attestation.js";
+import type { Client } from "../src/utils/notion-sdk-runtime.js";
 import { initOperations } from "../src/operations/index.js";
 import { dispatch } from "../src/dispatch/index.js";
 
@@ -119,7 +121,8 @@ describe("protected Dashboard create admission", () => {
     stub.users.me.mockRejectedValue(new Error("synthetic authentication rejection"));
     const result = await dispatch("create_view", widget);
     expect(result).toMatchObject({
-      ok: false, error: { code: "dashboard_widget_coordination_hold" },
+      ok: false, error: { code: "dashboard_widget_coordination_hold",
+        message: "Dashboard creation held: identity_unavailable." },
     });
     expect(stub.users.me).toHaveBeenCalledOnce();
     expect(stub.views.create).not.toHaveBeenCalled();
@@ -136,6 +139,73 @@ describe("protected Dashboard create admission", () => {
       ok: false, error: { code: "dashboard_widget_coordination_hold" },
     });
     expect(stub.views.create).not.toHaveBeenCalled();
+  });
+
+  it("pins client, callbacks, CREATE and real readback through a mutated users.me", async () => {
+    const expectedId = fixtureUuid("pinned-writer");
+    const immutableName = widget.name;
+    const requestIntent = { ...widget };
+    const other = {
+      users: { me: vi.fn(async () => authenticatedBot) },
+      views: {
+        create: vi.fn(async () => ({ id: fixtureUuid("wrong-writer") })),
+        retrieve: vi.fn(async () => ({ id: fixtureUuid("wrong-readback") })),
+      },
+    };
+    const wrongCreate = vi.fn(async () => fixtureUuid("wrong-writer"));
+    const wrongVerify = vi.fn(async () => true);
+    let options!: GuardedWidgetCreate<typeof widget>;
+    const bound = {
+      users: { me: vi.fn(async () => {
+        // A concurrent caller may change every option while users.me yields.
+        options.client = other as unknown as Client;
+        options.create = wrongCreate;
+        options.verify = wrongVerify;
+        requestIntent.name = "Mutated after authentication began";
+        return authenticatedBot;
+      }) },
+      views: {
+        create: vi.fn(async () => ({ id: expectedId })),
+        retrieve: vi.fn(async () => ({ id: expectedId })),
+      },
+    };
+    const observed: Client[] = [];
+    const originalCreate = vi.fn(async (client: Client, snapshot: Readonly<typeof widget>) => {
+      observed.push(client);
+      expect(snapshot.name).toBe(immutableName);
+      return (await client.views.create(
+        snapshot as Parameters<Client["views"]["create"]>[0]
+      )).id;
+    });
+    const originalVerify = vi.fn(async (
+      client: Client, id: string, snapshot: Readonly<typeof widget>
+    ) => {
+      observed.push(client);
+      expect(snapshot.name).toBe(immutableName);
+      const readback = await client.views.retrieve({ view_id: id });
+      return readback.id.replace(/-/g, "").toLowerCase() === id;
+    });
+    options = {
+      client: bound as unknown as Client,
+      ledger: fixture.ledger,
+      intent: requestIntent,
+      create: originalCreate,
+      verify: originalVerify,
+    };
+    const result = await guardedDashboardWidgetCreate(options);
+    expect(result).toMatchObject({
+      kind: "verified", providerId: expectedId.replace(/-/g, "").toLowerCase(),
+    });
+    expect(observed).toEqual([bound, bound]);
+    expect(originalCreate).toHaveBeenCalledOnce();
+    expect(originalVerify).toHaveBeenCalledOnce();
+    expect(bound.views.create).toHaveBeenCalledOnce();
+    expect(bound.views.retrieve).toHaveBeenCalledOnce();
+    expect(other.users.me).not.toHaveBeenCalled();
+    expect(other.views.create).not.toHaveBeenCalled();
+    expect(other.views.retrieve).not.toHaveBeenCalled();
+    expect(wrongCreate).not.toHaveBeenCalled();
+    expect(wrongVerify).not.toHaveBeenCalled();
   });
 });
 

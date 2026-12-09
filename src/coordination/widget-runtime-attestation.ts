@@ -14,34 +14,48 @@ export function getProtectedDashboardWidgetLedger(): DashboardWidgetReceipts | u
 
 type Awaitable<T> = T | PromiseLike<T>;
 export type GuardedWidgetCreate<T> = {
-  client: Pick<Client, "users">;
+  client: Client;
   ledger: DashboardWidgetReceipts | undefined;
   intent: T;
-  create: (intent: Readonly<T>) => Awaitable<unknown>;
-  verify: (providerId: string, intent: Readonly<T>) => Awaitable<boolean>;
+  // Supply the same authenticated Client explicitly to both provider callbacks.
+  // A callback must use this client; never capture a separate Notion account.
+  create: (client: Client, intent: Readonly<T>) => Awaitable<unknown>;
+  verify: (client: Client, providerId: string, intent: Readonly<T>) => Awaitable<boolean>;
   timeoutMs?: number;
 };
 
-// Both Dashboard mutation entrypoints MUST use this one admission boundary.
-// users.me executes on the same authenticated client instance that will
-// perform CREATE. The adapter must separately prove CREATE retry suppression.
+// Trusted internal operations only. This is NOT a hard capability sandbox:
+// callback closures can reference a different SDK client, regardless of their
+// argument types. Only reviewed entrypoints in views.ts may supply callbacks;
+// those entrypoints must use the injected client for every provider call.
+// Guard-owned operations are required before extending this as a public API.
+// The production ledger remains unavailable pending independent attestation.
 export async function guardedDashboardWidgetCreate<T>(
   options: GuardedWidgetCreate<T>
 ): Promise<WidgetCreateResult> {
-  if (!options.ledger) return { kind: "hold", reason: "ledger_unavailable" };
+  // Capture dependencies and CLONE the compiled intent before any await.
+  // A caller mutating its options or original intent during users.me must not
+  // change the authenticated client, callbacks or admitted operation.
+  const { client, ledger, intent, create, verify, timeoutMs } = options;
+  if (!ledger) return { kind: "hold", reason: "ledger_unavailable" };
+  let intentSnapshot: T;
+  try { intentSnapshot = structuredClone(intent); }
+  catch { return { kind: "hold", reason: "invalid_input" }; }
   let authenticatedIdentity: unknown;
   try {
-    authenticatedIdentity = await options.client.users.me({});
+    authenticatedIdentity = await client.users.me({});
   } catch {
-    return { kind: "hold", reason: "invalid_input" };
+    // Safe and non-sensitive: a missing/outage/rejected identity is not a
+    // malformed caller input. Never attempt CREATE after this failure.
+    return { kind: "hold", reason: "identity_unavailable" };
   }
   return executeWidgetCreate({
-    ledger: options.ledger,
+    ledger,
     authenticatedIdentity,
-    intent: options.intent,
+    intent: intentSnapshot,
     owner: randomUUID(),
-    timeoutMs: options.timeoutMs ?? 20_000,
-    create: intent => withSingleAttemptNotionWrite(() => Promise.resolve(options.create(intent))),
-    verify: options.verify,
+    timeoutMs: timeoutMs ?? 20_000,
+    create: snapshot => withSingleAttemptNotionWrite(() => Promise.resolve(create(client, snapshot))),
+    verify: (providerId, snapshot) => verify(client, providerId, snapshot),
   });
 }

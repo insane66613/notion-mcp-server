@@ -7,7 +7,7 @@ import { fingerprintWidgetIntent, parseWidgetReceiptScope } from "./widget-ident
 // The provider adapter must disable all automatic CREATE retries.
 type Awaitable<T> = T | PromiseLike<T>;
 type Ambiguity = "create_threw" | "create_timeout" | "invalid_provider_id";
-type HoldReason = "invalid_input" | "ledger_unavailable" | "admission_refused" |
+type HoldReason = "invalid_input" | "identity_unavailable" | "ledger_unavailable" | "admission_refused" |
   "existing_receipt" | "fingerprint_conflict" | "call_not_allowed" |
   "provider_outcome_unknown" | "ambiguity_not_confirmed" |
   "ack_not_confirmed" | "verification_not_confirmed";
