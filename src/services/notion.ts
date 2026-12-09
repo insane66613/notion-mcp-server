@@ -1,4 +1,5 @@
 import { guardedFetch } from "../dispatch/protected-storm.js";
+import { assertAdmissionActive, awaitAdmission } from "../dispatch/admission-deadline.js";
 import { protectedRuntimeEnabled } from "../dispatch/protected-runtime.js";
 import { Client } from "../utils/notion-sdk-runtime.js";
 import nodeFetch from "node-fetch";
@@ -19,12 +20,17 @@ const singleAttemptWrite = new AsyncLocalStorage<boolean>();
 const nativeProofSignal = new AsyncLocalStorage<AbortSignal>();
 const pinnedNotionToken = new AsyncLocalStorage<string>();
 export async function withPinnedNotionCredential<T>(action: () => Promise<T>): Promise<T> {
-  const token = await authProvider.getToken();
+  const token = await awaitAdmission(authProvider.getToken());
+  assertAdmissionActive();
   if (!token) throw new Error("notion_credential_snapshot_missing");
   return pinnedNotionToken.run(token, action);
 }
 export async function currentPinnedNotionToken(): Promise<string> {
-  return pinnedNotionToken.getStore() ?? authProvider.getToken();
+  const pinned = pinnedNotionToken.getStore();
+  if (pinned) return pinned;
+  const token = await awaitAdmission(authProvider.getToken());
+  assertAdmissionActive();
+  return token;
 }
 export function withNativeProofSignal<T>(signal: AbortSignal, action: () => Promise<T>): Promise<T> {
   if (signal.aborted) return Promise.reject(signal.reason ?? new Error("native_proof_aborted"));

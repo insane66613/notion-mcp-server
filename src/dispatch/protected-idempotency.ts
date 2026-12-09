@@ -5,6 +5,8 @@ import { promises as fs, readFileSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { currentAdmission, assertAdmissionActive, awaitAdmission,
+    ADMISSION_HARD_CEILING_MS, ADMISSION_COMMIT_RESERVE_MS } from "./admission-deadline.js";
 
 const LEDGER_VERSION = 1;
 const DEFAULT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -12,8 +14,7 @@ const DEFAULT_MAX_ENTRIES = 2048;
 const MAX_TARGET_CLAIMS = 2048; // No silent eviction of unresolved source/target ownership.
 const LOCK_STALE_MS = 30_000;
 const LOCK_WAIT_MS = 10_000;
-const ADMISSION_MAX_LOCK_BUDGET_MS = 16_000;
-const ADMISSION_COMMIT_RESERVE_MS = 2_500;
+const ADMISSION_MAX_LOCK_BUDGET_MS = ADMISSION_HARD_CEILING_MS;
 const WRITE_RETRIES = 6;
 const RETRY_BASE_MS = 40;
 const ENFORCING_LAYER = "sanity-cloud-portal:notion-awkoy:dispatch-v1";
@@ -385,11 +386,7 @@ async function readJsonCandidate(path) {
 }
 
 function assertAdmissionDeadline(deadlineAt, reserveMs = 0) {
-    if (deadlineAt && Date.now() + reserveMs >= deadlineAt) {
-        throw Object.assign(new Error("Protected admission exceeded its bounded lock budget."), {
-            code: "idempotency_admission_deadline_exceeded",
-        });
-    }
+    assertAdmissionActive(deadlineAt, reserveMs);
 }
 
 async function atomicWriteJson(path, value, options = {}) {
@@ -442,23 +439,20 @@ function isProcessAlive(pid) {
     }
 }
 
-async function acquireFileLock(path) {
+async function acquireFileLock(path, admissionDeadlineAt = 0) {
     const lockPath = `${path}.lock`;
     await fs.mkdir(dirname(path), { recursive: true });
-    const deadline = Date.now() + LOCK_WAIT_MS;
+    assertAdmissionDeadline(admissionDeadlineAt);
+    const deadline = Math.min(Date.now() + LOCK_WAIT_MS, admissionDeadlineAt || Infinity);
     while (Date.now() < deadline) {
-        try {
-            const handle = await fs.open(lockPath, "wx");
-            await handle.writeFile(JSON.stringify({ pid: process.pid, created_at: nowIso() }), "utf8");
-            return async () => {
-                try { await handle.close(); } catch {}
-                try { await fs.unlink(lockPath); } catch {}
-            };
-        }
+        assertAdmissionDeadline(admissionDeadlineAt);
+        let handle;
+        try { handle = await fs.open(lockPath, "wx"); }
         catch (error) {
             if (error?.code !== "EEXIST") throw error;
             try {
                 const [stat, rawLock] = await Promise.all([fs.stat(lockPath), fs.readFile(lockPath, "utf8")]);
+                assertAdmissionDeadline(admissionDeadlineAt);
                 let ownerPid = null;
                 try { ownerPid = JSON.parse(rawLock)?.pid ?? null; } catch {}
                 const stale = Date.now() - stat.mtimeMs > LOCK_STALE_MS;
@@ -468,13 +462,31 @@ async function acquireFileLock(path) {
                     await fs.unlink(lockPath);
                     continue;
                 }
-            }
-            catch (statError) {
+            } catch (statError) {
                 if (statError?.code !== "ENOENT") throw statError;
             }
-            await sleep(RETRY_BASE_MS);
+            await awaitAdmission(sleep(Math.min(RETRY_BASE_MS, Math.max(1, deadline - Date.now()))));
+            continue;
+        }
+        // A late OS open may have created a lock after the caller timed out.
+        // Fence that owner before mutating its ledger, then close/unlink only
+        // this newly created lock. Never touch a known live owner's lock.
+        try {
+            assertAdmissionDeadline(admissionDeadlineAt);
+            await handle.writeFile(JSON.stringify({ pid: process.pid, created_at: nowIso() }), "utf8");
+            assertAdmissionDeadline(admissionDeadlineAt);
+            return async () => {
+                try { await handle.close(); } catch {}
+                try { await fs.unlink(lockPath); } catch {}
+            };
+        } catch (error) {
+            try { await handle.close(); } finally {
+                try { await fs.unlink(lockPath); } catch {}
+            }
+            throw error;
         }
     }
+    assertAdmissionDeadline(admissionDeadlineAt);
     throw Object.assign(new Error("Timed out waiting for the idempotency ledger lock."), {
         code: "idempotency_lock_timeout",
     });
@@ -553,8 +565,11 @@ function pruneLedger(ledger) {
 
 async function withLedgerMutation(mutator, admissionDeadlineAt = 0) {
     const run = mutationQueue.then(async () => {
+        // A previously timed-out waiter may remain queued in the process.
+        // It must never acquire a lock or write after its caller has expired.
+        assertAdmissionDeadline(admissionDeadlineAt);
         const path = statePath();
-        const release = await acquireFileLock(path);
+        const release = await acquireFileLock(path, admissionDeadlineAt);
         try {
             assertAdmissionDeadline(admissionDeadlineAt, ADMISSION_COMMIT_RESERVE_MS);
             const ledger = await loadLedgerUnlocked(path, !admissionDeadlineAt);
@@ -573,7 +588,7 @@ async function withLedgerMutation(mutator, admissionDeadlineAt = 0) {
         }
     });
     mutationQueue = run.catch(() => undefined);
-    return run;
+    return admissionDeadlineAt ? awaitAdmission(run) : run;
 }
 
 const SENSITIVE_KEY = /(token|secret|authorization|cookie|password|credential|signed|content|markdown|rich_text|plain_text|caption|title|name|url|href)/i;
@@ -699,13 +714,15 @@ function appendAttempt(entry, decision, replayOf = null) {
 export async function beginIdempotentRequest(operation, payload, rawKey) {
     const configured = positiveInteger(process.env.NOTION_MCP_ADMISSION_LOCK_BUDGET_MS,
         ADMISSION_MAX_LOCK_BUDGET_MS);
-    const admissionDeadlineAt = Date.now() + Math.min(ADMISSION_MAX_LOCK_BUDGET_MS, configured);
+    const admissionDeadlineAt = currentAdmission()?.deadlineAt ??
+        Date.now() + Math.min(ADMISSION_MAX_LOCK_BUDGET_MS, configured);
     // Read the invoking request's pinned credential OUTSIDE the global ledger
     // lock. Only its keyed HMAC enters durable storage, never the bearer.
     let credentialToken = null;
     if (operation === "ensure_dashboard_widget") {
         const { currentPinnedNotionToken } = await import("../services/notion.js");
-        credentialToken = await currentPinnedNotionToken();
+        credentialToken = await awaitAdmission(currentPinnedNotionToken());
+        assertAdmissionDeadline(admissionDeadlineAt);
         if (typeof credentialToken !== "string" || !credentialToken) {
             throw Object.assign(new Error("Protected Dashboard account identity is unavailable."), {
                 code: "credential_scope_unavailable",

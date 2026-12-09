@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { withBoundedAdmission } from "../src/dispatch/admission-deadline.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -286,3 +287,72 @@ it("refuses downstream mutation after credential context is altered", async () =
     code: "idempotency_account_scope_mismatch",
   });
 });
+
+it("fences an expired queued admission before any late ledger write", async () => {
+  let finishRead: (value: unknown) => void = () => {};
+  native.retrieve.mockImplementationOnce(() => new Promise((resolve) => {
+    finishRead = resolve;
+  })).mockImplementation(async () => nativeView());
+  const firstPromise = beginIdempotentRequest("ensure_dashboard_widget",
+    payload(), "first-queue-holder-key");
+  await vi.waitFor(() => expect(native.retrieve).toHaveBeenCalledTimes(1));
+  vi.stubEnv("NOTION_MCP_ADMISSION_LOCK_BUDGET_MS", "2850");
+  const secondPromise = withBoundedAdmission(() =>
+    beginIdempotentRequest("ensure_dashboard_widget", payload(), "expired-queued-key"));
+  await expect(secondPromise).rejects.toMatchObject({
+    code: "idempotency_admission_deadline_exceeded",
+  });
+  finishRead(nativeView());
+  const first = await firstPromise;
+  expect(first.action).toBe("execute");
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  const ledger = JSON.parse(await readFile(path, "utf8"));
+  expect(Object.keys(ledger.entries)).toHaveLength(3);
+  expect(ledger.entries[first.context.key_hash]).toBeDefined();
+  expect(Object.keys(ledger.target_claims)).toHaveLength(1);
+}, 9_000);
+
+it("honors an incumbent live file lock within the absolute deadline", async () => {
+  const lockFile = path + ".lock";
+  const original = await readFile(path, "utf8");
+  await writeFile(lockFile, JSON.stringify({ pid: process.pid, created_at: new Date().toISOString() }));
+  try {
+    vi.stubEnv("NOTION_MCP_ADMISSION_LOCK_BUDGET_MS", "2800");
+    const started = Date.now();
+    await expect(withBoundedAdmission(() =>
+      beginIdempotentRequest("ensure_dashboard_widget", payload(), "contended-lock-key")
+    )).rejects.toMatchObject({ code: "idempotency_admission_deadline_exceeded" });
+    expect(Date.now() - started).toBeLessThan(3300);
+    expect(await readFile(path, "utf8")).toBe(original);
+    expect(native.retrieve).not.toHaveBeenCalled();
+  } finally {
+    await unlink(lockFile);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(await readFile(path, "utf8")).toBe(original);
+}, 7_000);
+
+it("expired admission leaves canonical unchanged after delayed ledger disk read", async () => {
+  const original = await readFile(path, "utf8");
+  const fs = (await import("node:fs")).promises;
+  const read = fs.readFile.bind(fs);
+  const spy = vi.spyOn(fs, "readFile").mockImplementation((async (...args: unknown[]) => {
+    if (String(args[0]) === path) {
+      await new Promise((resolve) => setTimeout(resolve, 3250));
+    }
+    return (read as (...xs: unknown[]) => Promise<unknown>)(...args);
+  }) as typeof fs.readFile);
+  vi.stubEnv("NOTION_MCP_ADMISSION_LOCK_BUDGET_MS", "2800");
+  try {
+    await expect(withBoundedAdmission(() =>
+      beginIdempotentRequest("ensure_dashboard_widget", payload(), "slow-ledger-read-key")
+    )).rejects.toMatchObject({
+      code: "idempotency_admission_deadline_exceeded",
+    });
+  } finally {
+    spy.mockRestore();
+  }
+  await new Promise((resolve) => setTimeout(resolve, 650));
+  expect(await readFile(path, "utf8")).toBe(original);
+  expect(native.retrieve).not.toHaveBeenCalled();
+}, 8_000);

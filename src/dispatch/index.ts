@@ -16,6 +16,7 @@ import {
 } from "./protected-idempotency.js";
 import { admissionError, requestBudgetExhausted, requestBudgetForecast, withCompensationBudget, withItem, withRequest } from "./protected-storm.js";
 import { protectedRuntimeEnabled } from "./protected-runtime.js";
+import { withBoundedAdmission, completeAdmissionWindow } from "./admission-deadline.js";
 import { mapWithConcurrency } from "./concurrency.js";
 import { withCallContext } from "../services/call-context.js";
 import { withPinnedNotionCredential } from "../services/notion.js";
@@ -331,7 +332,7 @@ async function runBatch(
   }
   if (protectedRuntimeEnabled() && payload.idempotency_key !== undefined) {
     return def.name === "ensure_dashboard_widget"
-      ? withPinnedNotionCredential(() => runProtectedBatch(def, payload, atomic))
+      ? withBoundedAdmission(() => withPinnedNotionCredential(() => runProtectedBatch(def, payload, atomic)))
       : runProtectedBatch(def, payload, atomic);
   }
 
@@ -418,6 +419,7 @@ async function runProtectedBatch(
   let partialBatch: BatchResult | undefined;
   try {
     const admission = await beginIdempotentRequest(def.name, payload, key);
+    completeAdmissionWindow();
     if (admission.action === "deduplicated") {
       return attachIdempotencyReceipt(admission.stored_result, admission.receipt);
     }
