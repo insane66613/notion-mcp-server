@@ -142,10 +142,14 @@ effective process SID hashes to the approved, immutable source-pinned SID
 digest (not the running process's arbitrary self-selected SID), and checks
 that the data directory is on a fixed local NTFS drive; the data directory
 and database ACLs permit only that verified service SID and SYSTEM; the
-separate operator-owned approval directory and file deny the service SID
-all write, delete, ownership and ACL-change rights; the
-directory DACL is protected; and database/configuration paths are not reparse
-points. Database file identity and SQLite schema are rechecked by the receipt
+separate operator-owned approval directory and file deny the service
+token all write, delete, ownership and ACL-change rights. Denial is verified
+using native Win32 `CreateFileW` OPEN_EXISTING access checks for mutating
+permissions (no file modification), not only textual ACL entries.
+An enabled Administrators token is rejected even with a read-only direct-user
+ACE. The fixed `C:\ProgramData` parent is also checked for ownership and
+effective delete-child/replace authority; the directory DACL is protected;
+and database/configuration paths are not reparse points. Database file identity and SQLite schema are rechecked by the receipt
 protocol on every transaction. An approval change requires a controlled
 process drain; it must never silently switch live SQLite connections.
 No secrets or provider credentials are stored in the approval file.

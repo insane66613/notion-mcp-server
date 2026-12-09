@@ -148,6 +148,60 @@ CheckObject $dir $true $true
 CheckObject $db $false $false
 CheckOperatorObject $operatorDir $true
 CheckOperatorObject $approval $false
+
+# Effective Windows-token access check. Textual ACE inspection is insufficient
+# when a service user belongs to a privileged group. An enabled administrator
+# token MUST fail even if the direct user-SID ACE is ReadAndExecute.
+$principal=[Security.Principal.WindowsPrincipal]::new($me)
+if($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+  throw 'elevated administrator service is not authorized'
+}
+# Probe rights using CreateFileW OPEN_EXISTING and immediately close handles.
+# No file is created, truncated, renamed or written by these probes.
+# AccessDenied (5) is required: share/IO errors are not treated as proof.
+$probeType=@'
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class NotionWidgetAccessProbe {
+  [DllImport("kernel32.dll", EntryPoint="CreateFileW", CharSet=CharSet.Unicode, SetLastError=true)]
+  public static extern SafeFileHandle Open(string path,uint access,uint share,IntPtr security,uint disposition,uint flags,IntPtr template);
+}
+'@
+Add-Type -TypeDefinition $probeType -ErrorAction Stop
+function RequireDenied([string]$object,[uint32]$access,[bool]$directory) {
+  $flags=if($directory){[uint32]0x02000000}else{[uint32]0x00000080}
+  $h=[NotionWidgetAccessProbe]::Open($object,$access,7,[IntPtr]::Zero,3,$flags,[IntPtr]::Zero)
+  $error=[Runtime.InteropServices.Marshal]::GetLastWin32Error()
+  $allowed=(-not $h.IsInvalid)
+  $h.Dispose()
+  if($allowed -or $error -ne 5) { throw 'service effective access not denied' }
+}
+$danger=@(
+  [uint32]0x00040000, # WRITE_DAC
+  [uint32]0x00080000, # WRITE_OWNER
+  [uint32]0x00010000, # DELETE
+  [uint32]0x40000000  # GENERIC_WRITE
+)
+foreach($p in @($operatorDir,$approval)) {
+  $isDir=($p -eq $operatorDir)
+  foreach($right in $danger){RequireDenied $p $right $isDir}
+  if($isDir){RequireDenied $p ([uint32]0x00000040) $true} # DELETE_CHILD
+}
+# A caller must not be able to delete/replace the protected child through
+# a privileged parent directory. The fixed ProgramData root is not a symlink.
+$parent='C:\ProgramData'
+$parentObject=Get-Item -LiteralPath $parent -Force
+if(($parentObject.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
+   ([IO.Path]::GetFullPath($parentObject.FullName) -ine $parent)) {
+  throw 'untrusted operator parent'
+}
+$parentAcl=Get-Acl -LiteralPath $parent
+$parentOwner=([Security.Principal.NTAccount]::new($parentAcl.Owner)).Translate([Security.Principal.SecurityIdentifier]).Value
+if($parentOwner -ne 'S-1-5-18') { throw 'unexpected ProgramData parent owner' }
+foreach($right in @([uint32]0x00040000,[uint32]0x00080000,[uint32]0x00010000,[uint32]0x00000040)) {
+  RequireDenied $parent $right $true
+}
 $drive=[IO.Path]::GetPathRoot($dir).TrimEnd('\')
 $volume=Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$drive'"
 if($volume.DriveType -ne 3 -or $volume.FileSystem -ne 'NTFS') { throw 'not fixed NTFS' }
