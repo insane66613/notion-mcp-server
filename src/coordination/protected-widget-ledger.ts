@@ -10,6 +10,9 @@ import { DashboardWidgetReceipts } from "./dashboard-widget-receipts.js";
 // or migrate any production SQLite file. A profile label, arbitrary path, or
 // env boolean alone never authorizes a Dashboard CREATE.
 const DIR_PARTS = ["AppData", "Local", "SanityCloud", "NotionAwkoy", "widget-receipts-v2"];
+// This location is provisioned separately by an elevated operator. A runtime
+// service SID has READ access only, never CREATE/WRITE/DELETE/WRITE_DAC.
+const OPERATOR_APPROVAL_DIR = "C:\\ProgramData\\SC-NotionAwkoy-WidgetApprovals-v2";
 const APPROVAL_NAME = "dashboard-widget-approval.json";
 const DATABASE_NAME = "dashboard-widget-receipts.sqlite";
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -75,7 +78,9 @@ export function parseApprovedWidgetPolicy(raw: Buffer): Approval | undefined {
 // templates or requests are ever interpolated into PowerShell source.
 const WINDOWS_ATTEST = String.raw`$ErrorActionPreference='Stop'
 $dir=$env:SC_WIDGET_DIR; $approval=$env:SC_WIDGET_APPROVAL; $db=$env:SC_WIDGET_DB
-if(-not (Test-Path -LiteralPath $dir -PathType Container)) { exit 11 }
+$operatorDir=$env:SC_OPERATOR_DIR
+if(-not (Test-Path -LiteralPath $dir -PathType Container) -or
+    -not (Test-Path -LiteralPath $operatorDir -PathType Container)) { exit 11 }
 $me=[Security.Principal.WindowsIdentity]::GetCurrent()
 $mine=$me.User.Value
 $allowed=@($mine,'S-1-5-18')
@@ -100,9 +105,49 @@ function CheckObject([string]$p,[bool]$isDir,[bool]$mustProtect) {
   }
   if($mine -notin $sids -or 'S-1-5-18' -notin $sids) { throw 'missing trusted principal' }
 }
+function CheckOperatorObject([string]$p,[bool]$isDir) {
+  $obj=Get-Item -LiteralPath $p -Force
+  if($isDir -and -not $obj.PSIsContainer) { throw 'wrong operator directory type' }
+  if(-not $isDir -and $obj.PSIsContainer) { throw 'wrong operator file type' }
+  if(($obj.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'operator reparse point' }
+  if([IO.Path]::GetFullPath($obj.FullName) -ine [IO.Path]::GetFullPath($p)) { throw 'operator alias' }
+  $acl=Get-Acl -LiteralPath $p
+  if(-not $acl.AreAccessRulesProtected) { throw 'operator DACL not protected' }
+  $admin='S-1-5-32-544'; $system='S-1-5-18'
+  $owner=([Security.Principal.NTAccount]::new($acl.Owner)).Translate([Security.Principal.SecurityIdentifier]).Value
+  if($owner -notin @($admin,$system)) { throw 'operator owner must not be service' }
+  $aces=@($acl.Access)
+  if($aces.Count -ne 3) { throw 'operator DACL unexpected number of grants' }
+  $sids=@()
+  foreach($ace in $aces) {
+    $sid=([Security.Principal.NTAccount]::new($ace.IdentityReference.Value)).Translate([Security.Principal.SecurityIdentifier]).Value
+    if($sid -notin @($admin,$system,$mine) -or $ace.AccessControlType -ne 'Allow') { throw 'operator untrusted ACE' }
+    if($sid -eq $mine) {
+      # Use individual mutating bits. The aggregate Modify flag also
+      # contains READ bits and would falsely reject ReadAndExecute.
+      $forbidden=[Security.AccessControl.FileSystemRights]::WriteData -bor
+        [Security.AccessControl.FileSystemRights]::AppendData -bor
+        [Security.AccessControl.FileSystemRights]::WriteExtendedAttributes -bor
+        [Security.AccessControl.FileSystemRights]::WriteAttributes -bor
+        [Security.AccessControl.FileSystemRights]::Delete -bor
+        [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor
+        [Security.AccessControl.FileSystemRights]::ChangePermissions -bor
+        [Security.AccessControl.FileSystemRights]::TakeOwnership
+      if(($ace.FileSystemRights -band $forbidden) -ne 0) { throw 'service can modify approval' }
+      if(($ace.FileSystemRights -band [Security.AccessControl.FileSystemRights]::ReadAndExecute) -ne
+          [Security.AccessControl.FileSystemRights]::ReadAndExecute) { throw 'service cannot read approval' }
+    } else {
+      if(($ace.FileSystemRights -band [Security.AccessControl.FileSystemRights]::FullControl) -ne
+          [Security.AccessControl.FileSystemRights]::FullControl) { throw 'operator lacks full control' }
+    }
+    $sids+= $sid
+  }
+  if((@($sids |Sort-Object -Unique)).Count -ne 3) { throw 'missing or duplicate operator grants' }
+}
 CheckObject $dir $true $true
-CheckObject $approval $false $false
 CheckObject $db $false $false
+CheckOperatorObject $operatorDir $true
+CheckOperatorObject $approval $false
 $drive=[IO.Path]::GetPathRoot($dir).TrimEnd('\')
 $volume=Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$drive'"
 if($volume.DriveType -ne 3 -or $volume.FileSystem -ne 'NTFS') { throw 'not fixed NTFS' }
@@ -122,6 +167,7 @@ function nativeAttestation(directory: string, approval: string, database: string
         USERPROFILE: os.homedir(),
         SC_WIDGET_DIR: directory,
         SC_WIDGET_APPROVAL: approval,
+        SC_OPERATOR_DIR: path.dirname(approval),
         SC_WIDGET_DB: database,
       },
     });
@@ -138,6 +184,9 @@ function nativeAttestation(directory: string, approval: string, database: string
 type Cached = { approvalDigest: string; ledger: DashboardWidgetReceipts };
 let cached: Cached | undefined;
 
+// The approval's authority comes from an operator-owned, service READ-ONLY
+// Windows DACL, not from its self-declared module hashes. A service-owned
+// approval under AppData is never recognized.
 // The allowed Dashboard ID is checked before any provider authentication or
 // transmission. The ledger's verifyScope pins the raw users.me bot identity,
 // which is obtained from the SAME Client that executes CREATE and readback.
@@ -146,7 +195,7 @@ export function getApprovedDashboardWidgetLedger(dashboardViewId: string): Dashb
       !UUID.test(dashboardViewId)) return undefined;
   const directory = path.join(os.homedir(), ...DIR_PARTS);
   const file = path.join(directory, DATABASE_NAME);
-  const manifest = path.join(directory, APPROVAL_NAME);
+  const manifest = path.join(OPERATOR_APPROVAL_DIR, APPROVAL_NAME);
   if (!protectedFile(file) || !protectedFile(manifest)) return undefined;
   let raw: Buffer;
   try { raw = readFileSync(manifest); }

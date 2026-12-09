@@ -114,6 +114,19 @@ flag/path, generated receipt, or a test's path verifier.
   provider ID is read-only unless the controller independently proves the
   previous owner is gone and grants the separate recovery operation.
 
+The protected adapter is **deny-by-default** and does not initialize, migrate,
+truncate, or adopt a database. An arbitrary environment variable, account
+label or database path does not enable Dashboard CREATE. Operator-controlled
+activation requires a pre-existing SQLite **schema v2** database under the
+protected service-owned data directory
+`%USERPROFILE%\AppData\Local\SanityCloud\NotionAwkoy\widget-receipts-v2`,
+AND a separately operator-provisioned
+`C:\ProgramData\SC-NotionAwkoy-WidgetApprovals-v2\dashboard-widget-approval.json`.
+The operator directory and approval file must be owned by SYSTEM or
+Administrators, have a protected DACL, and grant the verified service SID
+**ReadAndExecute only**, with no modify/delete/ACL-edit/ownership rights.
+The service-owned data directory is **not** an acceptable approval root.
+
 The approval specifies schema version 2, a unique approval ID, an exact
 Notion workspace ID and bot root user ID verified using `users.me`, an
 allowlist of at most eight exact Dashboard view IDs, a SHA-256 digest of
@@ -127,8 +140,10 @@ fail closed. A synthetic fixture must not be reused as production approval.
 On every new guarded request, native Windows attestation proves the
 effective process SID hashes to the approved, immutable source-pinned SID
 digest (not the running process's arbitrary self-selected SID), and checks
-that the directory is on a fixed local NTFS drive; the directory and file
-owners and ACLs permit only that verified service SID and SYSTEM; the
+that the data directory is on a fixed local NTFS drive; the data directory
+and database ACLs permit only that verified service SID and SYSTEM; the
+separate operator-owned approval directory and file deny the service SID
+all write, delete, ownership and ACL-change rights; the
 directory DACL is protected; and database/configuration paths are not reparse
 points. Database file identity and SQLite schema are rechecked by the receipt
 protocol on every transaction. An approval change requires a controlled
@@ -176,3 +191,20 @@ module hashes, account/workspace readback, exclusive writer ownership,
 historical unknown-outcome reconciliation, rollback and one native QA widget
 create plus same-key dedup and authoritative view readback. A successful
 source merge or test run does not authorize a Portal restart or provider write.
+
+**Mandatory separate release gates:** an authorized launcher pins the exact
+immutable code/approval/database file identities and checks recovery history;
+the service's effective token and selected profile match the approved bot;
+the legacy JSON ledger and all unknown outcomes are reconciled without
+blind replay; only one approved writer family may issue CREATE for an
+allowlisted Dashboard; the Notion API accepts a real test widget and native
+readback confirms its parent/layout/settings; transport-level lost responses
+produce no second provider CREATE; and rollback preserves the ledger and
+provider-created widget. Verify native Windows ACCESS DENIED when the
+non-elevated service attempts to overwrite, rename, replace, delete, or
+repermission the operator approval; source-code hashes must be pinned in
+that separate read-only approval before launch. This adapter alone is
+**not** permission to deploy,
+restart, initialize a live ledger, or issue provider CREATE. It cannot prevent
+an uncooperative external Notion writer or a hostile process running as the
+same approved Windows account.
