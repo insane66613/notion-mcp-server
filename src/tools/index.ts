@@ -240,14 +240,50 @@ const ConnectorAttachment = z.strictObject({
   file_name: z.string().optional(),
 });
 
-export function trustedConnectorAttachmentUrl(value: string): boolean {
+// The published OpenAI file-download example uses an HTTPS file-ID path and
+// expiring Azure SAS read-only parameters. This is *structural* admission, not
+// cryptographic SAS validation: the issuing file service validates sig on fetch.
+// Unsupported future native URL forms must HOLD, not fall back to host-only trust.
+// Source: https://developers.openai.com/api/docs/actions/sending-files
+const SAS_FIELDS = new Set(["se", "sp", "sv", "sr", "sig", "rscc", "rscd", "rsce", "rscl", "rsct", "st"]);
+const FILE_ID = /^file[-_][A-Za-z0-9]{10,80}$/;
+const SAS_DATE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
+
+export function trustedConnectorAttachmentUrl(value: string, fileId: string): boolean {
+  // Check the raw spelling before URL normalization: no encoded host, userinfo,
+  // explicit port, subdomain, dot segment, fragment or arbitrary native path.
+  if (typeof value !== "string" || typeof fileId !== "string" ||
+      value.length > 4096 || !FILE_ID.test(fileId) ||
+      !/^https:\/\/files\.oaiusercontent\.com\/file-[A-Za-z0-9]{10,80}\?/.test(value)) return false;
   try {
     const url = new URL(value);
-    const host = url.hostname.toLowerCase();
-    return url.protocol === "https:" && !url.username && !url.password && !url.port &&
-      (host === "oaiusercontent.com" || host.endsWith(".oaiusercontent.com") ||
-       host === "chatgpt.com" || host.endsWith(".chatgpt.com") ||
-       /^oaisdmntpr[a-z0-9]{2,14}\.blob\.core\.windows\.net$/.test(host));
+    if (url.origin !== "https://files.oaiusercontent.com" || url.username ||
+        url.password || url.port || url.hash ||
+        url.pathname !== "/" + fileId.replace(/^file_/, "file-")) return false;
+    const params = url.searchParams;
+    const keys = Array.from(params.keys());
+    if (keys.length < 5 || keys.some((key) =>
+      !SAS_FIELDS.has(key) || params.getAll(key).length !== 1)) return false;
+    const sig = params.get("sig");
+    const expiry = params.get("se");
+    const version = params.get("sv");
+    if (params.get("sp") !== "r" || params.get("sr") !== "b" ||
+        !sig || !expiry || !version ||
+        !/^\d{4}-\d{2}-\d{2}$/.test(version) ||
+        !SAS_DATE.test(expiry)) return false;
+    // SAS signatures are base64 SHA-256 HMACs (32 bytes); percent-escaped
+    // plus/slash are decoded by URLSearchParams. Reject a fake/short token.
+    if (!/^[A-Za-z0-9+/]{43}=$/.test(sig) ||
+        Buffer.from(sig, "base64").length !== 32) return false;
+    const until = Date.parse(expiry);
+    const now = Date.now();
+    if (!Number.isFinite(until) || until <= now + 30_000 ||
+        until > now + 24 * 60 * 60_000) return false;
+    const start = params.get("st");
+    if (start !== null && (!SAS_DATE.test(start) ||
+        !Number.isFinite(Date.parse(start)) ||
+        Date.parse(start) > now + 30_000 || Date.parse(start) >= until)) return false;
+    return true;
   } catch {
     return false;
   }
@@ -314,7 +350,7 @@ function registerConnectorFileTool(server: McpServer): void {
     _meta: { "openai/fileParams": ["file"] },
     annotations: { title: "Upload File to Notion", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   }, async ({ file, mode, page_id, filename, content_type, caption, position, after }, ctx) => {
-    if (!trustedConnectorAttachmentUrl(file.download_url)) {
+    if (!trustedConnectorAttachmentUrl(file.download_url, file.file_id)) {
       return connectorEnvelope(errorContent({ ok: false, error: {
         code: "invalid_chatgpt_file_url", message: "Select a new attachment directly from ChatGPT.",
       } }));
