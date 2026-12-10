@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { CompositeMutationReceipts, type LedgerOptions } from "../src/coordination/dashboard-widget-receipts.js";
 import { compositeDigest, executeComposite, type CompositePhase } from "../src/protected-mutation-service/composite-executor.js";
 import { compositeRequestFingerprint, createCompositeVisualHandler } from "../src/protected-mutation-service/composite-visual.js";
-import { createGatewayFrameHandler } from "../src/protected-mutation-service/gateway-wire.js";
+import { createGatewayFrameHandler } from "./fixtures/pr39-legacy-gateway-wire.js";
 import { createProtectedMutationClient } from "../src/coordination/protected-mutation-client.js";
 import type { createMutationHandler } from "../src/protected-mutation-service/service.js";
 const uid=()=>randomUUID().replace(/-/g,"");

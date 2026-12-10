@@ -10,7 +10,10 @@ import { CallerKeyBindings, DashboardWidgetReceipts, CompositeMutationReceipts, 
 import { fingerprintWidgetIntent } from "../src/coordination/widget-identity.js";
 import { createMutationHandler } from "../src/protected-mutation-service/service.js";
 import { createCompositeVisualHandler, compositeRequestFingerprint } from "../src/protected-mutation-service/composite-visual.js";
-import { createGatewayFrameHandler, createUnifiedGatewayFrameHandler } from "../src/protected-mutation-service/gateway-wire.js";
+import { createGatewayFrameHandler } from "./fixtures/pr39-legacy-gateway-wire.js";
+import { createUnifiedGatewayFrameHandler, isUnifiedGatewayFrameHandler } from "../src/protected-mutation-service/gateway-wire.js";
+import { runTrustedStdioWorker } from "../src/protected-mutation-service/trusted-stdio.js";
+import { Readable, PassThrough } from "node:stream";
 import { createProtectedMutationClient } from "../src/coordination/protected-mutation-client.js";
 import { executeComposite, compositeDigest } from "../src/protected-mutation-service/composite-executor.js";
 const uid=()=>randomUUID().replace(/-/g,"");
@@ -33,7 +36,7 @@ function setup(state="completed",phaseStatus="response_verified",claim=false){
   const proof:FrozenLegacyFence={databasePath:legacyPath,sha256:createHash("sha256").update(raw).digest("hex"),count:1,verifyLocalPath:options("legacy.json").verifyLocalPath,verifyComplete:()=>true};
   const openChildren=(mode:LedgerOptions["mode"])=>{const w=DashboardWidgetReceipts.open(options("widget.sqlite",mode)),k=CallerKeyBindings.open(options("key.sqlite",mode)),c=CompositeMutationReceipts.open(options("composite.sqlite",mode));if(w.kind!=="opened"||k.kind!=="opened"||c.kind!=="opened")throw Error("child open");handles.push(w.ledger,k.store,c.store);return {widgets:w.ledger,keys:k.store,composites:c.store,legacy:proof};};
   const stores=openChildren("initialize");
-  const openGate=(mode:LedgerOptions["mode"],children=stores)=>{const r=UnifiedMutationAdmission.open(options("gate.sqlite",mode),children);if(r.kind!=="opened")throw Error("gate open");handles.push(r.admission);return r.admission;};
+  const openGate=(mode:LedgerOptions["mode"],children=stores,host?:Parameters<typeof UnifiedMutationAdmission.open>[2])=>{const r=UnifiedMutationAdmission.open(options("gate.sqlite",mode),children,host);if(r.kind!=="opened")throw Error("gate open");handles.push(r.admission);return r.admission;};
   const gate=openGate("initialize");
   const widgetHandler=(admission:UnifiedMutationAdmission|undefined,create=vi.fn(async()=>providerId),verify=vi.fn(async()=>true))=>createMutationHandler({policy:{gatewaySid:peer.sid,workspaceId,principalId,dashboardId:dashboard,dataSourceId:source,approvedIntentFingerprints:[fp.fingerprint.sha256,fp2.fingerprint.sha256]},provider:{identity:async()=>identity,createWidget:create,verifyWidget:verify},ledger:stores.widgets,callerKeys:stores.keys,unifiedAdmission:admission,timeoutMs:1000});
   const compositeHandler=(admission:UnifiedMutationAdmission|undefined)=>createCompositeVisualHandler({policy:{gatewaySid:peer.sid,workspaceId,principalId,pageId:page,allowTrustedHtml:true,approvedRequestFingerprints:[visualFp],approvedPrimitives:["upload_file","append_blocks","update_block"]},store:stores.composites,credential:"fixture-not-live",unifiedAdmission:admission,timeoutMs:1000});
@@ -78,4 +81,79 @@ it("a composite with acknowledged but unverifiable embed fences every subsequent
     expect(await client("create_view",intent,"fresh-widget")).toMatchObject({ok:false,error:{send_state:"not_sent"}});
     expect(writes).toEqual(["create","send","append"]);expect(create).not.toHaveBeenCalled();expect(f.rows()).toEqual([{state:"ACTIVE",operation:"render_visual_component",effect_id:null}]);
   }finally{f.dispose();}
+});
+describe("durable execution owner and recovery fencing",()=>{
+  it("persists epoch and denies a stolen lease from a second process handle",()=>{
+    const f=setup();try{
+      const lease=f.gate.admit(scope,"owner","create_view",fp.fingerprint.sha256)!;expect(lease).toMatchObject({epoch:1});
+      const second=f.openGate("open",f.openChildren("open"));
+      expect(second.active(lease)).toBe(false);expect(second.settleWidget(lease,fp.key,fp.fingerprint,providerId)).toBe(false);
+      expect(f.gate.active(lease)).toBe(true);
+      const d=new DatabaseSync(f.options("gate.sqlite").databasePath,{readOnly:true});try{expect(d.prepare("SELECT owner,epoch,token,state FROM unified_jobs").get()).toMatchObject({owner:lease.owner,epoch:1,token:lease.token,state:"ACTIVE"});}finally{d.close();}
+    }finally{f.dispose();}
+  });
+  it("cannot rotate ownership on elapsed time or without an independent old-worker exclusion witness",()=>{
+    const f=setup();try{
+      const lease=f.gate.admit(scope,"owner","render_visual_component",visualFp)!;
+      const blocked=f.openGate("open",f.openChildren("open"));
+      expect(blocked.quarantineAbandoned(scope,lease.keyDigest,lease.token)).toBeUndefined();
+      const explicitDenial=f.openGate("open",f.openChildren("open"),{verifyOldExecutorExcluded:()=>false});
+      expect(explicitDenial.quarantineAbandoned(scope,lease.keyDigest,lease.token)).toBeUndefined();
+      expect(f.gate.active(lease)).toBe(true);expect(f.rows()).toEqual([{state:"ACTIVE",operation:"render_visual_component",effect_id:null}]);
+    }finally{f.dispose();}
+  });
+  it("rotates the durable owner, epoch and token into a non-sending quarantine after verified exclusion",()=>{
+    const f=setup();try{
+      const prior=f.gate.admit(scope,"owner","render_visual_component",visualFp)!;
+      const oldOwner=prior.owner;const proof=vi.fn((owner:string,epoch:number)=>owner===oldOwner&&epoch===1);
+      const replacement=f.openGate("open",f.openChildren("open"),{verifyOldExecutorExcluded:proof});
+      const next=replacement.quarantineAbandoned(scope,prior.keyDigest,prior.token)!;
+      expect(next).toMatchObject({epoch:2,keyDigest:prior.keyDigest,operation:"render_visual_component"});
+      expect(next.owner).not.toBe(prior.owner);expect(next.token).not.toBe(prior.token);
+      expect(proof).toHaveBeenCalledWith(prior.owner,1);
+      expect(f.gate.active(prior)).toBe(false);expect(replacement.active(prior)).toBe(false);expect(replacement.active(next)).toBe(false);
+      expect(replacement.settleComposite(prior,uid())).toBe(false);expect(replacement.settleQuarantined(next,{kind:"composite",receiptId:uid()})).toBe(false);
+      expect(f.gate.admit(scope,"new-key","create_view",fp.fingerprint.sha256)).toBeUndefined();
+      expect(f.rows()).toEqual([{state:"QUARANTINED",operation:"render_visual_component",effect_id:null}]);
+      expect(replacement.quarantineAbandoned(scope,prior.keyDigest,prior.token)).toBeUndefined();
+    }finally{f.dispose();}
+  });
+});
+describe("strict production transport authority",()=>{
+  it("rejects unissued handler objects and excludes source-only factory exports",async()=>{
+    const f=setup();try{
+      const legacy=createGatewayFrameHandler(f.widgetHandler(undefined));
+      const trusted=createUnifiedGatewayFrameHandler(f.widgetHandler(f.gate),f.compositeHandler(f.gate));
+      const module=await import("../src/protected-mutation-service/gateway-wire.js");
+      expect(Object.hasOwn(module,"createGatewayFrameHandler")).toBe(false);
+      expect(isUnifiedGatewayFrameHandler(legacy)).toBe(false);
+      expect(isUnifiedGatewayFrameHandler(Object.assign(async()=>({}),{unifiedAdmission:f.gate}))).toBe(false);
+      expect(isUnifiedGatewayFrameHandler(trusted)).toBe(true);
+      const forged=Object.assign(async()=>({}),{unifiedAdmission:f.gate});
+      expect(()=>createUnifiedGatewayFrameHandler(forged as any,f.compositeHandler(f.gate))).toThrow("unified authority required");
+      expect(()=>createUnifiedGatewayFrameHandler(f.widgetHandler(f.gate),forged as any)).toThrow("unified authority required");
+      await expect(runTrustedStdioWorker(Readable.from([]),new PassThrough(),legacy as unknown as typeof trusted)).rejects.toThrow("unified authority required");
+      await expect(runTrustedStdioWorker(Readable.from([]),new PassThrough(),trusted)).resolves.toBeUndefined();
+    }finally{f.dispose();}
+  });
+  it("settles a quarantined owner only after an independently VERIFIED exact child widget",()=>{
+    const f=setup();try{
+      const old=f.gate.admit(scope,"recover-widget","create_view",fp.fingerprint.sha256)!;
+      const admitted=f.stores.widgets.admit(scope,fp.key,fp.fingerprint,uid());
+      expect(admitted).toMatchObject({kind:"prepared"});
+      if(admitted.kind!=="prepared")throw Error("widget receipt not prepared");
+      expect(f.stores.widgets.markCallStarted(scope,fp.key,fp.fingerprint,admitted.lease)).toMatchObject({kind:"call_allowed"});
+      expect(f.stores.widgets.recordProviderSuccess(scope,fp.key,fp.fingerprint,admitted.lease,providerId)).toMatchObject({kind:"updated",receipt:{state:"PROVIDER_ACK"}});
+      expect(f.stores.widgets.markVerified(scope,fp.key,fp.fingerprint,admitted.lease)).toMatchObject({kind:"updated",receipt:{state:"VERIFIED"}});
+      const recovered=f.openGate("open",f.openChildren("open"),{verifyOldExecutorExcluded:()=>true});
+      const next=recovered.quarantineAbandoned(scope,old.keyDigest,old.token)!;
+      expect(next.epoch).toBe(2);
+      expect(f.gate.settleWidget(old,fp.key,fp.fingerprint,providerId)).toBe(false);
+      expect(recovered.settleQuarantined(next,{kind:"widget",key:fp.key,fingerprint:fp.fingerprint,providerId:uid()})).toBe(false);
+      expect(recovered.settleQuarantined(next,{kind:"widget",key:fp.key,fingerprint:fp.fingerprint,providerId})).toBe(true);
+      expect(recovered.settleQuarantined(next,{kind:"widget",key:fp.key,fingerprint:fp.fingerprint,providerId})).toBe(false);
+      expect(f.rows()).toEqual([{state:"VERIFIED",operation:"create_view",effect_id:providerId}]);
+      expect(f.gate.active(old)).toBe(false);
+    }finally{f.dispose();}
+  });
 });

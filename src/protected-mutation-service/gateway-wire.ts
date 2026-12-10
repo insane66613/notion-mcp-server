@@ -1,8 +1,8 @@
 import type { ProtectedMutationReply, ProtectedMutationOperation } from "../coordination/protected-mutation-client.js";
 import { canonicalId, MAX_MUTATION_FRAME_BYTES, canonicalGatewayWidgetIntent, canonicalTypedGatewayWidgetRequest, matchResolvedTypedIntent, MUTATION_OPERATION, TYPED_MUTATION_OPERATION } from "./protocol.js";
-import type { AuthenticatedPipePeer, createMutationHandler } from "./service.js";
+import { isIssuedMutationHandler, type AuthenticatedPipePeer, type createMutationHandler } from "./service.js";
 import { fingerprintWidgetIntent } from "../coordination/widget-identity.js";
-import type { createCompositeVisualHandler } from "./composite-visual.js";
+import { isIssuedCompositeHandler, type createCompositeVisualHandler } from "./composite-visual.js";
 import { UnifiedMutationAdmission } from "../coordination/dashboard-widget-receipts.js";
 
 const operations: readonly ProtectedMutationOperation[] = ["create_view", "ensure_dashboard_widget", "apply_dashboard_manifest", "reconcile_dashboard", "render_visual_component"];
@@ -11,7 +11,7 @@ const uuid = (id: string) => `${id.slice(0, 8)}-${id.slice(8, 12)}-${id.slice(12
 // Service-side frame adapter only. The native host must authenticate both
 // endpoints and pass peer metadata obtained from the actual Windows token.
 // This module never chooses a transport, creates a listener or reads secrets.
-export function createGatewayFrameHandler(handler: ReturnType<typeof createMutationHandler>, composite?: ReturnType<typeof createCompositeVisualHandler>) {
+function createGatewayFrameHandler(handler: ReturnType<typeof createMutationHandler>, composite?: ReturnType<typeof createCompositeVisualHandler>) {
   if(composite&&handler.unifiedAdmission!==composite.unifiedAdmission)throw Error("mixed unified admission authority");
   return async (peer: AuthenticatedPipePeer | undefined, frame: Uint8Array): Promise<ProtectedMutationReply | undefined> => {
     let raw: Record<string, unknown>;
@@ -64,9 +64,17 @@ export function createGatewayFrameHandler(handler: ReturnType<typeof createMutat
     } catch { return { ...envelope, state: "hold" }; }
   };
 }
+const unifiedFrameHandlers = new WeakSet<Function>();
 // Production bootstrap must use this constructor, not the source-only fixture
 // adapter above. A missing, mixed or unbound gate cannot produce a listener.
 export function createUnifiedGatewayFrameHandler(handler:ReturnType<typeof createMutationHandler>,composite:ReturnType<typeof createCompositeVisualHandler>){
-  if(!(handler.unifiedAdmission instanceof UnifiedMutationAdmission)||handler.unifiedAdmission!==composite.unifiedAdmission)throw Error("unified authority required");
-  return createGatewayFrameHandler(handler,composite);
+  if(!isIssuedMutationHandler(handler)||!isIssuedCompositeHandler(composite)||!(handler.unifiedAdmission instanceof UnifiedMutationAdmission)||handler.unifiedAdmission!==composite.unifiedAdmission)throw Error("unified authority required");
+  const frame=createGatewayFrameHandler(handler,composite);
+  unifiedFrameHandlers.add(frame);
+  return frame;
+}
+// Runtime attestation of the exact strict constructor, not a TypeScript-only
+// structural type, mutable flag, caller-supplied symbol or environment switch.
+export function isUnifiedGatewayFrameHandler(value:unknown):value is ReturnType<typeof createUnifiedGatewayFrameHandler>{
+  return typeof value==="function"&&unifiedFrameHandlers.has(value);
 }

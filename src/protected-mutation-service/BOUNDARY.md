@@ -257,3 +257,33 @@ must not be deleted, reset, restored independently or bypassed. The historical
 journal is not proven complete or quiesced, and production stores are not created.
 Full legacy compatibility, release build, Copilot and native acceptance remain
 HOLD. No live provider mutation was tested.
+## Post-review P0 repair checkpoint (2026-12-10, unreleased)
+
+At the current *source-only* checkpoint the permissive gateway frame
+constructor is no longer exported from the production module. The production
+stdio worker checks a nonforgeable runtime WeakSet marker issued exclusively
+by createUnifiedGatewayFrameHandler. The strict constructor also checks
+source-factory handler provenance, same live UnifiedMutationAdmission identity,
+and immutable handler bindings. The historical unbound wire/stdio adapters live
+in test-only fixtures excluded from tsconfig and the published build; the native
+C# pipe fixture now constructs a synthetic full unified gate and calls the
+production strict frame and stdio path. No environment/test flag can bypass the
+production runtime attestation. This does not yet establish separate-account
+production credential custody or exclusive provider-token permissions.
+
+The new unified_jobs schema is **version 2 only for newly initialized
+unreleased stores**: owner, monotonically fenced epoch, unique token and a
+QUARANTINED recovery state. No online upgrade of an incumbent ledger is
+permitted or performed. The process-local owner is generated on open, not
+selected by an IPC caller; every send and settlement checks owner+epoch+token.
+The child widget CREATE owner is the identical unified owner. A recovery host
+must supply an independently trustworthy old-executor-exclusion callback;
+without it, recovery fails closed. Recovery rotates the owner, epoch and token
+into QUARANTINED, never sends again, and only settles with independently
+VERIFIED matching child receipt evidence. Old tokens and process instances
+cannot authorize a send or settlement after rotation. The current test host
+simulates the OS exclusion predicate; the production native SCM attestation
+and child composite execution-generation linkage remain unproven. Do not treat
+this as authority to start a new provider mutation or assume an old worker has
+stopped. Existing protected JSON unknowns and legacy compatibility failures
+remain hard release gates.

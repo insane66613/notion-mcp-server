@@ -1,7 +1,7 @@
 import { Readable, Writable } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
-import { runTrustedStdioWorker } from "../src/protected-mutation-service/trusted-stdio.js";
-import type { createGatewayFrameHandler } from "../src/protected-mutation-service/gateway-wire.js";
+import { runTrustedStdioWorker } from "./fixtures/pr39-stdio.js";
+import type { createGatewayFrameHandler } from "./fixtures/pr39-legacy-gateway-wire.js";
 
 const sid = "S-1-5-80-100-200-300-400-500";
 const frame = Buffer.from("{\"test\":true}");

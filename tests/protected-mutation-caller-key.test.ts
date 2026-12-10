@@ -7,7 +7,7 @@ import { CallerKeyBindings, DashboardWidgetReceipts, type LedgerOptions } from "
 import { fingerprintWidgetIntent } from "../src/coordination/widget-identity.js";
 import { createProtectedMutationClient } from "../src/coordination/protected-mutation-client.js";
 import { createMutationHandler } from "../src/protected-mutation-service/service.js";
-import { createGatewayFrameHandler } from "../src/protected-mutation-service/gateway-wire.js";
+import { createGatewayFrameHandler } from "./fixtures/pr39-legacy-gateway-wire.js";
 
 const uid = () => randomUUID().replace(/-/g, "");
 const workspaceId = uid(), principalId = uid(), dashboard = uid(), source = uid(), id = randomUUID();

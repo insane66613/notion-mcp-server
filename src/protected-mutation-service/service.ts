@@ -34,6 +34,8 @@ export type MutationResponse = Readonly<{
 }>;
 const sid = /^S-1-5-80-(?:[0-9]{1,10}-){4}[0-9]{1,10}$/;
 const hash = /^[a-f0-9]{64}$/;
+const issuedMutationHandlers = new WeakSet<Function>();
+export function isIssuedMutationHandler(value:unknown):value is ReturnType<typeof createMutationHandler>{return typeof value==="function"&&issuedMutationHandlers.has(value);}
 export function createMutationHandler(deps: Readonly<{
   policy: ServicePolicy; provider: ServiceProvider;
   ledger: DashboardWidgetReceipts; timeoutMs?: number;
@@ -114,7 +116,7 @@ export function createMutationHandler(deps: Readonly<{
       if(unifiedAdmission){
         if(!caller)return deny("unified_admission_refused");
         unifiedLease=unifiedAdmission.admit(scope,caller.key,caller.operation,idempotency_key);
-        if(!unifiedLease)return deny("unified_admission_refused");
+        if(!unifiedLease)return deny(unifiedAdmission.seenExactSubmission(scope,caller.key,caller.operation,idempotency_key)?"service_unavailable":"unified_admission_refused");
       }
       if (callerKeys && caller && callerKeys.bind(scope, caller.key, caller.operation, idempotency_key) !== "bound") return deny("caller_key_refused");
     } catch { return deny("identity_mismatch"); }
@@ -129,7 +131,7 @@ export function createMutationHandler(deps: Readonly<{
         return create(intent);
       } : create;
       const result = await executeWidgetCreate({ ledger, authenticatedIdentity,
-        intent: payload, owner: randomUUID(), timeoutMs, create: guardedCreate, verify, beforeCreate: guardedCheck, reconcileVerified: reconcileVerified && caller?.operation === "ensure_dashboard_widget" });
+        intent: payload, owner: unifiedLease?.owner ?? randomUUID(), timeoutMs, create: guardedCreate, verify, beforeCreate: guardedCheck, reconcileVerified: reconcileVerified && caller?.operation === "ensure_dashboard_widget" });
       if(unifiedAdmission&&result.kind==="verified"){
         const resolved=fingerprintWidgetIntent(payload);
         if(!unifiedLease||!unifiedAdmission.settleWidget(unifiedLease,resolved.key,resolved.fingerprint,result.providerId))return deny("service_unavailable");
@@ -137,5 +139,7 @@ export function createMutationHandler(deps: Readonly<{
       return { correlation_id, result, ...(callerKeys && caller ? { caller_key_bound: true as const } : {}), ...(typed ? { resolved_intent: payload, request_fingerprint: typed.request.requestFingerprint } : {}) };
     } catch { return deny("service_unavailable"); }
   };
-  return Object.assign(handler,{unifiedAdmission});
+  const issued=Object.freeze(Object.assign(handler,{unifiedAdmission}));
+  issuedMutationHandlers.add(issued);
+  return issued;
 }

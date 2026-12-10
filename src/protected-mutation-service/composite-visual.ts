@@ -54,6 +54,8 @@ function parse(operation:CompositeOperation,payload:unknown):Request|undefined {
 }
 export function compositeRequestFingerprint(operation:CompositeOperation,payload:unknown):string {return compositeDigest({operation,payload});}
 export type CompositeVisualPolicy=Readonly<{gatewaySid:string;workspaceId:string;principalId:string;pageId:string;allowTrustedHtml:true;approvedRequestFingerprints:readonly string[];approvedPrimitives:readonly ("upload_file"|"append_blocks"|"update_block")[];approvedExistingEmbeds?:Readonly<Record<string,string>>}>;
+const issuedCompositeHandlers = new WeakSet<Function>();
+export function isIssuedCompositeHandler(value:unknown):value is ReturnType<typeof createCompositeVisualHandler>{return typeof value==="function"&&issuedCompositeHandlers.has(value);}
 export function createCompositeVisualHandler(deps:{policy:CompositeVisualPolicy;store:CompositeMutationReceipts;credential:string;timeoutMs?:number;unifiedAdmission?:UnifiedMutationAdmission}) {
   const p=deps.policy, page=canonicalId(p.pageId), workspace=canonicalId(p.workspaceId), principal=canonicalId(p.principalId), gateway=p.gatewaySid;
   const approved=new Set(p.approvedRequestFingerprints), existing=new Map(Object.entries(p.approvedExistingEmbeds??{}));
@@ -135,5 +137,7 @@ export function createCompositeVisualHandler(deps:{policy:CompositeVisualPolicy;
     const completed=outputs.map(o=>({component_id:o.id,action:o.action,file_upload_id:result.effects[o.index].id,block_id:result.effects[o.index+2].id,metadata:o.metadata,byte_size:o.byte_size}));
     return {...envelope,state:"settled",receipt_id:result.receiptId,result:{ok:true,data:operation==="render_visual_component"?{component_type:request.visuals[0].component_type,metadata:completed[0].metadata,byte_size:completed[0].byte_size,upload:{file_upload_id:completed[0].file_upload_id,block_id:completed[0].block_id,block_type:"embed"}}:{dashboard_id:request.dashboardId,non_atomic:true,reconciliation_required:false,completed_count:completed.length,completed,actions:completed,failed:[],failed_count:0}}};
   };
-  return Object.assign(handler,{unifiedAdmission});
+  const issued=Object.freeze(Object.assign(handler,{unifiedAdmission}));
+  issuedCompositeHandlers.add(issued);
+  return issued;
 }

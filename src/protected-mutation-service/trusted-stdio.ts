@@ -1,6 +1,6 @@
 import type { Readable, Writable } from "node:stream";
 import { MAX_MUTATION_FRAME_BYTES } from "./protocol.js";
-import type { createGatewayFrameHandler } from "./gateway-wire.js";
+import { isUnifiedGatewayFrameHandler, type createUnifiedGatewayFrameHandler } from "./gateway-wire.js";
 
 const MAX_HOST_FRAME = 16 * 1024;
 const SID = /^S-1-(?:[0-9]+-){1,15}[0-9]+$/;
@@ -11,7 +11,8 @@ const SID = /^S-1-(?:[0-9]+-){1,15}[0-9]+$/;
 // identity with independently verified credentials and ledger. No standalone
 // production executable or environment-selected credential fallback is supplied.
 export async function runTrustedStdioWorker(input: Readable, output: Writable,
-  handle: ReturnType<typeof createGatewayFrameHandler>): Promise<void> {
+  handle: ReturnType<typeof createUnifiedGatewayFrameHandler>): Promise<void> {
+  if(!isUnifiedGatewayFrameHandler(handle))throw Error("unified authority required");
   let pending = Buffer.alloc(0);
   for await (const chunk of input) {
     const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
