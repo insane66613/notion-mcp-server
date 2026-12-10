@@ -97,7 +97,7 @@ describe("protected Dashboard create idempotency", () => {
         Object.create({ idempotency_key: "inherited-key-not-durable" }), value,
       );
       expect(await dispatch("create_view", inherited)).toMatchObject({
-        ok: false, error: { code: "dashboard_idempotency_key_required" },
+        ok: false, error: { code: "protected_mutation_invalid_payload", send_state: "not_sent" },
       });
     }
     const getter = { ...request };
@@ -105,13 +105,15 @@ describe("protected Dashboard create idempotency", () => {
       enumerable: true, get() { throw new Error("unsafe-key-getter"); },
     });
     expect(await dispatch("create_view", getter)).toMatchObject({
-      ok: false, error: { code: "dashboard_idempotency_key_required" },
+      ok: false, error: { code: "protected_mutation_invalid_payload", send_state: "not_sent" },
     });
+    // The gateway no longer manufactures a local durable HOLD: that is now
+    // exclusively the worker's responsibility (see protected-mutation-service tests).
     const own = await dispatch("create_view", { ...request, idempotency_key: "own-durable-key" });
     expect(own).toMatchObject({
-      ok: false, error: { code: "dashboard_widget_coordination_hold" },
-      idempotency_receipt: { decision: "accepted", durable: true },
+      ok: false, error: { code: "protected_mutation_worker_unavailable", send_state: "not_sent" },
     });
+    expect(own).not.toHaveProperty("idempotency_receipt");
     expect(stub.dataSources.retrieve).not.toHaveBeenCalled();
     expect(stub.views.create).not.toHaveBeenCalled();
     expect(stub.blocks.children.append).not.toHaveBeenCalled();
