@@ -69,6 +69,66 @@ describe("protected Dashboard create idempotency", () => {
     expect(stub.views.retrieve).not.toHaveBeenCalled();
   });
 
+  it("rejects unkeyed ordinary views, linked databases and fake dry_run before handler access", async () => {
+    const { view_id: _dashboardId, ...ordinary } = request;
+    const linked = { ...ordinary, create_database: {
+      parent: { type: "page_id", page_id: "3ab5030f-c6e5-801e-b170-cd93167dd607" },
+    } };
+    for (const payload of [ordinary, linked, { ...ordinary, dry_run: true }]) {
+      expect(await dispatch("create_view", payload)).toMatchObject({
+        ok: false, error: { code: "dashboard_idempotency_key_required" },
+      });
+    }
+    expect(await dispatch("create_view", { items: [ordinary, linked] })).toMatchObject({
+      ok: false, error: { code: "dashboard_idempotency_key_required" },
+    });
+    expect(stub.dataSources.retrieve).not.toHaveBeenCalled();
+    expect(stub.views.create).not.toHaveBeenCalled();
+    expect(stub.blocks.children.append).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("refuses single-write resume_pending:%s without an implicit retry", async (resume_pending) => {
+    const result = await dispatch("create_view", {
+      ...request, idempotency_key: "single-resume-prohibited", resume_pending,
+    });
+    expect(result).toMatchObject({
+      ok: false, error: { code: "single_resume_pending_unsupported" },
+    });
+    expect(stub.views.create).not.toHaveBeenCalled();
+    expect(stub.views.retrieve).not.toHaveBeenCalled();
+  });
+
+  it("does not complete an unresolved started item or deduplicate its unknown outcome", async () => {
+    const { completeIdempotentRequest } = await import("../src/dispatch/protected-idempotency.js");
+    const payload = { items: [request], idempotency_key: "item-started-must-stay-pending" };
+    const admission = await beginIdempotentRequest("create_view", payload, payload.idempotency_key);
+    if (admission.action !== "execute") throw new Error("expected initial durable admission");
+    await markDownstreamAttempt(admission.context, 0, request);
+    await expect(completeIdempotentRequest(admission.context, { ok: true })).rejects.toMatchObject({
+      code: "idempotency_completion_unsettled",
+    });
+    const later = await beginIdempotentRequest("create_view", payload, payload.idempotency_key);
+    expect(later.action).toBe("indeterminate");
+    expect(stub.views.create).not.toHaveBeenCalled();
+  });
+
+  it("does not terminally complete an unverified Dashboard provider ACK", async () => {
+    const { completeIdempotentRequest, withProtectedMutationPhases,
+      beginProtectedMutationPhase, acknowledgeProtectedDashboardMutationPhase,
+    } = await import("../src/dispatch/protected-idempotency.js");
+    const payload = { items: [request], idempotency_key: "dashboard-ack-not-final" };
+    const admission = await beginIdempotentRequest("create_view", payload, payload.idempotency_key);
+    if (admission.action !== "execute") throw new Error("expected initial durable admission");
+    await withProtectedMutationPhases(admission.context, async () => {
+      const sequence = await beginProtectedMutationPhase("dashboard.widget_create");
+      await acknowledgeProtectedDashboardMutationPhase(sequence, "2a3b24cd-ab11-48f2-a668-0f1cb6546b2a");
+    });
+    await expect(completeIdempotentRequest(admission.context, { ok: true })).rejects.toMatchObject({
+      code: "idempotency_completion_unsettled",
+    });
+    expect(stub.views.create).not.toHaveBeenCalled();
+  });
+
   it("denies a keyed Dashboard CREATE without operator approval and durably deduplicates the HOLD", async () => {
     const payload = { ...request, idempotency_key: "protected-dashboard-create-1" };
     const first = await dispatch("create_view", payload);
@@ -427,7 +487,8 @@ describe("R43 HTML multi-step protected checkpoint recovery", () => {
       ...visual, idempotency_key: "R43-phases-lost",
     });
     expect(first).toMatchObject({
-      ok: false, idempotency_receipt: { decision: "accepted", durable: true },
+      ok: false, error: { code: "upload_outcome_unknown" },
+      idempotency_receipt: { decision: "indeterminate", durable: false },
     });
     const { getReceiptById } = await import("../src/dispatch/protected-idempotency.js");
     const receipt = await getReceiptById((first as any).idempotency_receipt.receipt_id);

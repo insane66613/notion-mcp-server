@@ -137,6 +137,10 @@ function requiresProtectedDashboardKey(operationName: string, payload: RawPayloa
   return items.some((item) => {
     if (!item || typeof item !== "object" || Array.isArray(item)) return false;
     const value = item as Record<string, unknown>;
+    // create_view is always mutating, even without view_id (ordinary views
+    // and create_database), and its schema has no dry_run field. Never allow
+    // an unknown dry_run:true to bypass the durable key before Zod strips it.
+    if (operationName === "create_view") return true;
     if (value.dry_run === true) return false;
     if (operationName === "render_visual_component") {
       return typeof value.attach_to_page_id === "string" && value.attach_to_page_id.trim().length > 0;
@@ -263,6 +267,18 @@ async function runSingle(
   def: OperationDef,
   payload: RawPayload
 ): Promise<OperationResult> {
+  // A protected single write is not a resume envelope. Reject the flag
+  // explicitly rather than passing it through Zod or silently dropping it
+  // while converting the call into a one-item batch.
+  if (protectedRuntimeEnabled() && def.access === "write" &&
+      payload && typeof payload === "object" && !Array.isArray(payload) &&
+      Object.prototype.hasOwnProperty.call(payload, "resume_pending")) {
+    return { ok: false, error: {
+      code: "single_resume_pending_unsupported",
+      message: "resume_pending is only supported on explicit non-atomic batch envelopes.",
+      fix: "Use { items: [original_item], idempotency_key: original_key, resume_pending: true } after the previous writer is definitively terminated; never replay an unknown write.",
+    } };
+  }
   if (protectedRuntimeEnabled() && def.access === "write" &&
       payload && typeof payload === "object" && !Array.isArray(payload) &&
       Object.prototype.hasOwnProperty.call(payload, "idempotency_key")) {

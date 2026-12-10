@@ -156,13 +156,14 @@ describe.each(["create_view", "ensure_dashboard_widget"] as const)(
           },
         });
         const { entry, phase } = await jsonPhase();
-        expect(entry.operation_result_ok).toBe(false);
+        expect(entry.state).toBe("pending");
+       expect(entry.operation_result_ok).toBeUndefined();
         expect(phase).toMatchObject({
           status: "provider_acknowledged", block_id: canonical(providerId),
         });
         const same = await invoke(operation, durableKey);
         expect(same).toMatchObject({ ok: false,
-          idempotency_receipt: { decision: "deduplicated", durable: true } });
+          idempotency_receipt: { decision: "indeterminate", durable: true } });
         await invoke(operation, "another-key-"+randomUUID());
         expect(api.views.create).toHaveBeenCalledTimes(1);
       });
@@ -174,7 +175,8 @@ describe.each(["create_view", "ensure_dashboard_widget"] as const)(
         error: { code: "dashboard_widget_coordination_hold" } });
       expect(spy).toHaveBeenCalledTimes(1);
       const { entry, phase } = await jsonPhase();
-      expect(entry.operation_result_ok).toBe(false);
+      expect(entry.state).toBe("pending");
+       expect(entry.operation_result_ok).toBeUndefined();
       expect(phase.status).toBe("provider_acknowledged");
       expect(phase.block_id).toBe(canonical(providerId));
       expect(api.views.create).toHaveBeenCalledTimes(1);
@@ -186,7 +188,8 @@ describe.each(["create_view", "ensure_dashboard_widget"] as const)(
       expect(result).toMatchObject({ ok: false,
         error: { code: "dashboard_widget_coordination_hold" } });
       const { entry, phase } = await jsonPhase();
-      expect(entry.operation_result_ok).toBe(false);
+      expect(entry.state).toBe("pending");
+       expect(entry.operation_result_ok).toBeUndefined();
       expect(phase.status).toBe("started");
       expect(canonical(phase.block_id)).toBe(canonical(viewId));
       expect(api.views.create).toHaveBeenCalledTimes(1);
@@ -207,13 +210,14 @@ describe.each(["create_view", "ensure_dashboard_widget"] as const)(
         kind: "observed", receipt: { state: "PROVIDER_ACK", providerId: canonical(providerId) },
       });
       const { entry, phase } = await jsonPhase();
-      expect(entry.operation_result_ok).toBe(false);
+      expect(entry.state).toBe("pending");
+       expect(entry.operation_result_ok).toBeUndefined();
       expect(phase.status).toBe("started");
       expect(canonical(phase.block_id)).toBe(canonical(viewId));
       expect(result.error?.code).not.toBe("dashboard_widget_verification_pending");
       const exact = await invoke(operation, originalKey);
       expect(exact).toMatchObject({ ok: false,
-        idempotency_receipt: { decision: "deduplicated", durable: true } });
+        idempotency_receipt: { decision: "indeterminate", durable: true } });
       const different = await invoke(operation, "new-durable-key-" + randomUUID());
       expect(different.ok).toBe(false);
       expect(opened.inspect(scope, key)).toMatchObject({
@@ -231,13 +235,14 @@ describe.each(["create_view", "ensure_dashboard_widget"] as const)(
         kind: "observed", receipt: { state: "VERIFIED", providerId: canonical(providerId) },
       });
       const { entry, phase } = await jsonPhase();
-      expect(entry.operation_result_ok).toBe(false);
+      expect(entry.state).toBe("pending");
+       expect(entry.operation_result_ok).toBeUndefined();
       expect(phase).toMatchObject({
         status: "provider_acknowledged", block_id: canonical(providerId),
       });
       const same = await invoke(operation, originalKey);
       expect(same).toMatchObject({ ok: false,
-        idempotency_receipt: { decision: "deduplicated", durable: true } });
+        idempotency_receipt: { decision: "indeterminate", durable: true } });
       await invoke(operation, "new-key-after-final-settle-" + randomUUID());
       expect(api.views.create).toHaveBeenCalledTimes(1);
     });

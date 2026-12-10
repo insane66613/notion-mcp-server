@@ -504,21 +504,39 @@ async function acquireFileLock(path, admissionDeadlineAt = 0) {
             await awaitAdmission(sleep(Math.min(RETRY_BASE_MS, Math.max(1, deadline - Date.now()))));
             continue;
         }
-        // A late OS open may have created a lock after the caller timed out.
-        // Fence that owner before mutating its ledger, then close/unlink only
-        // this newly created lock. Never touch a known live owner's lock.
-        try {
-            assertAdmissionDeadline(admissionDeadlineAt);
-            await handle.writeFile(JSON.stringify({ pid: process.pid, created_at: nowIso() }), "utf8");
-            assertAdmissionDeadline(admissionDeadlineAt);
-            return async () => {
-                try { await handle.close(); } catch {}
-                try { await fs.unlink(lockPath); } catch {}
-            };
-        } catch (error) {
-            try { await handle.close(); } finally {
-                try { await fs.unlink(lockPath); } catch {}
+        // Release ONLY the lock generation we acquired. Closing a stale
+        // handle then blindly unlinking the pathname can delete a successor
+        // lock after a pathname replacement or a concurrent recovery.
+        const nonce = randomUUID();
+        let ownedStat;
+        let wrote = false;
+        const releaseOwned = async () => {
+            try { await handle.close(); } catch {}
+            if (!ownedStat) return;
+            try {
+                const current = await fs.lstat(lockPath);
+                if (current.dev !== ownedStat.dev || current.ino !== ownedStat.ino ||
+                    !current.isFile()) return;
+                const raw = await fs.readFile(lockPath, "utf8");
+                let observed;
+                try { observed = JSON.parse(raw); } catch {}
+                if ((wrote && observed?.nonce === nonce) ||
+                    (!wrote && raw === "")) await fs.unlink(lockPath);
+            } catch {
+                // Missing/replaced/unreadable locks never authorize unlink.
             }
+        };
+        try {
+            ownedStat = await handle.stat();
+            assertAdmissionDeadline(admissionDeadlineAt);
+            await handle.writeFile(JSON.stringify({
+                pid: process.pid, nonce, created_at: nowIso(),
+            }), "utf8");
+            wrote = true;
+            assertAdmissionDeadline(admissionDeadlineAt);
+            return releaseOwned;
+        } catch (error) {
+            await releaseOwned();
             throw error;
         }
     }
@@ -1231,6 +1249,44 @@ export async function completeIdempotentRequest(context, result) {
                 code: "idempotency_owner_changed",
             });
         }
+        // Terminal completion is an independent trust transition. Never turn
+        // started item/phase history into a deduplicated success merely because
+        // a caller supplied a final-looking result.
+        const itemCount = entry.item_count;
+        const items = Object.entries(entry.item_progress ?? {});
+        const validItems = (itemCount === null ||
+            (Number.isSafeInteger(itemCount) && itemCount >= 0)) &&
+            items.every(([rawIndex, progress]) => {
+                const index = Number(rawIndex);
+                return Number.isSafeInteger(index) && index >= 0 &&
+                    (itemCount === null || index < itemCount) &&
+                    progress?.status === "settled" &&
+                    (progress.safe_for_resume === true ||
+                        // An explicit pre-provider Dashboard coordination HOLD
+                        // is safe to cache only as a negative result with no
+                        // protected write phases. It does not authorize resume.
+                        (result?.ok === false && progress.outcome?.ok === false &&
+                         progress.outcome?.error?.code === "dashboard_widget_coordination_hold" &&
+                         Object.keys(entry.phase_progress ?? {}).length === 0)) &&
+                    typeof progress.item_sha256 === "string" &&
+                    /^[a-f0-9]{64}$/.test(progress.item_sha256) &&
+                    progress.outcome && typeof progress.outcome.ok === "boolean" &&
+                    progress.outcome.index === index;
+            });
+        const phases = Object.entries(entry.phase_progress ?? {});
+        const validPhases = phases.every(([rawSequence, phase]) => {
+            const sequence = Number(rawSequence);
+            return Number.isSafeInteger(sequence) && sequence > 0 &&
+                PROTECTED_PHASES.has(phase?.phase) &&
+                phase.status === "response_verified" &&
+                typeof phase.settled_at === "string";
+        });
+        if (!validItems || !validPhases ||
+            entry.downstream_write_count !== items.length) {
+            throw Object.assign(new Error(
+                "Durable item or provider-phase evidence is not settled; completion requires reconciliation."),
+            { code: "idempotency_completion_unsettled" });
+        }
         attempt.decision = "accepted";
         entry.state = "completed";
         entry.operation_result_ok = result?.ok === true;
@@ -1387,6 +1443,7 @@ export async function getReceiptById(receiptId) {
 }
 
 export const _internal = {
+    acquireFileLock, // Test-only inspection of lock-generation fencing.
     atomicWriteJson,
     canonicalize,
     collectEffectIdentifiers,

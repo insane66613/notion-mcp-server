@@ -73,7 +73,7 @@ describe("R45 visual update durable phase checkpoint", () => {
     });
     expect(first).toMatchObject({ ok: false, error: {
       code: "dashboard_reconciliation_indeterminate", send_state: "sent_outcome_unknown",
-    }, idempotency_receipt: { durable: true } });
+    }, idempotency_receipt: { decision: "indeterminate", durable: false } });
     const id = (first as any).idempotency_receipt.receipt_id;
     const recovered = await getReceiptById(id);
     expect(recovered).toMatchObject({ ok: true, data: {
