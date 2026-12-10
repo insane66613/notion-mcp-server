@@ -180,3 +180,45 @@ view and data-source reads and view CREATE. The legacy composite operations
 (apply_dashboard_manifest, reconcile_dashboard, render_visual_component), batch
 writes, dual JSON phase migration, production service activation, provider
 credential isolation and full acceptance remain HOLD. No live writes tested.
+## Worker-owned composite visual checkpoint
+
+An optional, service-owned CompositeMutationReceipts journal is explicitly
+provisioned separately; the existing widget schema and caller-key store are
+unchanged. Exact schema, local path, file identity, scope, FULL synchronous
+transactions and ordered plan descriptors are checked. Workspace-wide unresolved
+composite jobs fence all other composite keys; completed request fingerprints and
+keys cannot replay. The journal persists PREPARED -> CALL_STARTED -> PROVIDER_ACK
+-> verified phase progression, including provider IDs and the ordered phase plan.
+A failed or late read-only preflight cannot grant a send permit; failed send or
+verification preserves the unresolved fence. No automatic release or resume.
+
+The optional gateway frame handler now supports registered visual rendering and
+single-part HTML upload/create/send/append for a bounded visual-only custom
+manifest, and update of an operator-pinned existing embed during reconciliation.
+Requires independently pinned exact request fingerprints, service identity,
+page target, explicit HTML publication policy and primitive operation grants.
+Worker uses registered renderer validation, not caller-provided executable HTML;
+exact rendered SHA-256 and target/caption identity bind the phase descriptors.
+Complete bounded top-level inventory and duplicate component checks precede
+admission, with a fresh bounded read-only check before each embed write. SDK
+retries and redirect following disabled. No arbitrary URL/path/file inputs.
+
+Upload identity and pending/uploaded status are independently read back. This
+is not proof of remote byte content. Append/update requires exact acknowledged
+block/upload identity and native parent, caption and upload readback; signed URL
+alone cannot establish this, so actual Notion embeds may remain PROVIDER_ACK/HOLD.
+Do not infer an upload ID from a filename, caption or signed URL. No live provider
+mutation was performed. Tests use actual SDK with fake HTTPS responses and real
+SQLite, including child exit after CALL_STARTED and late-preflight denial.
+
+The composite handler remains opt-in and unbound in production. Visual-only
+custom manifests intentionally refuse banner/tabs/navigation/native-view steps,
+other templates, batch and dry-run worker writes; existing read-only dry runs
+remain gateway operations. Existing reconciliation does not implement unchanged
+component detection or automatic adoption. Multipart and general file uploads
+are not implemented by this path. The separate composite journal does NOT yet
+fence single-widget/ordinary writes or bind their caller keys across stores;
+production bootstrap must coordinate all admission gates and reconcile incumbent
+JSON phase/key migration before activation. Full legacy parity, historical
+migration, signed-URL-safe recovery, production SCM executable and credential
+isolation, reproducible .NET build, Copilot and native acceptance remain HOLD.

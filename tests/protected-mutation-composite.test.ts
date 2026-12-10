@@ -1,0 +1,110 @@
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { spawnSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { CompositeMutationReceipts, type LedgerOptions } from "../src/coordination/dashboard-widget-receipts.js";
+import { compositeDigest, executeComposite, type CompositePhase } from "../src/protected-mutation-service/composite-executor.js";
+import { compositeRequestFingerprint, createCompositeVisualHandler } from "../src/protected-mutation-service/composite-visual.js";
+import { createGatewayFrameHandler } from "../src/protected-mutation-service/gateway-wire.js";
+import { createProtectedMutationClient } from "../src/coordination/protected-mutation-client.js";
+import type { createMutationHandler } from "../src/protected-mutation-service/service.js";
+const uid=()=>randomUUID().replace(/-/g,"");
+const workspaceId=uid(),principalId=uid(),page=uid(),scope={workspaceId,principalId};
+const peer={transport:"windows_named_pipe" as const,remote:false,sid:"S-1-5-80-100-200-300-400-500"};
+const visual=(id:string)=>({component_type:"kpi_card",props:{component_id:id,title:"Metrics",version:"1.0.0",cards:[{label:"Verified",value:14,status:"ok"}]}});
+const standalone={...visual("one"),attach_to_page_id:page};
+const manifest={manifest:{dashboard_id:"example",title:"Example",target_page_id:page,visuals:[{...visual("one"),component_id:"one"},{...visual("two"),component_id:"two"}],native_views:[]}};
+const respond=(v:unknown)=>new Response(JSON.stringify(v),{status:200,headers:{"content-type":"application/json"}});
+function storage(){
+  const dir=realpathSync.native(mkdtempSync(path.join(tmpdir(),"composite-worker-"))),file=path.join(dir,"composite.sqlite");
+  const options:LedgerOptions={databasePath:file,verifyLocalPath:f=>path.dirname(f)===dir,verifyScope:s=>s.workspaceId===workspaceId&&s.principalId===principalId};
+  const stores:CompositeMutationReceipts[]=[];
+  const open=(mode:LedgerOptions["mode"]="open")=>{const r=CompositeMutationReceipts.open({...options,mode});if(r.kind!=="opened")throw Error("store refused");stores.push(r.store);return r.store;};
+  return {options,open,rows:()=>{const db=new DatabaseSync(file,{readOnly:true});try{return db.prepare("SELECT state,phase_index,phase_count,effects,plan,plan_digest FROM composite_jobs").all();}finally{db.close();}},dispose(){for(const s of stores.reverse())s.close();rmSync(dir,{recursive:true,force:true});}};
+}
+afterEach(()=>vi.unstubAllGlobals());
+function fakeVisual(opts:{signed?:boolean;failSend?:boolean;existing?:boolean;incomplete?:boolean;secondFail?:boolean;denyPrimitive?:boolean}={}){
+  const s=storage(),store=s.open("initialize"),uploads=new Map<string,{id:string;status:string;filename:string;content_type:string}>(),blocks=new Map<string,any>(),writes:string[]=[];
+  const knownBlock=uid();
+  if(opts.existing)blocks.set(knownBlock,{id:knownBlock,type:"embed",parent:{type:"page_id",page_id:page},embed:{caption:[{plain_text:"[nn:id=one;v=0.9;sha=000000000000;gen=2026-01-01]"}],type:"file_upload",file_upload:{id:uid()}}});
+  vi.stubGlobal("fetch",vi.fn(async(input:URL|string,init?:RequestInit)=>{
+    const route=new URL(input).pathname,method=init?.method;
+    expect(init?.redirect).toBe("error");
+    if(route==="/v1/users/me")return respond({object:"user",type:"bot",id:principalId,bot:{workspace_id:workspaceId}});
+    if(route==="/v1/pages/"+page)return respond({id:page,archived:false,in_trash:false});
+    if(method==="GET"&&route===`/v1/blocks/${page}/children`)return respond({results:[...blocks.values()],has_more:!!opts.incomplete,next_cursor:null});
+    if(method==="POST"&&route==="/v1/file_uploads"){
+      writes.push("create");const body=JSON.parse(String(init?.body));const id=uid(),u={id,status:"pending",filename:body.filename,content_type:body.content_type};uploads.set(id,u);return respond(u);
+    }
+    const uploadMatch=/^\/v1\/file_uploads\/([^/]+)(\/send)?$/.exec(route);
+    if(uploadMatch){const u=uploads.get(uploadMatch[1])!;if(uploadMatch[2]){writes.push("send");if(opts.failSend||opts.secondFail&&uploads.size===2)throw Error("unknown send");expect(init?.body).toBeInstanceOf(FormData);u.status="uploaded";}return respond(u);}
+    if(method==="PATCH"&&route.startsWith("/v1/blocks/")){
+      const append=route.endsWith("/children"),body=JSON.parse(String(init?.body)),id=append?uid():route.split("/").at(-1)!;
+      writes.push(append?"append":"update");const embed=append?body.children[0].embed:body.embed;
+      const block={id,type:"embed",parent:{type:"page_id",page_id:page},embed};blocks.set(id,opts.signed?{...block,embed:{...embed,type:"file",file_upload:undefined,file:{url:"https://example.invalid/signed"}}}:block);
+      return respond(append?{results:[block]}:block);
+    }
+    if(method==="GET"&&route.startsWith("/v1/blocks/"))return respond(blocks.get(route.split("/").at(-1)!));
+    throw Error(`unexpected fake route ${method} ${route}`);
+  }));
+  const approved=[compositeRequestFingerprint("render_visual_component",standalone),compositeRequestFingerprint("apply_dashboard_manifest",manifest),compositeRequestFingerprint("reconcile_dashboard",manifest)];
+  const composite=createCompositeVisualHandler({policy:{gatewaySid:peer.sid,workspaceId,principalId,pageId:page,allowTrustedHtml:true,approvedRequestFingerprints:approved,approvedPrimitives:opts.denyPrimitive?["upload_file"]:["upload_file","append_blocks","update_block"],approvedExistingEmbeds:opts.existing?{one:knownBlock}:{}},store,credential:"fixture-not-live",timeoutMs:2000});
+  const fallback=vi.fn(async()=>{throw Error("widget fallback forbidden");}) as unknown as ReturnType<typeof createMutationHandler>;
+  const frame=createGatewayFrameHandler(fallback,composite);
+  const client=createProtectedMutationClient(r=>frame(peer,Buffer.from(JSON.stringify(r))),10000);
+  return {...s,store,writes,blocks,knownBlock,client,frame,fallback};
+}
+describe("durable composite worker",()=>{
+  it("never initializes missing runtime store and never accepts the wrong schema",()=>{const s=storage();try{expect(CompositeMutationReceipts.open(s.options)).toMatchObject({kind:"refused"});s.open("initialize");expect(CompositeMutationReceipts.open({...s.options,mode:"initialize"})).toMatchObject({kind:"refused"});}finally{s.dispose();}});
+  it("commits ordered phase permits and durable IDs; reopened store refuses replay",async()=>{
+    const s=storage();try{const store=s.open("initialize"),id=uid(),send=vi.fn(async()=>id),verify=vi.fn(async()=>true);
+      const phases:CompositePhase[]=[{kind:"upload_create",descriptor:compositeDigest("a"),send,verify},{kind:"upload_send",descriptor:compositeDigest("b"),send,verify}];
+      const args={scope,key:"key",operation:"render_visual_component" as const,fingerprint:compositeDigest("request"),phases,timeoutMs:1000};
+      expect(await executeComposite({...args,store})).toMatchObject({kind:"verified",effects:[{phase:"upload_create",id},{phase:"upload_send",id}]});
+      store.close();expect(await executeComposite({...args,store:s.open()})).toMatchObject({kind:"hold",stage:"admission"});expect(await executeComposite({...args,key:"different-key",store:s.open()})).toMatchObject({kind:"hold",stage:"admission"});expect(send).toHaveBeenCalledTimes(2);expect(s.rows()[0]).toMatchObject({state:"VERIFIED",phase_index:2});expect(JSON.parse(String(s.rows()[0].plan))).toEqual(phases.map(p=>({kind:p.kind,descriptor:p.descriptor})));
+    }finally{s.dispose();}
+  });
+  it("fences competing keys across connections and does not advance after timeout",async()=>{
+    const s=storage();try{const store=s.open("initialize"),other=s.open();let finish!:(v:string)=>void;let started!:()=>void;const entered=new Promise<void>(r=>started=r),later=vi.fn(async()=>uid());
+      const phases:CompositePhase[]=[{kind:"upload_create",descriptor:compositeDigest("a"),send:()=>new Promise(r=>{finish=r;started();}),verify:async()=>true},{kind:"embed_append",descriptor:compositeDigest("b"),send:later,verify:async()=>true}];
+      const args={scope,key:"one",operation:"render_visual_component" as const,fingerprint:compositeDigest("request"),phases,timeoutMs:60};const first=executeComposite({...args,store});await entered;
+      expect(await executeComposite({...args,key:"two",store:other})).toMatchObject({kind:"hold",stage:"admission"});expect(await first).toMatchObject({kind:"hold",stage:"send"});finish(uid());await Promise.resolve();expect(later).not.toHaveBeenCalled();expect(s.rows()[0]).toMatchObject({state:"AMBIGUOUS",phase_index:0});
+    }finally{s.dispose();}
+  });
+  it("runs registered renderer, single-part upload and exact native append through the gateway",async()=>{const f=fakeVisual();try{expect(await f.client("render_visual_component",standalone,"key")).toMatchObject({ok:true,data:{component_type:"kpi_card",upload:{block_type:"embed"}}});expect(f.writes).toEqual(["create","send","append"]);expect(f.rows()[0]).toMatchObject({state:"VERIFIED",phase_index:3});expect(await f.client("render_visual_component",standalone,"key")).toMatchObject({ok:false});expect(f.writes).toHaveLength(3);expect(f.fallback).not.toHaveBeenCalled();}finally{f.dispose();}});
+  it("refuses signed-URL-only readback with durable upload and block IDs; never repeats",async()=>{const f=fakeVisual({signed:true});try{expect(await f.client("render_visual_component",standalone,"key")).toMatchObject({ok:false,error:{send_state:"sent_outcome_unknown"}});expect(f.rows()[0]).toMatchObject({state:"PROVIDER_ACK",phase_index:2});expect(JSON.parse(String(f.rows()[0].effects))).toHaveLength(3);expect(await f.client("render_visual_component",standalone,"other")).toMatchObject({ok:false});expect(f.writes).toEqual(["create","send","append"]);}finally{f.dispose();}});
+  it("visual-only manifest stops all later mutations after uncertain send",async()=>{const f=fakeVisual({failSend:true});try{expect(await f.client("apply_dashboard_manifest",manifest,"manifest")).toMatchObject({ok:false,error:{send_state:"sent_outcome_unknown"}});expect(f.writes).toEqual(["create","send"]);expect(f.rows()[0]).toMatchObject({state:"AMBIGUOUS",phase_index:1,phase_count:6});}finally{f.dispose();}});
+  it("executes ordered multi-visual manifest and retains prior effects on later failure",async()=>{const f=fakeVisual({secondFail:true});try{expect(await f.client("apply_dashboard_manifest",manifest,"manifest")).toMatchObject({ok:false});expect(f.writes).toEqual(["create","send","append","create","send"]);expect(f.rows()[0]).toMatchObject({state:"AMBIGUOUS",phase_index:4});expect(JSON.parse(String(f.rows()[0].effects))).toHaveLength(4);}finally{f.dispose();}});
+  it("reconciles only the operator-pinned existing embed and appends the other component",async()=>{const f=fakeVisual({existing:true});try{expect(await f.client("reconcile_dashboard",manifest,"reconcile")).toMatchObject({ok:true,data:{actions:[{action:"updated",block_id:f.knownBlock},{action:"created"}]}});expect(f.writes).toEqual(["create","send","update","create","send","append"]);expect(f.rows()[0]).toMatchObject({state:"VERIFIED",phase_index:6});}finally{f.dispose();}});
+  it("refuses wrong peers, unapproved input, unsupported manifest fields and incomplete scans before writes",async()=>{const f=fakeVisual({incomplete:true});try{const request={version:1,operation:"render_visual_component",payload:standalone,idempotency_key:"key",correlation_id:randomUUID()};expect(await f.frame({...peer,remote:true},Buffer.from(JSON.stringify(request)))).toMatchObject({state:"hold"});expect(await f.client("render_visual_component",standalone,"key")).toMatchObject({ok:false,error:{send_state:"not_sent"}});expect(await f.client("apply_dashboard_manifest",{manifest:{...manifest.manifest,native_views:[{id:"no"}]}},"other")).toMatchObject({ok:false,error:{send_state:"not_sent"}});expect(f.writes).toEqual([]);expect(f.rows()).toEqual([]);}finally{f.dispose();}});
+});
+describe("composite phase crash and authority boundaries",()=>{
+  it("refuses an incorrect phase ACK, skipped phase and mismatched lease",()=>{
+    const s=storage();try{const store=s.open("initialize"),plan=[{kind:"upload_create",descriptor:compositeDigest("first")},{kind:"embed_append",descriptor:compositeDigest("second")}];
+      const lease=store.admit(scope,"key","render_visual_component",compositeDigest("intent"),plan)!;
+      expect(lease).toBeDefined();expect(store.start(lease,1)).toBe(false);expect(store.start({...lease,planDigest:"a".repeat(64)},0)).toBe(false);
+      expect(store.start(lease,0)).toBe(true);expect(store.acknowledge(lease,0,{phase:"embed_append",id:uid()})).toBe(false);expect(store.verify(lease,0)).toBe(false);
+      expect(store.acknowledge(lease,0,{phase:"upload_create",id:uid()})).toBe(true);expect(store.start(lease,1)).toBe(false);expect(store.verify(lease,0)).toBe(true);expect(store.start(lease,1)).toBe(true);
+      expect(s.rows()[0]).toMatchObject({state:"CALL_STARTED",phase_index:1});
+    }finally{s.dispose();}
+  });
+  it("retains CALL_STARTED across actual child-process exit and refuses all later composite writes",async()=>{
+    const s=storage();try{s.open("initialize").close();
+      const moduleUrl=pathToFileURL(path.resolve("src/coordination/dashboard-widget-receipts.ts")).href;
+      const code=`import {CompositeMutationReceipts} from ${JSON.stringify(moduleUrl)}; const scope=${JSON.stringify(scope)}; const r=CompositeMutationReceipts.open({databasePath:${JSON.stringify(s.options.databasePath)},verifyLocalPath:p=>p===${JSON.stringify(s.options.databasePath)},verifyScope:s=>s.workspaceId===scope.workspaceId&&s.principalId===scope.principalId});if(r.kind!=="opened")process.exit(11);const lease=r.store.admit(scope,"crash","render_visual_component","${compositeDigest("request")}",[{kind:"upload_create",descriptor:"${compositeDigest("phase")}"}]);if(!lease||!r.store.start(lease,0))process.exit(12);process.exit(23);`;
+      const child=spawnSync(process.execPath,["--input-type=module","-e",code],{encoding:"utf8",timeout:10000});expect(child.status,child.stderr).toBe(23);
+      const send=vi.fn(async()=>uid());expect(await executeComposite({store:s.open(),scope,key:"new",operation:"render_visual_component",fingerprint:compositeDigest("new"),phases:[{kind:"upload_create",descriptor:compositeDigest("new"),send,verify:async()=>true}],timeoutMs:1000})).toMatchObject({kind:"hold",stage:"admission"});expect(send).not.toHaveBeenCalled();expect(s.rows()[0]).toMatchObject({state:"CALL_STARTED",phase_index:0});
+    }finally{s.dispose();}
+  });
+  it("requires independent primitive grants even for an approved composite fingerprint",async()=>{const f=fakeVisual({denyPrimitive:true});try{expect(await f.client("render_visual_component",standalone,"key")).toMatchObject({ok:false,error:{send_state:"not_sent"}});expect(f.writes).toEqual([]);expect(f.rows()).toEqual([]);}finally{f.dispose();}});
+});
+it("never grants a mutation permit after late read-only phase preflight",async()=>{
+  const s=storage();try{const store=s.open("initialize");let finish!:(v:boolean)=>void;const send=vi.fn(async()=>uid());
+    const phases:CompositePhase[]=[{kind:"upload_create",descriptor:compositeDigest("a"),send:async()=>uid(),verify:async()=>true},{kind:"embed_append",descriptor:compositeDigest("b"),beforeSend:()=>new Promise(r=>{finish=r;}),send,verify:async()=>true}];
+    const result=await executeComposite({scope,key:"late",operation:"render_visual_component",fingerprint:compositeDigest("intent"),phases,store,timeoutMs:40});expect(result).toMatchObject({kind:"hold",stage:"preflight"});finish(true);await new Promise(r=>setTimeout(r,20));expect(send).not.toHaveBeenCalled();expect(s.rows()[0]).toMatchObject({state:"PREPARED",phase_index:1});
+  }finally{s.dispose();}
+});

@@ -530,3 +530,104 @@ export class CallerKeyBindings {
   }
   close(): void { if (this.usable) { this.usable = false; this.db.close(); } }
 }
+// Separate, explicitly initialized composite journal. No runtime migration,
+// lease stealing, automatic resume or release of an unresolved operation.
+// Until the production bootstrap coordinates all three stores, this is NOT
+// a replacement for the widget Dashboard gate or incumbent JSON fences.
+const COMPOSITE_APP_ID = 0x434d5231;
+const compositeDDL = `CREATE TABLE composite_jobs (
+  workspace TEXT NOT NULL, key_digest TEXT NOT NULL, principal TEXT NOT NULL,
+  receipt_id TEXT NOT NULL UNIQUE, operation TEXT NOT NULL,
+  fingerprint TEXT NOT NULL, plan_digest TEXT NOT NULL, plan TEXT NOT NULL, phase_count INTEGER NOT NULL CHECK(phase_count BETWEEN 1 AND 64),
+  phase_index INTEGER NOT NULL CHECK(phase_index >= 0 AND phase_index <= phase_count),
+  state TEXT NOT NULL CHECK(state IN ('PREPARED','CALL_STARTED','PROVIDER_ACK','VERIFIED','AMBIGUOUS')),
+  effects TEXT NOT NULL, PRIMARY KEY(workspace,key_digest)
+) STRICT`;
+export type CompositeOperation = "apply_dashboard_manifest" | "reconcile_dashboard" | "render_visual_component";
+export type CompositeEffect = Readonly<{ phase: string; id: string }>;
+export type CompositePlanStep = Readonly<{ kind: string; descriptor: string }>;
+export type CompositeLease = Readonly<{ receiptId: string; scope: ReceiptScope; keyDigest: string; planDigest: string; count: number }>;
+export class CompositeMutationReceipts {
+  private usable = true;
+  private readonly db: DatabaseSync;
+  private readonly options: LedgerOptions;
+  private readonly fileId: string;
+  private constructor(db: DatabaseSync, options: LedgerOptions, fileId: string) { this.db=db; this.options=options; this.fileId=fileId; }
+  static open(options: LedgerOptions): { kind: "opened"; store: CompositeMutationReceipts } | Refusal {
+    const SQLite = loadSQLite(); if (!SQLite) return refused("unsupported_runtime");
+    let db: DatabaseSync | undefined;
+    try {
+      if (!options || typeof options.verifyScope !== "function" || typeof options.verifyLocalPath !== "function" || (options.mode !== undefined && options.mode !== "open" && options.mode !== "initialize")) return refused("invalid_input_or_scope");
+      const fixed={...options}, file=canonicalPath(fixed.databasePath,fixed.verifyLocalPath);
+      checkSidecars(file);
+      if (fixed.mode === "initialize") closeSync(openSync(file,"wx",0o600));
+      const fileId=fileIdentity(file); db=new SQLite(file);
+      db.exec("PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF; BEGIN IMMEDIATE");
+      if(fixed.mode === "initialize") db.exec(compositeDDL+`; PRAGMA application_id=${COMPOSITE_APP_ID}; PRAGMA user_version=1`);
+      const store=new CompositeMutationReceipts(db,fixed,fileId); store.checkSchema();
+      if(db.prepare("PRAGMA quick_check").get()?.quick_check !== "ok") throw Error("composite integrity");
+      db.exec("COMMIT"); store.checkBackend(); return {kind:"opened",store};
+    } catch {try{db?.close();}catch{} return refused("backend_unavailable");}
+  }
+  private checkBackend(): void {
+    const file=canonicalPath(this.options.databasePath,this.options.verifyLocalPath);
+    if(fileIdentity(file)!==this.fileId) throw Error("composite store replaced"); checkSidecars(file);
+  }
+  private checkSchema(): void {
+    const db=this.db, rows=db.prepare("SELECT name,type,sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name").all();
+    if(db.prepare("PRAGMA application_id").get()?.application_id!==COMPOSITE_APP_ID || db.prepare("PRAGMA user_version").get()?.user_version!==1 || db.prepare("PRAGMA journal_mode").get()?.journal_mode!=="delete" || db.prepare("PRAGMA synchronous").get()?.synchronous!==2 || rows.length!==1 || rows[0].name!=="composite_jobs" || rows[0].type!=="table" || rows[0].sql!==compositeDDL) throw Error("composite schema mismatch");
+  }
+  private transaction<T>(fn:()=>T): T | undefined {
+    if(!this.usable)return;
+    try{this.checkBackend();this.db.exec("BEGIN IMMEDIATE");this.checkSchema();const result=fn();this.db.exec("COMMIT");this.checkBackend();return result;}
+    catch{try{this.db.exec("ROLLBACK");}catch{} try{this.close();}catch{} return;}
+  }
+  private scope(input: ReceiptScope): ReceiptScope {
+    const scope=Object.freeze({workspaceId:uuid(input.workspaceId),principalId:uuid(input.principalId)});
+    if(/^0{32}$/.test(scope.workspaceId)||/^0{32}$/.test(scope.principalId)||this.options.verifyScope(scope)!==true)throw Error("scope denied");return scope;
+  }
+  admit(input:ReceiptScope,key:unknown,operation:CompositeOperation,fingerprint:string,plan:readonly CompositePlanStep[]): CompositeLease | undefined {
+    try {
+      const scope=this.scope(input),count=plan.length;
+      if(!Array.isArray(plan)||plan.some(p=>!p||!(/^[a-z_]{1,64}$/).test(p.kind)||!(/^[a-f0-9]{64}$/).test(p.descriptor)))return;
+      const planText=JSON.stringify(plan.map(p=>({kind:p.kind,descriptor:p.descriptor})));
+      const planDigest=digest("notionawkoy:composite-plan:v1\0"+planText);
+      if(!validCallerMutationKey(key)||!["apply_dashboard_manifest","reconcile_dashboard","render_visual_component"].includes(operation)||!(/^[a-f0-9]{64}$/).test(fingerprint)||!(/^[a-f0-9]{64}$/).test(planDigest)||!Number.isSafeInteger(count)||count<1||count>64)return;
+      const keyDigest=digest("notionawkoy:composite-key:v1\0"+key), receiptId=randomUUID();
+      return this.transaction(()=>{
+        // Workspace-wide unresolved fence (including other principals and keys).
+        // No replay of even VERIFIED jobs; recovery must read native evidence.
+        if(this.db.prepare("SELECT 1 FROM composite_jobs WHERE workspace=? AND (key_digest=? OR (operation=? AND fingerprint=?) OR state!='VERIFIED') LIMIT 1").get(scope.workspaceId,keyDigest,operation,fingerprint))return;
+        const inserted=this.db.prepare("INSERT INTO composite_jobs VALUES(?,?,?,?,?,?,?,?,?,0,'PREPARED','[]')").run(scope.workspaceId,keyDigest,scope.principalId,receiptId,operation,fingerprint,planDigest,planText,count);
+        if(Number(inserted.changes)!==1)throw Error("admission write unconfirmed");
+        return Object.freeze({receiptId,scope,keyDigest,planDigest,count});
+      });
+    }catch{return;}
+  }
+  private change(lease:CompositeLease,index:number,from:string,to:string,effect?:CompositeEffect,advance=false): boolean {
+    try{
+      const scope=this.scope(lease.scope);
+      if(!Number.isSafeInteger(index)||index<0||index>=lease.count)return false;
+      return this.transaction(()=>{
+        const args=[scope.workspaceId,lease.keyDigest,scope.principalId,lease.receiptId,lease.planDigest,lease.count,index,from] as const;
+        const where="workspace=? AND key_digest=? AND principal=? AND receipt_id=? AND plan_digest=? AND phase_count=? AND phase_index=? AND state=?";
+        const row=this.db.prepare("SELECT effects,plan FROM composite_jobs WHERE "+where).get(...args);
+        if(!row || typeof row.effects!=="string"||typeof row.plan!=="string")return false;
+        const plan=JSON.parse(row.plan) as CompositePlanStep[];
+        if(!Array.isArray(plan)||plan.length!==lease.count||digest("notionawkoy:composite-plan:v1\0"+row.plan)!==lease.planDigest||plan.some(p=>!p||!(/^[a-z_]{1,64}$/).test(p.kind)||!(/^[a-f0-9]{64}$/).test(p.descriptor)))throw Error("invalid phase plan");
+        const effects=JSON.parse(row.effects) as CompositeEffect[];
+        if(!Array.isArray(effects)||effects.length!==(from==="PROVIDER_ACK"?index+1:index))throw Error("invalid phase history");
+        if(effects.some((e,i)=>!e||e.phase!==plan[i].kind||/^0{32}$/.test(uuid(e.id))))throw Error("invalid effect history");
+        if(effect){const id=uuid(effect.id);if(/^0{32}$/.test(id)||effect.phase!==plan[index].kind)return false;effects.push({phase:effect.phase,id});}
+        const next=index+(advance?1:0);
+        const result=this.db.prepare("UPDATE composite_jobs SET state=?, phase_index=?, effects=? WHERE "+where).run(to,next,JSON.stringify(effects),...args);
+        return Number(result.changes)===1;
+      })===true;
+    }catch{return false;}
+  }
+  start(lease:CompositeLease,index:number):boolean{return this.change(lease,index,"PREPARED","CALL_STARTED");}
+  acknowledge(lease:CompositeLease,index:number,effect:CompositeEffect):boolean{return this.change(lease,index,"CALL_STARTED","PROVIDER_ACK",effect);}
+  ambiguous(lease:CompositeLease,index:number):boolean{return this.change(lease,index,"CALL_STARTED","AMBIGUOUS");}
+  verify(lease:CompositeLease,index:number):boolean{return this.change(lease,index,"PROVIDER_ACK",index+1===lease.count?"VERIFIED":"PREPARED",undefined,true);}
+  close():void{if(this.usable){this.usable=false;this.db.close();}}
+}

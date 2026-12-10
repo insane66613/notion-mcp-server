@@ -1,0 +1,134 @@
+import { Client } from "../utils/notion-sdk-runtime.js";
+import { asSdk, type AppendBlockBody, type UpdateBlockBody } from "../utils/notion-types.js";
+import { renderVisualComponent, VISUAL_COMPONENT_IDS } from "../visuals/component-registry.js";
+import { fingerprintWidgetIntent, parseWidgetReceiptScope } from "../coordination/widget-identity.js";
+import { CompositeMutationReceipts, validCallerMutationKey, type CompositeOperation, type CompositeEffect } from "../coordination/dashboard-widget-receipts.js";
+import { canonicalId } from "./protocol.js";
+import { compositeDigest, executeComposite, type CompositePhase } from "./composite-executor.js";
+import type { AuthenticatedPipePeer } from "./service.js";
+import type { ProtectedMutationReply } from "../coordination/protected-mutation-client.js";
+import { stableStringify } from "../utils/stable-json.js";
+
+type R=Record<string,unknown>;
+const obj=(v:unknown):R|undefined=>v!==null&&typeof v==="object"&&!Array.isArray(v)?v as R:undefined;
+const exact=(v:R,allowed:string[])=>Object.keys(v).every(k=>allowed.includes(k));
+const same=(a:unknown,b:unknown)=>!!canonicalId(a)&&canonicalId(a)===canonicalId(b);
+const token=(v:unknown):v is string=>typeof v==="string"&&/^[a-zA-Z0-9._-]{1,120}$/.test(v);
+const text=(v:unknown,max=1000):v is string=>typeof v==="string"&&v.length<=max&&!/\p{C}/u.test(v);
+type Visual={component_type:string;props:R;caption?:string};
+type Request={page:string;visuals:Visual[];dashboardId?:string};
+const operationOk=(v:unknown):v is CompositeOperation=>v==="render_visual_component"||v==="apply_dashboard_manifest"||v==="reconcile_dashboard";
+function parse(operation:CompositeOperation,payload:unknown):Request|undefined {
+  try {
+    const raw=obj(payload);if(!raw)return;
+    const page=canonicalId(operation==="render_visual_component"?raw.attach_to_page_id:obj(raw.manifest)?.target_page_id);
+    if(!page)return;
+    // Reuse the bounded JSON validator (rejects cycles, proxies, accessors,
+    // non-JSON fields); outer frame is already bounded compact JSON.
+    fingerprintWidgetIntent({view_id:page,data_source_id:page,name:"composite",type:"table",filter:raw});
+    const visual=(v:R):Visual|undefined=>{
+      if(!VISUAL_COMPONENT_IDS.includes(String(v.component_type))||!obj(v.props)||(v.caption!==undefined&&!text(v.caption)))return;
+      return {component_type:String(v.component_type),props:structuredClone(v.props) as R,...(v.caption!==undefined?{caption:v.caption as string}:{})};
+    };
+    if(operation==="render_visual_component"){
+      if(!exact(raw,["component_type","props","attach_to_page_id","caption"]))return;
+      const v=visual(raw);return v?{page,visuals:[v]}:undefined;
+    }
+    // Explicit visual-only manifest subset. Refuse every unsupported legacy
+    // operation before admission rather than dropping fields or falling back.
+    if(!exact(raw,["manifest","dry_run"])||(raw.dry_run!==undefined&&raw.dry_run!==false))return;
+    const m=obj(raw.manifest)!;
+    if(!exact(m,["schema_version","dashboard_id","title","template","target_page_id","theme","visuals","native_views","tabs","navigation"])||!token(m.dashboard_id)||!text(m.title)||!String(m.title).trim()||
+       (m.schema_version!==undefined&&m.schema_version!=="1.0")||(m.template!==undefined&&m.template!=="custom")||
+       (m.theme!==undefined&&!(["auto","light","dark"] as unknown[]).includes(m.theme))||
+       [m.native_views,m.tabs,m.navigation].some(x=>x!==undefined&&(!Array.isArray(x)||x.length!==0))||!Array.isArray(m.visuals)||m.visuals.length<1||m.visuals.length>16)return;
+    const visuals:Visual[]=[],seen=new Set<string>();
+    for(const item of m.visuals){const v=obj(item);if(!v||!exact(v,["component_id","component_type","version","caption","stale_after_seconds","source_ids","props"])||!token(v.component_id)||seen.has(v.component_id)||
+      (v.version!==undefined&&!token(v.version))||(v.source_ids!==undefined&&(!Array.isArray(v.source_ids)||v.source_ids.some(x=>!canonicalId(x))))||
+      (v.stale_after_seconds!==undefined&&(!Number.isSafeInteger(v.stale_after_seconds)||Number(v.stale_after_seconds)<1)))return;
+      seen.add(v.component_id);const parsed=visual(v);if(!parsed)return;
+      parsed.props={...parsed.props,component_id:v.component_id,version:v.version??"1.0.0",theme:m.theme??"auto",...(v.source_ids!==undefined?{source_ids:v.source_ids}:{}),...(v.stale_after_seconds!==undefined?{stale_after_seconds:v.stale_after_seconds}:{})};visuals.push(parsed);
+    }
+    return {page,visuals,dashboardId:m.dashboard_id};
+  }catch{return;}
+}
+export function compositeRequestFingerprint(operation:CompositeOperation,payload:unknown):string {return compositeDigest({operation,payload});}
+export type CompositeVisualPolicy=Readonly<{gatewaySid:string;workspaceId:string;principalId:string;pageId:string;allowTrustedHtml:true;approvedRequestFingerprints:readonly string[];approvedPrimitives:readonly ("upload_file"|"append_blocks"|"update_block")[];approvedExistingEmbeds?:Readonly<Record<string,string>>}>;
+export function createCompositeVisualHandler(deps:{policy:CompositeVisualPolicy;store:CompositeMutationReceipts;credential:string;timeoutMs?:number}) {
+  const p=deps.policy, page=canonicalId(p.pageId), workspace=canonicalId(p.workspaceId), principal=canonicalId(p.principalId), gateway=p.gatewaySid;
+  const approved=new Set(p.approvedRequestFingerprints), existing=new Map(Object.entries(p.approvedExistingEmbeds??{}));
+  const timeoutMs=deps.timeoutMs??15000;
+  const primitives=new Set(p.approvedPrimitives);
+  if(!page||!workspace||!principal||!/^S-1-5-80-(?:[0-9]{1,10}-){4}[0-9]{1,10}$/.test(gateway)||p.allowTrustedHtml!==true||!(deps.store instanceof CompositeMutationReceipts)||!approved.size||approved.size>256||[...approved].some(x=>!(/^[a-f0-9]{64}$/).test(x))||[...existing].some(([k,v])=>!token(k)||!canonicalId(v))||new Set([...existing.values()].map(canonicalId)).size!==existing.size||!Number.isSafeInteger(timeoutMs)||timeoutMs<1||timeoutMs>60000||!deps.credential.trim())throw Error("invalid composite policy");
+  const store=deps.store;
+  const client=new Client({auth:deps.credential,retry:false,timeoutMs,logger:()=>{},fetch:async(url,init)=>{
+    const target=new URL(url),method=init?.method?.toUpperCase(),route=target.pathname;
+    const id="[a-f0-9-]{32,36}";
+    const allowed=method==="GET"&&(route==="/v1/users/me"||new RegExp(`^/v1/(file_uploads|blocks|pages)/${id}$`,`i`).test(route)||new RegExp(`^/v1/blocks/${id}/children$`,`i`).test(route))||
+      method==="POST"&&(route==="/v1/file_uploads"||new RegExp(`^/v1/file_uploads/${id}/send$`,`i`).test(route))||
+      method==="PATCH"&&new RegExp(`^/v1/blocks/${id}(/children)?$`,`i`).test(route);
+    const list=method==="GET"&&route.endsWith("/children");
+    if(target.origin!=="https://api.notion.com"||target.username||target.password||target.hash||!allowed||(!list&&target.search)||[...target.searchParams.keys()].some(k=>k!=="page_size"&&k!=="start_cursor"))throw Error("composite provider route denied");
+    return fetch(target,{method,headers:init?.headers,body:init?.body,redirect:"error",signal:AbortSignal.timeout(timeoutMs)});
+  }});
+  const parentMatches=(v:R|undefined)=>{const parent=obj(v?.parent);return !!parent&&(same(parent.page_id,page)||same(parent.block_id,page));};
+  const captionOf=(v:R|undefined)=>{const c=obj(v?.embed)?.caption;return Array.isArray(c)?c.map(x=>String(obj(x)?.plain_text??obj(obj(x)?.text)?.content??"")).join(""):"";};
+  async function scan():Promise<R[]> {
+    const rows:R[]=[],cursors=new Set<string>(),ids=new Set<string>();let cursor:string|undefined;
+    for(let i=0;i<20;i++){
+      const res=await client.blocks.children.list({block_id:page!,page_size:100,...(cursor?{start_cursor:cursor}:{})});
+      if(!Array.isArray(res.results)||typeof res.has_more!=="boolean")throw Error("incomplete scan");
+      for(const item of res.results){const b=obj(item),id=canonicalId(b?.id);if(!b||!id||ids.has(id)||!parentMatches(b))throw Error("invalid member");ids.add(id);rows.push(b);}
+      if(!res.has_more)return rows;
+      if(typeof res.next_cursor!=="string"||!res.next_cursor||cursors.has(res.next_cursor))throw Error("incomplete scan");cursor=res.next_cursor;cursors.add(cursor);
+    }throw Error("scan bound");
+  }
+  return async(peer:AuthenticatedPipePeer|undefined,operation:unknown,payload:unknown,key:unknown,correlation:string):Promise<ProtectedMutationReply|undefined>=>{
+    if(!operationOk(operation)||!validCallerMutationKey(key)||!canonicalId(correlation))return;
+    const envelope={version:1 as const,operation,idempotency_key:key,correlation_id:correlation};
+    const refuse=()=>({...envelope,state:"refused" as const});
+    if(!peer||peer.transport!=="windows_named_pipe"||peer.remote!==false||peer.sid!==gateway)return {...envelope,state:"hold"};
+    const request=parse(operation,payload);if(!request||request.page!==page)return refuse();
+    const fp=compositeRequestFingerprint(operation,payload);if(!approved.has(fp)||!primitives.has("upload_file")||!primitives.has("append_blocks")||(operation==="reconcile_dashboard"&&!primitives.has("update_block")))return refuse();
+    let phases:CompositePhase[]=[],scope;
+    const outputs:Array<{id:string;metadata:unknown;byte_size:number;index:number;action:string}>=[];
+    try {
+      scope=parseWidgetReceiptScope(await client.users.me({}));if(scope.workspaceId!==workspace||scope.principalId!==principal)return refuse();
+      const target=obj(await client.pages.retrieve({page_id:page}));if(!same(target?.id,page)||target?.archived===true||target?.in_trash===true)return refuse();
+      const members=await scan(), seen=new Set<string>();
+      for(const v of request.visuals){
+        const rendered=renderVisualComponent(v.component_type,v.props),m=rendered.metadata;
+        if(!rendered.valid||!token(m.component_id)||!token(m.version)||seen.has(m.component_id)||!(/^[a-f0-9]{64}$/i).test(rendered.sha256)||Buffer.byteLength(rendered.html,"utf8")>1024*1024)return refuse();seen.add(m.component_id);
+        const tag=`[nn:id=${m.component_id};v=${m.version};sha=${m.sha256.slice(0,12)}${m.content_sha256?`;content=${m.content_sha256.slice(0,12)}`:""};gen=${m.generated_at}${typeof m.stale_after_seconds==="number"?`;stale=${m.stale_after_seconds}`:""}]`;
+        const caption=(v.caption?`${v.caption} `:"")+tag;
+        if(caption.length>2000||v.caption?.includes("[nn:"))return refuse();
+        const filename=`${m.component_id}-v${m.version}.html`,block=operation==="reconcile_dashboard"?canonicalId(existing.get(m.component_id)):undefined;
+        const matches=members.filter(b=>b.type==="embed"&&captionOf(b).includes(`[nn:id=${m.component_id};`));
+        if(block?(matches.length!==1||!same(matches[0].id,block)):matches.length!==0)return refuse();
+        const index=phases.length, desc=compositeDigest({page,block:block??null,filename,sha:rendered.sha256,caption});
+        let createWitness=false,sendWitness=false,attachWitness=false;
+        const uploadId=(prior:readonly CompositeEffect[])=>prior[index]?.id;
+        const readUpload=async(id:string,status:string)=>{const u=obj(await client.fileUploads.retrieve({file_upload_id:id}));return same(u?.id,id)&&u?.status===status&&u?.filename===filename&&u?.content_type==="text/html";};
+        const verifyBlock=async(id:string,upload:string)=>{const b=obj(await client.blocks.retrieve({block_id:id}));return same(b?.id,id)&&b?.type==="embed"&&parentMatches(b)&&captionOf(b)===caption&&same(obj(obj(b?.embed)?.file_upload)?.id,upload);};
+        phases.push({kind:"upload_create",descriptor:desc,send:async()=>{const u=await client.fileUploads.create({mode:"single_part",filename,content_type:"text/html"});createWitness=u.status==="pending";return u.id;},verify:async(id)=>createWitness&&await readUpload(id,"pending")});
+        phases.push({kind:"upload_send",descriptor:desc,send:async prior=>{const id=uploadId(prior);const u=await client.fileUploads.send({file_upload_id:id,file:{filename,data:new Blob([rendered.html],{type:"text/html"})}});sendWitness=same(u.id,id)&&u.status==="uploaded";return id;},verify:async(id)=>sendWitness&&await readUpload(id,"uploaded")});
+        phases.push({kind:block?"embed_update":"embed_append",descriptor:desc,beforeSend:async()=>{
+          // Read-only and independently bounded BEFORE the durable send permit.
+          // A late response must never invoke a PATCH.
+          const live=await scan(), current=live.filter(b=>b.type==="embed"&&captionOf(b).includes(`[nn:id=${m.component_id};`));
+          return block?current.length===1&&same(current[0].id,block)&&captionOf(current[0])===captionOf(matches[0]):current.length===0;
+        },send:async prior=>{
+          const upload=uploadId(prior),embed={type:"file_upload",file_upload:{id:upload},caption:[{type:"text",text:{content:caption}}]};
+          const b=block?obj(await client.blocks.update(asSdk<UpdateBlockBody>({block_id:block,embed}))):obj((await client.blocks.children.append(asSdk<AppendBlockBody>({block_id:page,children:[{type:"embed",embed}]}))).results?.[0]);
+          attachWitness=b?.type==="embed"&&(!block||same(b.id,block))&&same(obj(obj(b?.embed)?.file_upload)?.id,upload);
+          return b?.id;
+        },verify:async(id,prior)=>attachWitness&&await verifyBlock(id,uploadId(prior))});
+        outputs.push({id:m.component_id,metadata:m,byte_size:rendered.byte_size,index,action:block?"updated":"created"});
+      }
+    }catch{return refuse();}
+    const result=await executeComposite({store,scope,key,operation,fingerprint:fp,phases,timeoutMs});
+    if(result.kind!=="verified")return {...envelope,state:"hold",...(result.receiptId?{receipt_id:result.receiptId}:{})};
+    const completed=outputs.map(o=>({component_id:o.id,action:o.action,file_upload_id:result.effects[o.index].id,block_id:result.effects[o.index+2].id,metadata:o.metadata,byte_size:o.byte_size}));
+    return {...envelope,state:"settled",receipt_id:result.receiptId,result:{ok:true,data:operation==="render_visual_component"?{component_type:request.visuals[0].component_type,metadata:completed[0].metadata,byte_size:completed[0].byte_size,upload:{file_upload_id:completed[0].file_upload_id,block_id:completed[0].block_id,block_type:"embed"}}:{dashboard_id:request.dashboardId,non_atomic:true,reconciliation_required:false,completed_count:completed.length,completed,actions:completed,failed:[],failed_count:0}}};
+  };
+}

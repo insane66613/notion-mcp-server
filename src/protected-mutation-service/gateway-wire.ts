@@ -2,6 +2,7 @@ import type { ProtectedMutationReply, ProtectedMutationOperation } from "../coor
 import { canonicalId, MAX_MUTATION_FRAME_BYTES, canonicalGatewayWidgetIntent, canonicalTypedGatewayWidgetRequest, matchResolvedTypedIntent, MUTATION_OPERATION, TYPED_MUTATION_OPERATION } from "./protocol.js";
 import type { AuthenticatedPipePeer, createMutationHandler } from "./service.js";
 import { fingerprintWidgetIntent } from "../coordination/widget-identity.js";
+import type { createCompositeVisualHandler } from "./composite-visual.js";
 
 const operations: readonly ProtectedMutationOperation[] = ["create_view", "ensure_dashboard_widget", "apply_dashboard_manifest", "reconcile_dashboard", "render_visual_component"];
 const uuid = (id: string) => `${id.slice(0, 8)}-${id.slice(8, 12)}-${id.slice(12, 16)}-${id.slice(16, 20)}-${id.slice(20)}`;
@@ -9,7 +10,7 @@ const uuid = (id: string) => `${id.slice(0, 8)}-${id.slice(8, 12)}-${id.slice(12
 // Service-side frame adapter only. The native host must authenticate both
 // endpoints and pass peer metadata obtained from the actual Windows token.
 // This module never chooses a transport, creates a listener or reads secrets.
-export function createGatewayFrameHandler(handler: ReturnType<typeof createMutationHandler>) {
+export function createGatewayFrameHandler(handler: ReturnType<typeof createMutationHandler>, composite?: ReturnType<typeof createCompositeVisualHandler>) {
   return async (peer: AuthenticatedPipePeer | undefined, frame: Uint8Array): Promise<ProtectedMutationReply | undefined> => {
     let raw: Record<string, unknown>;
     try {
@@ -26,6 +27,11 @@ export function createGatewayFrameHandler(handler: ReturnType<typeof createMutat
     const correlation = canonicalId(raw.correlation_id);
     if (raw.version !== 1 || !operations.includes(operation) || typeof key !== "string" || !key.trim() || key.length > 256 || !correlation || typeof raw.correlation_id !== "string") return;
     const envelope = { version: 1 as const, operation, idempotency_key: key, correlation_id: raw.correlation_id };
+    if (operation === "apply_dashboard_manifest" || operation === "reconcile_dashboard" || operation === "render_visual_component") {
+      if (!composite) return { ...envelope, state: "refused" };
+      try { return await composite(peer, operation, raw.payload, key, raw.correlation_id); }
+      catch { return { ...envelope, state: "hold" }; }
+    }
     const resolvedInput = canonicalGatewayWidgetIntent(operation, raw.payload);
     const typed = resolvedInput ? undefined : canonicalTypedGatewayWidgetRequest(operation, raw.payload);
     if ((!resolvedInput && !typed) || (operation !== "create_view" && operation !== "ensure_dashboard_widget")) return { ...envelope, state: "refused" };
