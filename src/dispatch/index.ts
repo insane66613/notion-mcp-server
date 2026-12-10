@@ -16,6 +16,8 @@ import {
 } from "./protected-idempotency.js";
 import { admissionError, requestBudgetExhausted, requestBudgetForecast, withCompensationBudget, withItem, withRequest } from "./protected-storm.js";
 import { protectedRuntimeEnabled } from "./protected-runtime.js";
+import { gatewayProtectedMutationClient, requiresProtectedMutationWorker, sanitizeProtectedMutationPayload,
+  type ProtectedMutationOperation } from "../coordination/protected-mutation-client.js";
 import { withBoundedAdmission, completeAdmissionWindow } from "./admission-deadline.js";
 import { mapWithConcurrency } from "./concurrency.js";
 import { withCallContext } from "../services/call-context.js";
@@ -137,35 +139,73 @@ function ownIdempotencyKey(payload: unknown): string | undefined {
 const KEYED_VISUAL_MUTATIONS = new Set([
   "render_visual_component", "apply_dashboard_manifest", "reconcile_dashboard",
 ]);
-function requiresProtectedDashboardKey(operationName: string, payload: RawPayload): boolean {
-  if (operationName !== "create_view" && operationName !== "ensure_dashboard_widget" &&
-      !KEYED_VISUAL_MUTATIONS.has(operationName)) return false;
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
+async function routeProtectedMutation(def: OperationDef, raw: RawPayload): Promise<OperationResult | BatchResult> {
+  let payload: RawPayload;
+  try { payload = sanitizeProtectedMutationPayload(raw); }
+  catch { return { ok: false, error: { code: "protected_mutation_invalid_payload",
+    message: "Mutation payload is not bounded JSON.", send_state: "not_sent" } }; }
+  const key = ownIdempotencyKey(payload);
+  if (!key || key.length > 256) return { ok: false, error: {
+    code: "dashboard_idempotency_key_required",
+    message: "Protected Dashboard and visual publication require a stable idempotency_key before provider mutation.",
+    fix: "Preserve one non-secret key of at most 256 characters for this exact request.",
+    send_state: "not_sent",
+  } };
+  const admission = admissionError(payload);
+  if (admission) return { ok: false, error: admission };
+  const batch = isBatchPayload(payload);
   const envelope = payload as Record<string, unknown>;
-  const items = Array.isArray(envelope.items) ? envelope.items : [payload];
-  return items.some((item) => {
-    if (!item || typeof item !== "object" || Array.isArray(item)) return false;
-    const value = item as Record<string, unknown>;
-    // create_view is always mutating, even without view_id (ordinary views
-    // and create_database), and its schema has no dry_run field. Never allow
-    // an unknown dry_run:true to bypass the durable key before Zod strips it.
-    if (operationName === "create_view") return true;
-    if (value.dry_run === true) return false;
-    if (operationName === "render_visual_component") {
-      return typeof value.attach_to_page_id === "string" && value.attach_to_page_id.trim().length > 0;
+  if (batch && !def.batchable) return { ok: false, error: { code: "not_batchable",
+    message: `Operation "${def.name}" does not support batch mode.` } };
+  if (!batch && Object.prototype.hasOwnProperty.call(envelope, "resume_pending"))
+    return { ok: false, error: { code: "single_resume_pending_unsupported",
+      message: "resume_pending is only supported on explicit non-atomic batch envelopes." } };
+  if (batch && ((envelope.atomic !== undefined && typeof envelope.atomic !== "boolean") ||
+      (envelope.resume_pending !== undefined && (envelope.resume_pending !== true || envelope.atomic === true))))
+    return { ok: false, error: { code: "resume_not_authorized",
+      message: "Protected batch options are invalid or request unsafe resume." } };
+  const rawItems = batch ? (payload as BatchPayload).items : [payload];
+  const parsedItems: unknown[] = [];
+  for (const item of rawItems) {
+    const parsed = def.schema.safeParse(item);
+    if (!parsed.success) return { ok: false, error: buildValidationError(def, parsed.error) };
+    const params = parsed.data as Record<string, unknown>;
+    const required: string[] = [];
+    if (def.name === "create_view" && params.create_database) {
+      if (batch && envelope.atomic === true) return { ok: false, error: {
+        code: "atomic_linked_database_unsupported", message: "Atomic linked database creation is unsupported.",
+      } };
+      required.push("append_blocks");
     }
-    if (operationName === "apply_dashboard_manifest" || operationName === "reconcile_dashboard") {
-      const manifest = value.manifest;
-      if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) return false;
-      const m = manifest as Record<string, unknown>;
-      return operationName === "apply_dashboard_manifest"
-        ? Boolean(m.banner_callout || (Array.isArray(m.tabs) && m.tabs.length) ||
-            (Array.isArray(m.visuals) && m.visuals.length) ||
-            (Array.isArray(m.native_views) && m.native_views.length))
-        : Boolean(Array.isArray(m.visuals) && m.visuals.length);
+    if (def.name === "apply_dashboard_manifest" && params.dry_run !== true) {
+      const manifest = params.manifest as Record<string, unknown>;
+      if (manifest.banner_callout || (manifest.tabs as unknown[] | undefined)?.length ||
+          (manifest.visuals as unknown[])?.length || (manifest.native_views as unknown[])?.length)
+        required.push("append_blocks");
+      if ((manifest.visuals as unknown[])?.length) required.push("upload_file");
+      if ((manifest.native_views as unknown[])?.length) required.push("create_view");
     }
-    return typeof value.view_id === "string" && value.view_id.trim().length > 0;
-  });
+    if (def.name === "reconcile_dashboard" && params.dry_run !== true)
+      required.push("upload_file", "append_blocks", "update_block");
+    if (def.name === "render_visual_component" && params.attach_to_page_id)
+      required.push("upload_file", "append_blocks");
+    const denied = required.find(name => !isOperationAllowed(name));
+    if (denied) return { ok: false, error: operationNotAllowedError(denied) };
+    parsedItems.push(parsed.data);
+  }
+  // The worker owns the complete batch including any compensation. Never
+  // run gateway handlers, local idempotency admission or direct rollback.
+  const sanitized = batch ? {
+    items: parsedItems, atomic: envelope.atomic === true,
+    ...(envelope.resume_pending === true ? { resume_pending: true } : {}),
+    ...(envelope.concurrency !== undefined ? { concurrency: envelope.concurrency } : {}),
+  } : parsedItems[0];
+  const result = await gatewayProtectedMutationClient(def.name as ProtectedMutationOperation, sanitized, key);
+  if (!batch) {
+    const { idempotency_key: _key, ...params } = envelope;
+    return withWarning(result, unknownKeyWarning(def, params));
+  }
+  return result;
 }
 
 export async function dispatch(
@@ -190,13 +230,16 @@ async function dispatchWithinRequest(
     return { ok: false, error: operationNotAllowedError(operationName) };
   }
 
-  if (protectedRuntimeEnabled() && requiresProtectedDashboardKey(operationName, payload) &&
-      ownIdempotencyKey(payload) === undefined) {
-    return { ok: false, error: {
-      code: "dashboard_idempotency_key_required",
-      message: "Protected Dashboard and visual publication require a stable idempotency_key before provider mutation.",
-      fix: "Preserve one non-secret key for the exact visual/dashboard request across retries and restart reconciliation.",
-    } };
+  // Inspect candidate payloads before classification; inherited/accessor
+  // properties must not turn an ostensibly read-only request into a write.
+  if (operationName === "create_view" || operationName === "ensure_dashboard_widget" ||
+      KEYED_VISUAL_MUTATIONS.has(operationName)) {
+    try { payload = sanitizeProtectedMutationPayload(payload); }
+    catch { return { ok: false, error: { code: "protected_mutation_invalid_payload",
+      message: "Mutation payload is not bounded JSON.", send_state: "not_sent" } }; }
+  }
+  if (requiresProtectedMutationWorker(operationName, payload, protectedRuntimeEnabled())) {
+    return routeProtectedMutation(def, payload);
   }
 
   if (protectedRuntimeEnabled()) {

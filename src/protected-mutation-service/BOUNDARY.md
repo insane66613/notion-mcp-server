@@ -1,0 +1,127 @@
+# Protected Dashboard mutation service — source-only / NOT ENABLED
+
+Lane A reuses DashboardWidgetReceipts and executeWidgetCreate. No SCM
+registration, listener, credential read, ACL changes or live Notion writes.
+This source is deliberately not wired into production. The current gateway's
+general-purpose credential can bypass a local pipe; a new process alone does
+not isolate provider authority.
+
+## Required Windows host and custody
+
+* Separate SCM virtual account NT SERVICE\\NotionDashboardMutation, its
+  resolved S-1-5-80 service SID, restricted service privileges, no interactive
+  logon, no inherited gateway credential environment. Verify the actual
+  process token user SID and enabled service SID against operator-approved
+  values, not a username, PID, command line, or process-supplied string.
+* Operator-owned immutable executable, runtime dependencies, policy and
+  service configuration; gateway cannot write/replace the files or ancestors,
+  change SCM configuration, read the dedicated credential, or modify the
+  protected ledger/sidecars/parents. Verify local fixed volume, reparse-point
+  exclusion, effective ACL/owner/delete-child rights, and service token.
+  Admin/SYSTEM remains an explicit trusted operator boundary.
+* Native CreateNamedPipeW with an explicit security descriptor; grant the
+  service SID exclusive creation, exact approved gateway service SID only
+  the required read/write data and synchronization rights (not generic write
+  or FILE_CREATE_PIPE_INSTANCE); reject remote clients on every instance via
+  PIPE_REJECT_REMOTE_CLIENTS, reserve first instance with
+  FILE_FLAG_FIRST_PIPE_INSTANCE, fail closed on collisions. No TCP fallback.
+* Frame: one bounded 32-bit LE length (1..8192 bytes) and exact compact UTF-8
+  JSON per authenticated connection, no extra bytes; bounded read deadline
+  and concurrency. Verify peer with ImpersonateNamedPipeClient after reading
+  that message, OpenThreadToken and TokenUser (exact approved gateway virtual
+  account SID); reject missing/invalid/anonymous token and remote connection.
+  Always RevertToSelf before accessing policy, ledger or provider; on revert
+  failure terminate without mutation. Native host supplies peer metadata to
+  handleFrame; NEVER derive it from the JSON. Authentication, framing and
+  service bootstrap are mandatory missing native work, not implemented by
+  Node net.createServer. Do not accept a gateway-generated attestation.
+* Gateway must independently authenticate the service endpoint (server token
+  or protected authenticated handshake) and correlate responses; disconnect,
+  timeout, or unavailable service is HOLD, never a local write fallback.
+
+## Provider authorization and ledger gates
+
+The service must receive its own dedicated Notion integration credential via
+operator-provisioned, service-SID-protected storage. It must be scoped to the
+approved workspace, bot, dashboard and data source. Gateway credentials must
+be provider-denied INSERT/UPDATE for the protected resources (including every
+alternate credential/route it can reach). Notion create-view requires both
+insert and update capabilities; a general writer connected to the same
+resources cannot enforce this isolation. If other gateway features require
+equivalent write authority on those resources, they too must move behind a
+protected service policy, or enablement remains HOLD. Do not rotate, read or
+reuse any existing credential in this lane.
+
+Before enablement: prove identity using users.me on the actual service client;
+prove the gateway cannot create the same widget directly; native fake-provider
+and disposable authorized provider acceptance are separate gates. Lane B must
+safely preserve predecessor receipt scope when the dedicated integration
+changes bot identity; old unresolved sends must remain blocked. Open only the
+approved existing schema-v2 database after migration; no production bootstrap,
+reset or competing writer. Unknown send stays HOLD; no exactly-once claim.
+
+## V1 wire agreement (proposed; manager must reconcile Lane C)
+
+Fields version=1, operation=dashboard.widget_create, payload, idempotency_key,
+correlation_id. Payload contains only view_id, data_source_id, name, type=table.
+The service independently validates the entire frame and checks target, exact
+approved intent fingerprint, peer SID and authenticated provider identity.
+The idempotency key is the existing fingerprintWidgetIntent SHA-256 of the
+canonical payload (dashless lowercase IDs); correlation_id is a non-nil UUID,
+not an authority or replay grant. No user-supplied principal/token/ACK/callback.
+Unknown fields, duplicate keys, malformed UTF-8, wrong version, oversize
+frames and unsupported fields are rejected before provider access. Result
+carries the validated canonical correlation ID; a known receipt is never
+replayed just because a new correlation ID is presented.
+
+V1 is intentionally limited to minimal table widgets. Advanced configurations,
+placement, sorts, filters and additional operations remain HOLD pending reuse
+of the shared canonical view verification/schema code and exact policy review.
+The SDK adapter performs actual CREATE/retrieve on its own isolated Client,
+with retry:false and redirect rejection. No native pipe or live provider test
+has been performed. The fake IPC peer is only an in-process test fixture.
+
+Sources: pinned repository package-lock and installed @notionhq/client 5.32.0
+Client.d.ts/Client.js; Context7 lookup returned unrelated libraries, so used
+version-matched installed SDK and official documentation:
+https://developers.notion.com/reference/create-view
+https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-createnamedpipea
+https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights
+https://learn.microsoft.com/en-us/windows/win32/api/namedpipeapi/nf-namedpipeapi-impersonatenamedpipeclient
+
+## Direct integration checkpoint 2026-12-10 (supersedes source-only transport status above)
+
+The narrow gateway envelope now maps `create_view` / `ensure_dashboard_widget`
+for a minimal table widget to the existing durable intent protocol. The caller
+key must equal the canonical intent SHA-256; arbitrary caller keys need a
+separately reviewed durable mapping. Advanced configuration, batch and other
+composite operations remain refused; no dropped fields or local provider fallback.
+A verified reply binds operation, key, correlation, target, source, name, type
+and provider ID. The fingerprint witness is the ledger's actual identity,
+not a fabricated receipt UUID. Existing verified receipts conservatively HOLD;
+full `ensure` existing-object semantics still require native readback.
+
+Native component source: `native/protected-mutation-pipe/`. It implements
+exclusive named-pipe creation, a protected explicit DACL, remote-client
+rejection, actual token identity at identification level and fail-fast revert,
+server process/token verification before sending, bounded request/reply frames,
+private inherited stdio to the child, and SCM-only lifecycle dispatch. The
+runtime checks distinct service-shaped account SIDs; the proposed SCM name
+`NotionAwkoyDashboardMutation` is NOT an installed or approved release identity.
+The test fixture runs on the current Windows user with a disposable pipe and
+explicit synthetic SID adaptation for the fake-provider child. It independently
+records exactly one fake provider invocation across an original request and a
+repeat. It is not a cross-account, live Notion, or installed SCM acceptance test.
+
+Production bootstrap remains intentionally unbound. It must validate the exact
+operator-pinned executable/runtime/module hashes, protected path/ACL and SCM
+configuration, enabled service token, dedicated provider credential and target
+permissions, historical receipt migration, and the authenticated gateway binding.
+The current gateway runs under the interactive user, not the proposed distinct
+virtual service identity. No generic environment-selected transport, credential
+or production ledger initialization is authorized. No automatic fallback or replay.
+The .NET project restore failed on this host; direct Roslyn compilation with the
+installed .NET 9 reference assemblies and native fixture passed, which does not
+substitute for a reproducible protected release build. Full historical operation
+regressions remain a release blocker; do not weaken legacy assertions to enable
+this partial implementation.

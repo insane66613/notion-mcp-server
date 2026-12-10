@@ -3,6 +3,7 @@ import { closeSync, lstatSync, openSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { planLegacyWidgetMigration, type LegacyProof, type MigratedWidget } from "./dashboard-widget-receipt-migration.ts";
 
 // Single trusted local filesystem, single persistent database, cooperating processes.
 // No cross-host, network filesystem, backup/restore, or hostile directory guarantees.
@@ -160,7 +161,23 @@ export class DashboardWidgetReceipts {
     this.fileId = fileId;
   }
 
+  // Offline, operator-owned initialization of a NEW database only. Validation
+  // happens before exclusive creation; schema and imported rows commit together.
+  // Never use this as an MCP mutation or as automatic runtime startup recovery.
+  static migrateLegacy(options: LedgerOptions, raw: Buffer, proof: LegacyProof):
+    { kind: "opened"; ledger: DashboardWidgetReceipts } | Refusal {
+    if (options.mode !== "initialize") return refused("invalid_input_or_scope");
+    try {
+      const rows = planLegacyWidgetMigration(raw, proof);
+      return this.openInternal(options, rows);
+    } catch { return refused("backend_unavailable"); }
+  }
+
   static open(options: LedgerOptions): { kind: "opened"; ledger: DashboardWidgetReceipts } | Refusal {
+    return this.openInternal(options);
+  }
+
+  private static openInternal(options: LedgerOptions, migrated?: MigratedWidget[]): { kind: "opened"; ledger: DashboardWidgetReceipts } | Refusal {
     const SQLite = loadSQLite();
     if (!SQLite) return refused("unsupported_runtime");
     let db: DatabaseSync | undefined;
@@ -186,6 +203,7 @@ export class DashboardWidgetReceipts {
       if (fixed.mode === "initialize") {
         db.exec(receiptDDL + ";" + conflictDDL + `; PRAGMA application_id=${APP_ID}; PRAGMA user_version=${SCHEMA_VERSION}`);
       }
+        if (migrated) ledger.importHistory(migrated);
       ledger.checkSchema();
       if (db.prepare("PRAGMA quick_check").get()?.quick_check !== "ok") throw new Error("database check failed");
       db.exec("COMMIT");
@@ -196,6 +214,30 @@ export class DashboardWidgetReceipts {
       return refused("backend_unavailable");
     }
   }
+
+  private importHistory(rows: MigratedWidget[]): void {
+    const gates = new Map<string, { id: Identity; row: Row }>();
+    const insert = this.db.prepare("INSERT INTO widget_receipts (workspace,principal,widget_key,version,fingerprint,owner,token,epoch,state,provider_id) VALUES (?,?,?,?,?,?,?,?,?,?)");
+    for (const item of rows) {
+      const id = identity(item.scope, item.key, this.options.verifyScope);
+      const fp = validFingerprint(item.fingerprint);
+      const gate = dashboardGate(id, item.key);
+      const gateKey = JSON.stringify(params(gate));
+      const prior = gates.get(gateKey);
+      const row: Row = { version: fp.version, fingerprint: fp.sha256, owner: uuid(randomUUID()),
+        token: digest(uuid(randomUUID())), epoch: (prior?.row.epoch ?? 0) + 1,
+        state: item.state, provider_id: item.providerId };
+      // No imported row gets a recoverable PREPARED/ACK lease. An unresolved
+      // Dashboard remains blocked even if later rows have verified effects.
+      insert.run(...params(id), row.version, row.fingerprint, row.owner, row.token, row.epoch, row.state, row.provider_id);
+      if (!prior || prior.row.state === "VERIFIED" || row.state === "AMBIGUOUS")
+        gates.set(gateKey, { id: gate, row });
+    }
+    for (const { id, row } of gates.values()) {
+      insert.run(...params(id), row.version, row.fingerprint, row.owner, row.token, row.epoch, row.state, row.provider_id);
+    }
+  }
+
 
   close(): void {
     if (this.usable) { this.usable = false; this.db.close(); }
@@ -262,6 +304,10 @@ export class DashboardWidgetReceipts {
         if (!matches(current, fp!)) return this.conflict(id, current, fp!);
         return { kind: current.state === "VERIFIED" ? "verified" : "hold", receipt: receipt(current) };
       }
+      // Do not allow a migrated or existing logical name to be recreated by
+      // switching authenticated principals in the same workspace.
+      if (this.db.prepare("SELECT 1 FROM widget_receipts WHERE workspace=? AND widget_key=? AND principal<>?").get(id.workspace, id.key, id.principal))
+        return refused("stale_or_invalid_transition");
       const gateId = dashboardGate(id, key);
       const previousGate = this.read(gateId);
       // Only independently verified completion of the prior Dashboard CREATE

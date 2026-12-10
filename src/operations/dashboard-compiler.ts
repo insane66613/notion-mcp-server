@@ -4,7 +4,8 @@ import { isOperationAllowed } from "./access.js";
 import type { OperationResult } from "./types.js";
 import { getClient } from "../services/notion.js";
 import { tryHandler } from "../utils/handler.js";
-import { asSdk, type CreateViewBody } from "../utils/notion-types.js";
+import { protectedMutationDirectHold, requiresProtectedMutationWorker } from "../coordination/protected-mutation-client.js";
+import { protectedRuntimeEnabled } from "../dispatch/protected-runtime.js";
 import { notionId } from "../schema/id.js";
 import { appendBlockTree } from "../utils/write-blocks.js";
 import { stableStringify } from "../utils/stable-json.js";
@@ -348,15 +349,8 @@ register({
       };
     }
 
-    // A manifest is not a trusted widget creation adapter. Fail before ANY write
-    // rather than routing dashboard_widget CREATE around the durable admission ledger.
-    if (manifest.native_views.some((view) => view.mode === "dashboard_widget")) {
-      return { ok: false, error: {
-        code: "widget_runtime_not_attested",
-        message: "Dashboard widget creation requires verified runtime ledger admission, unavailable through apply_dashboard_manifest.",
-        fix: "Use a separately verified widget creation path after protected runtime attestation.",
-      } };
-    }
+    if (requiresProtectedMutationWorker("apply_dashboard_manifest", { manifest, dry_run }, protectedRuntimeEnabled()))
+      return protectedMutationDirectHold();
 
     // A composite grant does not authorize its nested primitive writes.
     // Evaluate the complete dependency set before the first provider mutation.
@@ -453,35 +447,6 @@ register({
         }
       } catch {
         failed.push({ step: "html_visual", id: v.component_id, error: "write_outcome_unverified" });
-      }
-    }
-
-    for (const nv of manifest.native_views) {
-      if (failed.length) break;
-      try {
-        const body = {
-          data_source_id: nv.data_source_id,
-          ...(nv.mode === "dashboard_widget" && nv.dashboard_view_id
-            ? { view_id: nv.dashboard_view_id }
-            : {
-                create_database: {
-                  parent: { type: "page_id" as const, page_id: manifest.target_page_id },
-                  ...(nv.show_data_source_title !== undefined
-                    ? { show_data_source_title: nv.show_data_source_title }
-                    : {}),
-                },
-              }),
-          name: nv.name,
-          type: nv.type,
-          ...(nv.filter ? { filter: nv.filter } : {}),
-          ...(nv.quick_filters ? { quick_filters: nv.quick_filters } : {}),
-          ...(nv.sorts ? { sorts: nv.sorts } : {}),
-          ...(nv.configuration ? { configuration: nv.configuration } : {}),
-        };
-        const createdView = await notion.views.create(asSdk<CreateViewBody>(body));
-        completed.push({ step: "native_view", id: nv.id, result: { view_id: createdView.id } });
-      } catch {
-        failed.push({ step: "native_view", id: nv.id, error: "write_outcome_unverified" });
       }
     }
 
@@ -616,6 +581,8 @@ register({
       message: check.errors.join("; "),
       fix: "Correct the manifest before dashboard reconciliation.",
     } };
+    if (requiresProtectedMutationWorker("reconcile_dashboard", { manifest, dry_run }, protectedRuntimeEnabled()))
+      return protectedMutationDirectHold();
     if (!dry_run && manifest.visuals.length) {
       const denied = ["upload_file", "append_blocks", "update_block"].find((op) => !isOperationAllowed(op));
       if (denied) return { ok: false, error: {
