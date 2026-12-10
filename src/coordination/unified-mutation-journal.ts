@@ -77,7 +77,7 @@ function validateLegacy(proof: MigrationWitness | undefined): { sha: string; cou
   return { sha: proof.sha256, count: proof.count,
     fenced: proof.count > 0 || Object.keys(raw.target_claims).length > 0 };
 }
-export class UnifiedMutationJournal {
+class UnifiedMutationJournal {
   private usable = true;
   private constructor(private readonly db: DatabaseSync, private readonly options: JournalOptions,
     private readonly file: string, private readonly witness: string) {}
@@ -385,3 +385,11 @@ export class UnifiedMutationJournal {
   }
   close():void { if(this.usable){this.usable=false;this.db.close();} }
 }
+// The class and its constructor are never runtime exports. The only public
+// source-only API is a non-operational provision/inspection facade. A separate
+// native, receipt-verified owner must introduce any future operational opener.
+export type { UnifiedMutationJournal };
+export const JournalProvisioning = Object.freeze({
+  open(options: JournalOptions): JournalOpen { return UnifiedMutationJournal.open(options); },
+  inspectProvisioning(options: JournalOptions) { return UnifiedMutationJournal.inspectProvisioning(options); }
+});

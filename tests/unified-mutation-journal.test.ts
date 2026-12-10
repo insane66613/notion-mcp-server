@@ -5,20 +5,33 @@ import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync,
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { describe, expect, it, vi } from "vitest";
-import { CommitOutcomeUnknown } from "../src/coordination/unified-mutation-journal.js";
-import { UnifiedMutationJournal, type JournalOptions, type MigrationWitness } from "../src/coordination/unified-mutation-journal.js";
+import { afterAll, describe, expect, it, vi } from "vitest";
+import { transformSync } from "esbuild";
+import { JournalProvisioning, type JournalOptions, type MigrationWitness } from "../src/coordination/unified-mutation-journal.js";
+type UnifiedMutationJournal = import("../src/coordination/unified-mutation-journal.js").UnifiedMutationJournal;
+// Test-only compiled copy of the exact source. Its injected constructor export
+// is never included in src/, the package build, or any production imports.
+const unitDir=realpathSync.native(mkdtempSync(path.join(tmpdir(),"pr39-journal-unit-only-")));
+const sourceCode=readFileSync(path.resolve("src/coordination/unified-mutation-journal.ts"),"utf8");
+const marker="class UnifiedMutationJournal {";
+if(sourceCode.split(marker).length!==2)throw Error("journal source fixture marker mismatch");
+const injectedSource=sourceCode.replace(marker,"export class UnifiedMutationJournal {")
+  .replace("export type { UnifiedMutationJournal };","");
+const compiled=transformSync(injectedSource,{loader:"ts",format:"esm",target:"node22"}).code;
+const unitPath=path.join(unitDir,"unified-mutation-journal-unit.mjs");
+writeFileSync(unitPath,compiled);
+const unitModuleUrl=pathToFileURL(unitPath).href;
+const {UnifiedMutationJournal,CommitOutcomeUnknown}=await import(unitModuleUrl);
+afterAll(()=>rmSync(unitDir,{recursive:true,force:true}));
 const id = () => randomUUID().replace(/-/g, "");
 const hash = (s:string) => createHash("sha256").update(s).digest("hex");
-// This helper exercises internal journal transitions in unit tests only.
-// The released open() API must refuse operational access without the native
-// operator receipt; no bypass factory is exported by src/.
+// Only the separately transpiled test module can issue an untrusted unit
+// instance; the source-only production facade cannot expose this constructor.
 function offlineUnitJournal(options:JournalOptions):UnifiedMutationJournal {
   const db=new DatabaseSync(options.databasePath);
   db.exec("PRAGMA foreign_keys=ON;PRAGMA synchronous=FULL;PRAGMA trusted_schema=OFF");
   const st=statSync(options.databasePath);
-  const ctor=UnifiedMutationJournal as unknown as new(db:DatabaseSync,options:JournalOptions,file:string,witness:string)=>UnifiedMutationJournal;
-  return new ctor(db,options,options.databasePath,String(st.dev)+":"+String(st.ino));
+  return new UnifiedMutationJournal(db,options,options.databasePath,String(st.dev)+":"+String(st.ino));
 }
 function setup(historical=false, targetClaims:Record<string,string>={}) {
   const dir=realpathSync.native(mkdtempSync(path.join(tmpdir(),"pr39-v4-journal-")));
@@ -45,6 +58,24 @@ function setup(historical=false, targetClaims:Record<string,string>={}) {
     dispose(){journal.close();rmSync(dir,{recursive:true,force:true});}};
 }
 describe("offline no-replace journal provisioning",()=>{
+  it("exports no production journal constructor or authority bypass",async()=>{
+    const production=await import("../src/coordination/unified-mutation-journal.js");
+    expect(Object.hasOwn(production,"UnifiedMutationJournal")).toBe(false);
+    expect(Object.hasOwn(production,"JournalProvisioning")).toBe(true);
+    expect(Object.hasOwn(JournalProvisioning,"admit")).toBe(false);
+    const sourceUrl=pathToFileURL(path.resolve("src/coordination/unified-mutation-journal.ts")).href;
+    const code=[
+      "import * as prod from "+JSON.stringify(sourceUrl)+";",
+      "if(Object.hasOwn(prod,'UnifiedMutationJournal'))process.exit(12);",
+      "if(typeof prod.JournalProvisioning?.open!=='function')process.exit(13);",
+      "if(typeof prod.JournalProvisioning?.inspectProvisioning!=='function')process.exit(14);",
+      "process.exit(25);"
+    ].join("\n");
+    const child=spawnSync(process.execPath,["--experimental-transform-types","--input-type=module","-e",code],
+      {encoding:"utf8",timeout:10000});
+    expect(child.status,child.stderr).toBe(25);
+  });
+
   it("never issues an operational journal before a native operator receipt",()=>{
     const f=setup();
     try {
@@ -249,7 +280,7 @@ describe("PR39 v4 single-transaction migration candidate",()=>{
 it("actual child process exit after CALL_STARTED cannot grant another CREATE",()=>{
   const f=setup();let reopened:UnifiedMutationJournal|undefined;
   try {
-    const moduleUrl=pathToFileURL(path.resolve("src/coordination/unified-mutation-journal.ts")).href;
+    const moduleUrl=unitModuleUrl;
     const code=[
       "import {UnifiedMutationJournal} from "+JSON.stringify(moduleUrl)+";",
       "const scope="+JSON.stringify(f.scope)+";",
@@ -372,7 +403,7 @@ describe("review repair: transaction and identity boundaries",()=>{
 it("actual child process exits after committed provider ACK; fresh process settles without its permit",async()=>{
   const f=setup();let reopened:UnifiedMutationJournal|undefined;
   try{
-    const moduleUrl=pathToFileURL(path.resolve("src/coordination/unified-mutation-journal.ts")).href;
+    const moduleUrl=unitModuleUrl;
     const effect=id(),request=f.intent("post-crash");
     const code=[
       "import {UnifiedMutationJournal} from "+JSON.stringify(moduleUrl)+";",
