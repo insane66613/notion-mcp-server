@@ -59,8 +59,9 @@ var key = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Syste
 var opts = new System.Text.Json.JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 byte[] Request() => System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { version = 1, operation = "ensure_dashboard_widget", payload = intent, idempotency_key = key, correlation_id = Guid.NewGuid().ToString() }, opts);
 name = Name();
+var channel = new StdioWorkerChannel(nodePath, workerScript, root);
 using (var server = NativePipe.CreateServer(name, sid, sid))
-using (var channel = new StdioWorkerChannel(nodePath, workerScript, root))
+using (channel)
 {
     async Task<byte[]> Handler(string actual, byte[] frame, CancellationToken stop) {
         if (actual != sid) throw new UnauthorizedAccessException("fixture peer mismatch");
@@ -78,6 +79,7 @@ using (var channel = new StdioWorkerChannel(nodePath, workerScript, root))
     using var repeated = System.Text.Json.JsonDocument.Parse(result);
     Check(repeated.RootElement.GetProperty("state").GetString() == "hold", "native retry held by durable worker ledger");
 }
+Check(channel.VerifiedTreeDrained, "suspended job child and descendants verified drained");
 var newFixtures = Directory.GetDirectories(root, "qa-integration-native-worker-*").Where(x => !priorFixtures.Contains(x)).ToArray();
 if (newFixtures.Length != 1) throw new Exception("fixture identity ambiguous");
 using (var evidence = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(Path.Combine(newFixtures[0], "fixture-receipt.json"))))

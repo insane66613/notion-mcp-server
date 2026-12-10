@@ -331,3 +331,35 @@ legacy JSON journal remains unquiesced, with historical unknown effects.
 Do not deploy, restart, merge, relax tests, synthesize a native witness or
 resume/replay an indeterminate provider operation on the strength of these
 source-only transaction tests.
+## Suspended native worker custody checkpoint
+
+A new native source-only implementation uses CreateProcessW with
+CREATE_SUSPENDED + EXTENDED_STARTUPINFO_PRESENT. A strict three-handle
+PROC_THREAD_ATTRIBUTE_HANDLE_LIST passes only child stdin/stdout/stderr.
+The host creates a Job Object with KILL_ON_JOB_CLOSE, assigns the exact
+suspended process kernel handle and verifies membership before ResumeThread.
+No time-of-check launch window exists between Process.Start and job assignment.
+The child receives only the SystemRoot environment variable, not inherited
+provider credentials, NODE_OPTIONS or proxy settings. The already-existing
+stdio channel now uses this fail-closed suspended-launch implementation.
+
+On unknown response, cancellation or unexpected transport failure, the
+channel becomes permanently unusable and attempts to terminate its exact job;
+it never resubmits. Disposal waits for the exact kernel process and queries the
+still-open job handle until ActiveProcesses is zero before publishing a
+VerifiedTreeDrained local fact. Parent process IDs are never used as exclusion
+proof. The native QA fixture exercises a real strict handler with one fake
+provider call across a retry, and a second dedicated suite tests job assignment,
+restricted stdout transport, a concurrently live descendant, forced tree drain,
+post-disposal denial and uncertain-response cancellation. The native fixture
+must not be mistaken for a live Notion/provider acceptance witness.
+
+The source does not create an SCM executable, service identity, protected
+credential store, operator-signed immutable release, or gateway SID binding.
+The native Job Object proof applies to processes launched by THIS custody
+instance only; it does not prove exclusion of any older unowned host or worker.
+Historical unknowns remain in the incumbent JSON journal. No recovery callback
+may be enabled from a process PID, timeout, simulated fixture result or a
+job handle not demonstrably associated with that exact old execution owner.
+The full legacy compatibility regression and comprehensive Copilot review
+remain mandatory. No production service was restarted, installed or activated.
