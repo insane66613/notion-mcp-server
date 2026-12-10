@@ -38,7 +38,7 @@ function setup(state="completed",phaseStatus="response_verified",claim=false){
   const stores=openChildren("initialize");
   const openGate=(mode:LedgerOptions["mode"],children=stores,host?:Parameters<typeof UnifiedMutationAdmission.open>[2])=>{const r=UnifiedMutationAdmission.open(options("gate.sqlite",mode),children,host);if(r.kind!=="opened")throw Error("gate open");handles.push(r.admission);return r.admission;};
   const gate=openGate("initialize");
-  const widgetHandler=(admission:UnifiedMutationAdmission|undefined,create=vi.fn(async()=>providerId),verify=vi.fn(async()=>true))=>createMutationHandler({policy:{gatewaySid:peer.sid,workspaceId,principalId,dashboardId:dashboard,dataSourceId:source,approvedIntentFingerprints:[fp.fingerprint.sha256,fp2.fingerprint.sha256]},provider:{identity:async()=>identity,createWidget:create,verifyWidget:verify},ledger:stores.widgets,callerKeys:stores.keys,unifiedAdmission:admission,timeoutMs:1000});
+  const widgetHandler=(admission:UnifiedMutationAdmission|undefined,create=vi.fn(async()=>providerId),verify=vi.fn(async()=>true),beforeCreate?:()=>Promise<string|{existingProviderId:string}|undefined>)=>createMutationHandler({policy:{gatewaySid:peer.sid,workspaceId,principalId,dashboardId:dashboard,dataSourceId:source,approvedIntentFingerprints:[fp.fingerprint.sha256,fp2.fingerprint.sha256]},provider:{identity:async()=>identity,createWidget:create,verifyWidget:verify,...(beforeCreate?{beforeCreate}:{})},ledger:stores.widgets,callerKeys:stores.keys,unifiedAdmission:admission,timeoutMs:1000});
   const compositeHandler=(admission:UnifiedMutationAdmission|undefined)=>createCompositeVisualHandler({policy:{gatewaySid:peer.sid,workspaceId,principalId,pageId:page,allowTrustedHtml:true,approvedRequestFingerprints:[visualFp],approvedPrimitives:["upload_file","append_blocks","update_block"]},store:stores.composites,credential:"fixture-not-live",unifiedAdmission:admission,timeoutMs:1000});
   const rows=()=>{const d=new DatabaseSync(options("gate.sqlite").databasePath,{readOnly:true});try{return d.prepare("SELECT state,operation,effect_id FROM unified_jobs ORDER BY rowid").all();}finally{d.close();}};
   return {dir,options,stores,gate,proof,openChildren,openGate,widgetHandler,compositeHandler,rows,dispose(){vi.unstubAllGlobals();for(const h of handles.reverse())h.close();rmSync(dir,{recursive:true,force:true});}};
@@ -53,6 +53,20 @@ function fakeComposite(uncertain=false){const writes:string[]=[],uploads=new Map
 const makeClient=(f:ReturnType<typeof setup>,create?:()=>Promise<unknown>,verify?:()=>Promise<boolean>)=>{const frame=createUnifiedGatewayFrameHandler(f.widgetHandler(f.gate,create as any,verify as any),f.compositeHandler(f.gate));return createProtectedMutationClient(r=>frame(peer,Buffer.from(JSON.stringify(r))),10000);};
 
 describe("unified worker admission",()=>{
+  it("commits a verified existing Dashboard widget without CREATE and releases unified admission",async()=>{
+    const f=setup();const create=vi.fn(async()=>providerId);const verify=vi.fn(async()=>true);
+    try {
+      const widget=f.widgetHandler(f.gate,create,verify,async()=>({existingProviderId:providerId}));
+      const frame=createUnifiedGatewayFrameHandler(widget,f.compositeHandler(f.gate));
+      const client=createProtectedMutationClient(r=>frame(peer,Buffer.from(JSON.stringify(r))),10000);
+      expect(await client("ensure_dashboard_widget",intent,"adopt-existing")).toMatchObject({ok:true,data:{action:"existing",verified:true}});
+      expect(create).not.toHaveBeenCalled();
+      expect(verify).toHaveBeenCalledTimes(1);
+      expect(f.stores.widgets.inspect(scope,fp.key)).toMatchObject({kind:"observed",receipt:{state:"VERIFIED",providerId}});
+      expect(f.rows()).toMatchObject([{state:"VERIFIED",operation:"ensure_dashboard_widget"}]);
+      expect(f.gate.admit(scope,"next-action","render_visual_component",visualFp)).toBeDefined();
+    } finally {f.dispose();}
+  });
   it("serializes independent connections and retains the crash fence across reopen",()=>{const f=setup();try{const lease=f.gate.admit(scope,"one","create_view",fp.fingerprint.sha256)!;expect(lease).toBeDefined();const other=f.openGate("open",f.openChildren("open"));expect(other.admit(scope,"two","render_visual_component",visualFp)).toBeUndefined();f.gate.close();expect(other.admit(scope,"three","ensure_dashboard_widget",fp2.fingerprint.sha256)).toBeUndefined();expect(f.rows()).toEqual([{state:"ACTIVE",operation:"create_view",effect_id:null}]);}finally{f.dispose();}});
   it("refuses historical HMAC keys across operations, and blocks unresolved legacy entries and phases",()=>{const f=setup();try{expect(f.gate.admit(scope,"historical-key","render_visual_component",visualFp)).toBeUndefined();expect(f.rows()).toEqual([]);}finally{f.dispose();}for(const args of [["indeterminate","response_verified",false],["completed","started",false],["completed","response_verified",true]] as const){const g=setup(...args);try{expect(g.gate.admit(scope,"fresh","create_view",fp.fingerprint.sha256)).toBeUndefined();expect(g.rows()).toEqual([]);}finally{g.dispose();}}});
   it("blocks preexisting caller-key and composite-key reuse even without a unified row",async()=>{const f=setup();try{expect(f.stores.keys.bind(scope,"old-widget","create_view",fp.fingerprint.sha256)).toBe("bound");expect(f.gate.admit(scope,"old-widget","render_visual_component",visualFp)).toBeUndefined();expect(await executeComposite({store:f.stores.composites,scope,key:"old-composite",operation:"render_visual_component",fingerprint:visualFp,phases:[{kind:"upload_create",descriptor:compositeDigest("old"),send:async()=>uid(),verify:async()=>true}],timeoutMs:1000})).toMatchObject({kind:"verified"});expect(f.gate.admit(scope,"old-composite","create_view",fp.fingerprint.sha256)).toBeUndefined();}finally{f.dispose();}});

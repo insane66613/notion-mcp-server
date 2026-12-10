@@ -59,10 +59,33 @@ function fixture(intent: WidgetIntent, opts: { layout?: unknown; member?: unknow
   const handler = createMutationHandler({ policy: { gatewaySid: peer.sid, workspaceId, principalId, dashboardId, dataSourceId, approvedIntentFingerprints: [fingerprint] }, ledger: opened.ledger, callerKeys: binding?.kind === "opened" ? binding.store : undefined, provider: createServiceOwnedNotionProvider("fake-not-live"), timeoutMs: opts.timeout ?? 2000 });
   const frame = createGatewayFrameHandler(handler);
   const client = createProtectedMutationClient(r => frame(peer, Buffer.from(JSON.stringify(r))), 5000);
-  return { run: () => client("ensure_dashboard_widget", intent, fingerprint), runTyped: (raw: unknown, key = "legacy-typed-key") => client("ensure_dashboard_widget", raw, key), posts: () => posts, sent, setDrift: (d: Record<string, unknown>) => { drift = d; }, inspect: () => opened.ledger.inspect({ workspaceId, principalId }, fingerprintWidgetIntent(intent).key), dispose() { if (binding?.kind === "opened") binding.store.close(); opened.ledger.close(); rmSync(dir, { recursive: true, force: true }); } };
+  return { run: () => client("ensure_dashboard_widget", intent, fingerprint), runCreate: () => client("create_view", intent, fingerprint), runTyped: (raw: unknown, key = "legacy-typed-key") => client("ensure_dashboard_widget", raw, key), posts: () => posts, sent, setDrift: (d: Record<string, unknown>) => { drift = d; }, inspect: () => opened.ledger.inspect({ workspaceId, principalId }, fingerprintWidgetIntent(intent).key), dispose() { if (binding?.kind === "opened") binding.store.close(); opened.ledger.close(); rmSync(dir, { recursive: true, force: true }); } };
 }
 
 describe("worker-owned resolved legacy Dashboard contracts", () => {
+  it("adopts a fully verified existing Dashboard widget without any CREATE, then reuses its durable receipt", async () => {
+    const f = fixture(base, { layout: parent([[providerId]]), member: saved(base) });
+    try {
+      expect(await f.run()).toMatchObject({ ok: true, data: { action: "existing", verified: true } });
+      expect(f.posts()).toBe(0);
+      expect(f.inspect()).toMatchObject({ kind: "observed", receipt: { state: "VERIFIED", providerId } });
+      expect(await f.run()).toMatchObject({ ok: true, data: { action: "existing", verified: true } });
+      expect(f.posts()).toBe(0);
+    } finally { f.dispose(); }
+  });
+  it("never adopts drifted same-name widgets or converts create_view into an implicit ensure", async () => {
+    const bad = fixture(base, { layout: parent([[providerId]]), drift: { data_source_id: uid() } });
+    try {
+      expect(await bad.run()).toMatchObject({ ok: false, error: { code: "dashboard_widget_conflict", send_state: "not_sent" } });
+      expect(bad.inspect()).toMatchObject({ kind: "observed", receipt: { state: "PREPARED" } });
+      expect(bad.posts()).toBe(0);
+    } finally { bad.dispose(); }
+    const create = fixture(base, { layout: parent([[providerId]]), member: saved(base) });
+    try {
+      expect(await create.runCreate()).toMatchObject({ ok: false, error: { code: "dashboard_widget_conflict", send_state: "not_sent" } });
+      expect(create.posts()).toBe(0);
+    } finally { create.dispose(); }
+  });
   it("preserves placement, raw filters, sorts, quick filters and configuration, checks native aliases and reuses only verified receipts", async () => {
     const f = fixture(advanced); try {
       expect(await f.run()).toMatchObject({ ok: true, data: { action: "created", verified: true } });

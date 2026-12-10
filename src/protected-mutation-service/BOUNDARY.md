@@ -363,3 +363,21 @@ may be enabled from a process PID, timeout, simulated fixture result or a
 job handle not demonstrably associated with that exact old execution owner.
 The full legacy compatibility regression and comprehensive Copilot review
 remain mandatory. No production service was restarted, installed or activated.
+## Worker-owned Dashboard existing-widget reconciliation
+
+`ensure_dashboard_widget` can now reuse a native Dashboard member even when
+there was no earlier matching SQLite receipt. Only the separately bound
+provider can make that observation: it fetches the parent layout and all
+member views, requires unique exact name/source/type/placement/settings,
+resolves source property aliases, and performs a second independent readback
+before acknowledging the candidate. Drift, ambiguity or missing provider
+readback is HOLD, not evidence of an absent widget.
+
+`DashboardWidgetReceipts.confirmExisting` atomically moves the matching
+PREPARED widget reservation and PREPARED Dashboard-wide gate to VERIFIED
+with the exact observed UUID, without marking a provider CREATE as sent.
+The unified mutation admission then settles that exact child receipt.
+`create_view` remains create-only and refuses the same-name native member;
+it cannot silently adopt an existing object. No retry, provider SDK fallback,
+or gateway-local mutation path has been added. Full worker-owned historical
+Dashboard/manifest/visual parity and deployment gates remain unresolved.

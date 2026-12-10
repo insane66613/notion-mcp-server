@@ -29,7 +29,7 @@ export type WidgetCreateOptions<T> = {
   create: (intent: Readonly<T>) => Awaitable<unknown>;
   // Trusted READ-ONLY check after durable admission, BEFORE the call permit.
   // A late or failed read cannot initiate CREATE; PREPARED remains fenced.
-  beforeCreate?: (intent: Readonly<T>) => Awaitable<string | undefined>;
+  beforeCreate?: (intent: Readonly<T>) => Awaitable<string | { existingProviderId: string } | undefined>;
   reconcileVerified?: boolean;
   onProviderAck?: (providerId: string, intent: Readonly<T>) => Awaitable<void>;
   verify: (providerId: string, intent: Readonly<T>) => Awaitable<boolean>;
@@ -115,8 +115,24 @@ export async function executeWidgetCreate<T>(options: WidgetCreateOptions<T>): P
   const { lease } = admission;
   if (beforeCreate) {
     const checked = await bounded(() => beforeCreate!(intent), timeoutMs);
-    if (checked.kind !== "returned" || checked.value !== undefined) {
-      const code = checked.kind === "returned" && typeof checked.value === "string" && /^[a-z_]{1,80}$/.test(checked.value) ? checked.value : "dashboard_layout_unavailable";
+    if (checked.kind !== "returned")
+      return { kind: "hold", reason: "preflight_refused", state: "PREPARED", preflightCode: "dashboard_layout_unavailable" };
+    const outcome = checked.value;
+    if (outcome && typeof outcome === "object" && "existingProviderId" in outcome) {
+      const id = providerUuid(outcome.existingProviderId);
+      if (!id) return { kind: "hold", reason: "preflight_refused", state: "PREPARED", preflightCode: "dashboard_widget_conflict" };
+      // A native readback match is evidence, not a provider CREATE. Verify the
+      // saved object a second time before the PREPARED receipt can settle.
+      const observed = await bounded(() => verify(id, intent), timeoutMs);
+      if (observed.kind !== "returned" || observed.value !== true)
+        return { kind: "hold", reason: "preflight_refused", state: "PREPARED", preflightCode: "dashboard_widget_conflict" };
+      const completed = ledger.confirmExisting(scope, key, fingerprint, lease, id);
+      return completed.kind === "updated" && completed.receipt.state === "VERIFIED" && completed.receipt.providerId === id
+        ? { kind: "verified", state: "VERIFIED", providerId: id, reused: true }
+        : { kind: "hold", reason: "admission_refused", state: "PREPARED" };
+    }
+    if (outcome !== undefined) {
+      const code = typeof outcome === "string" && /^[a-z_]{1,80}$/.test(outcome) ? outcome : "dashboard_layout_unavailable";
       return { kind: "hold", reason: "preflight_refused", state: "PREPARED", preflightCode: code };
     }
   }

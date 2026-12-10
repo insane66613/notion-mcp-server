@@ -13,7 +13,7 @@ export type AuthenticatedPipePeer = Readonly<{
 export type ServiceProvider = Readonly<{
   identity: () => Promise<unknown>;
   createWidget: (intent: WidgetIntent) => Promise<unknown>;
-  beforeCreate?: (intent: WidgetIntent) => Promise<string | undefined>;
+  beforeCreate?: (intent: WidgetIntent) => Promise<string | { existingProviderId: string } | undefined>;
   reconcileVerified?: true;
   resolveWhere?: (intent: WidgetIntent, where: Readonly<Record<string, unknown>>) => Promise<unknown>;
   verifyWidget: (id: string, intent: WidgetIntent) => Promise<boolean>;
@@ -121,11 +121,18 @@ export function createMutationHandler(deps: Readonly<{
       if (callerKeys && caller && callerKeys.bind(scope, caller.key, caller.operation, idempotency_key) !== "bound") return deny("caller_key_refused");
     } catch { return deny("identity_mismatch"); }
     try {
+      const checkNative = beforeCreate ? async (intent: WidgetIntent) => {
+        const observed = await beforeCreate(intent);
+        // create_view is always CREATE semantics. Only ensure_dashboard_widget
+        // may adopt a separately verified existing Dashboard membership.
+        return caller?.operation === "ensure_dashboard_widget" || !observed || typeof observed === "string"
+          ? observed : "dashboard_widget_conflict";
+      } : undefined;
       const guardedCheck = typed && resolveWhere ? async (intent: WidgetIntent) => {
         const resolved = await resolveWhere(typed.request.base, typed.request.where);
         if (!matchResolvedTypedIntent(typed.request, resolved, idempotency_key)) return "view_filter_schema_unavailable";
-        return beforeCreate?.(intent);
-      } : beforeCreate;
+        return checkNative?.(intent);
+      } : checkNative;
       const guardedCreate = unifiedAdmission ? async (intent: WidgetIntent) => {
         if(!unifiedLease||!unifiedAdmission.active(unifiedLease))throw Error("unified send permit absent");
         return create(intent);

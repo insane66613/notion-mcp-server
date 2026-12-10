@@ -439,7 +439,36 @@ export class DashboardWidgetReceipts {
   markCallStarted(scope: ReceiptScope, key: WidgetKey, fp: Fingerprint, held: Lease): ReceiptResult {
     return this.transition(scope, key, fp, held, "PREPARED", "CALL_STARTED");
   }
-  recordProviderSuccess(scope: ReceiptScope, key: WidgetKey, fp: Fingerprint, held: Lease, providerId: string): ReceiptResult {
+  // Read-only native reconciliation: an independently verified existing
+  // Dashboard widget can be adopted without claiming that CREATE was sent.
+  // The exact PREPARED widget reservation and Dashboard gate settle together.
+  // The caller MUST verify the actual provider identity/membership/settings;
+  // this method is not a remote evidence oracle or a recovery mechanism.
+  confirmExisting(scope: ReceiptScope, key: WidgetKey, fp: Fingerprint, held: Lease, providerId: string): ReceiptResult {
+    let owner: string, token: string, idValue: string;
+    try {
+      owner = uuid(held.owner); token = digest(uuid(held.token));
+      idValue = uuid(providerId); fp = validFingerprint(fp);
+      if (!Number.isSafeInteger(held.epoch) || held.epoch < 1) throw Error("invalid epoch");
+    } catch { return refused("invalid_input_or_scope"); }
+    return this.transaction(scope, key, fp, (id, fingerprint) => {
+      const row = this.read(id), gateId = dashboardGate(id, key);
+      const gate = this.read(gateId);
+      if (!row || !gate || !matches(row, fingerprint!) || !matches(gate, fingerprint!) ||
+          row.state !== "PREPARED" || gate.state !== "PREPARED" ||
+          row.epoch !== held.epoch || gate.epoch !== held.epoch ||
+          row.owner !== owner || gate.owner !== owner ||
+          row.token !== token || gate.token !== token)
+        return refused("stale_or_invalid_transition");
+      const update = this.db.prepare("UPDATE widget_receipts SET state='VERIFIED',provider_id=? WHERE " + where +
+        " AND state='PREPARED' AND epoch=? AND owner=? AND token=?");
+      const gateChanged = update.run(idValue, ...params(gateId), held.epoch, owner, token);
+      const rowChanged = update.run(idValue, ...params(id), held.epoch, owner, token);
+      if (Number(gateChanged.changes) !== 1 || Number(rowChanged.changes) !== 1)
+        throw Error("verified existing reconciliation did not settle atomically");
+      return { kind: "updated", receipt: receipt({ ...row, state: "VERIFIED", provider_id: idValue }) };
+    });
+  }  recordProviderSuccess(scope: ReceiptScope, key: WidgetKey, fp: Fingerprint, held: Lease, providerId: string): ReceiptResult {
     return this.transition(scope, key, fp, held, "CALL_STARTED", "PROVIDER_ACK", providerId);
   }
   markVerified(scope: ReceiptScope, key: WidgetKey, fp: Fingerprint, held: Lease): ReceiptResult {

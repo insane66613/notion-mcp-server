@@ -51,12 +51,27 @@ export function createServiceOwnedNotionProvider(credential: string): ServicePro
         const layout = inspectDashboardLayout(await client.views.retrieve({ view_id: intent.view_id }), intent.view_id);
         if (!layout.ok) return layout.code;
         const capacity = checkWidgetCapacity(layout.rows, intent.placement);
-        if (capacity) return capacity;
+        let matchingId: string | undefined;
         for (const id of layout.rows.flat()) {
-          const widget = record(await client.views.retrieve({ view_id: id }));
-          if (!widget || !sameId(widget.id, id) || !sameId(widget.dashboard_view_id, intent.view_id) || typeof widget.name !== "string") return "dashboard_layout_unavailable";
-          if (logicalName(widget.name) === logicalName(intent.name)) return "dashboard_widget_conflict";
+          let widget: Record<string, unknown> | undefined;
+          try { widget = record(await client.views.retrieve({ view_id: id })); }
+          catch { return capacity ?? "dashboard_layout_unavailable"; }
+          if (!widget || !sameId(widget.id, id) || !sameId(widget.dashboard_view_id, intent.view_id) || typeof widget.name !== "string") return capacity ?? "dashboard_layout_unavailable";
+          if (logicalName(widget.name) !== logicalName(intent.name)) continue;
+          // Reconciliation must not CREATE a duplicate, and must not adopt a
+          // same-name widget if source/type/placement/settings have drifted.
+          if (matchingId || widget.name !== intent.name || widget.type !== intent.type ||
+              !sameId(widget.data_source_id, intent.data_source_id) ||
+              !widgetPlacementMatches(layout.rows, id, intent.placement)) return "dashboard_widget_conflict";
+          let schema: unknown;
+          try { schema = await properties(intent); } catch { return "view_filter_schema_unavailable"; }
+          if (!widgetSettingsMatch(widget, intent, schema)) return "dashboard_widget_conflict";
+          matchingId = id;
         }
+        // A verified existing membership does not consume Dashboard capacity
+        // and never initiates an irreversible provider mutation.
+        if (matchingId) return { existingProviderId: matchingId };
+        if (capacity) return capacity;
         try { await properties(intent); } catch { return "view_filter_schema_unavailable"; }
       } catch { return "dashboard_layout_unavailable"; }
       return undefined;
