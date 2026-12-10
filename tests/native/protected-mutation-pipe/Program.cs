@@ -77,7 +77,10 @@ using (channel)
     host = NativePipe.AcceptOneAsync(server, sid, Handler, timeout.Token);
     result = await NativePipe.CallAsync(name, sid, Request(), timeout.Token); await host;
     using var repeated = System.Text.Json.JsonDocument.Parse(result);
-    Check(repeated.RootElement.GetProperty("state").GetString() == "hold", "native retry held by durable worker ledger");
+    Check(repeated.RootElement.GetProperty("state").GetString() == "settled" &&
+        repeated.RootElement.GetProperty("result").GetProperty("data").GetProperty("action").GetString() == "existing" &&
+        repeated.RootElement.GetProperty("result").GetProperty("data").GetProperty("widget").GetProperty("id").GetString() == "55555555-5555-5555-5555-555555555555",
+        "native exact-key retry returns verified existing effect without another provider CREATE");
 }
 Check(channel.VerifiedTreeDrained, "suspended job child and descendants verified drained");
 var newFixtures = Directory.GetDirectories(root, "qa-integration-native-worker-*").Where(x => !priorFixtures.Contains(x)).ToArray();

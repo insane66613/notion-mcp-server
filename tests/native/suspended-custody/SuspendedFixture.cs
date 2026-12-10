@@ -24,7 +24,10 @@ try{
               "suspended job inherited stdio and accepted strict worker reply");
     result=await worker.InvokeAsync("S-1-5-80-100-200-300-400-500",Request(),deadline.Token);
     using(var reply=JsonDocument.Parse(result))
-        Check(reply.RootElement.GetProperty("state").GetString()=="hold","replay fenced by durable worker");
+        Check(reply.RootElement.GetProperty("state").GetString()=="settled" &&
+              reply.RootElement.GetProperty("result").GetProperty("data").GetProperty("action").GetString()=="existing" &&
+              reply.RootElement.GetProperty("result").GetProperty("data").GetProperty("widget").GetProperty("id").GetString()=="55555555-5555-5555-5555-555555555555",
+              "same-key recovery returns verified prior effect without new provider send");
 }finally{worker.Dispose();}
 Check(worker.VerifiedTreeDrained,"job kernel accounting proves no active worker descendants");
 var fresh=Directory.GetDirectories(root,"qa-integration-native-worker-*").Where(f=>!before.Contains(f)).ToArray();
