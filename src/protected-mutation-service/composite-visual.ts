@@ -21,6 +21,7 @@ type TabPanel={label:string;markdown?:string};
 type NativeView={logicalId:string;intent:WidgetIntent};
 type NavigationItem={title:string;targetId?:string;badge?:string};
 type Request={page:string;visuals:Visual[];dashboardId?:string;banner?:{text:string;color?:string};tabs?:TabPanel[];views?:NativeView[];navigation?:NavigationItem[]};
+const logicalViewName=(value:string)=>value.normalize("NFKC").trim().replace(/\s+/gu," ").toLowerCase();
 const operationOk=(v:unknown):v is CompositeOperation=>v==="render_visual_component"||v==="apply_dashboard_manifest"||v==="reconcile_dashboard";
 function parse(operation:CompositeOperation,payload:unknown):Request|undefined {
   try {
@@ -86,7 +87,7 @@ function parse(operation:CompositeOperation,payload:unknown):Request|undefined {
         ...(nv.configuration!==undefined?{configuration:nv.configuration}:{})
       });
       if(!intent)return;
-      const normalizedName=intent.name.normalize("NFKC").trim().toLowerCase();
+      const normalizedName=logicalViewName(intent.name);
       if(viewNames.has(normalizedName))return;
       viewIds.add(nv.id as string);viewNames.add(normalizedName);
       views.push({logicalId:nv.id as string,intent});
@@ -313,10 +314,12 @@ export function createCompositeVisualHandler(deps:{policy:CompositeVisualPolicy;
           for(const id of parent.rows.flat()){
             const child=obj(await client.views.retrieve({view_id:id}));
             if(!same(child?.id,id)||!same(child?.dashboard_view_id,intent.view_id)||
-              typeof child?.name!=="string"||child.name===intent.name)return false;
+              typeof child?.name!=="string"||logicalViewName(child.name)===logicalViewName(intent.name))return false;
           }
           return true;
         };
+        // Validate all native views before any earlier composite phase can write; repeat at SEND.
+        if(!await validate())return refuse();
         const descriptor=compositeDigest({page,view:view.logicalId,intent});
         phases.push({kind:"native_view_create",descriptor,beforeSend:validate,
           send:async()=>{

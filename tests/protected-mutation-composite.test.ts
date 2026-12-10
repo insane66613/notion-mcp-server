@@ -30,6 +30,7 @@ const navigationManifest={manifest:{dashboard_id:"example",title:"Example",targe
 const nativeViewManifest={manifest:{dashboard_id:"example",title:"Example",target_page_id:page,visuals:[],
   native_views:[{id:"case-status",name:"Case status",data_source_id:dataSourceId,type:"table",
     mode:"dashboard_widget",dashboard_view_id:dashboardViewId}]}};
+const mixedNativeBannerManifest={manifest:{...nativeViewManifest.manifest,banner_callout:bannerManifest.manifest.banner_callout}};
 const uncoloredBannerManifest={manifest:{...bannerManifest.manifest,banner_callout:{text:bannerManifest.manifest.banner_callout.text}}};
 const permittedBannerColors=["default","gray","brown","orange","yellow","green","blue","purple","pink","red",
   "gray_background","brown_background","orange_background","yellow_background","green_background",
@@ -45,10 +46,11 @@ function storage(){
   return {options,open,rows:()=>{const db=new DatabaseSync(file,{readOnly:true});try{return db.prepare("SELECT state,phase_index,phase_count,effects,plan,plan_digest FROM composite_jobs").all();}finally{db.close();}},dispose(){for(const s of stores.reverse())s.close();rmSync(dir,{recursive:true,force:true});}};
 }
 afterEach(()=>vi.unstubAllGlobals());
-function fakeVisual(opts:{signed?:boolean;failSend?:boolean;existing?:boolean;incomplete?:boolean;secondFail?:boolean;denyPrimitive?:boolean;bannerUnknown?:boolean;bannerDrift?:boolean;bannerColorDrift?:unknown;tabsUnknown?:boolean;tabsDrift?:boolean;approveViews?:boolean;viewDrift?:boolean;viewUnknown?:boolean;navigationDrift?:boolean;navigationUnknown?:boolean}={}){
+function fakeVisual(opts:{signed?:boolean;failSend?:boolean;existing?:boolean;incomplete?:boolean;secondFail?:boolean;denyPrimitive?:boolean;bannerUnknown?:boolean;bannerDrift?:boolean;bannerColorDrift?:unknown;tabsUnknown?:boolean;tabsDrift?:boolean;approveViews?:boolean;existingViewName?:string;viewDrift?:boolean;viewUnknown?:boolean;navigationDrift?:boolean;navigationUnknown?:boolean}={}){
   const s=storage(),store=s.open("initialize"),uploads=new Map<string,{id:string;status:string;filename:string;content_type:string}>(),blocks=new Map<string,any>(),writes:string[]=[];
   const nestedBlocks=new Map<string,any[]>(),nativeViews=new Map<string,any>(),dashboardChildren:string[]=[];
   const knownBlock=uid();
+  if(opts.existingViewName!==undefined){const id=uid();dashboardChildren.push(id);nativeViews.set(id,{id,name:opts.existingViewName,type:"table",dashboard_view_id:dashboardViewId,data_source_id:dataSourceId});}
   if(opts.existing)blocks.set(knownBlock,{id:knownBlock,type:"embed",parent:{type:"page_id",page_id:page},embed:{caption:[{plain_text:"[nn:id=one;v=0.9;sha=000000000000;gen=2026-01-01]"}],type:"file_upload",file_upload:{id:uid()}}});
   vi.stubGlobal("fetch",vi.fn(async(input:URL|string,init?:RequestInit)=>{
     const route=new URL(input).pathname,method=init?.method;
@@ -120,6 +122,7 @@ function fakeVisual(opts:{signed?:boolean;failSend?:boolean;existing?:boolean;in
     compositeRequestFingerprint("apply_dashboard_manifest",tabsManifest),
     compositeRequestFingerprint("apply_dashboard_manifest",mixedTabsBannerManifest),
     compositeRequestFingerprint("apply_dashboard_manifest",nativeViewManifest),
+    compositeRequestFingerprint("apply_dashboard_manifest",mixedNativeBannerManifest),
     compositeRequestFingerprint("apply_dashboard_manifest",navigationManifest),
     ...permittedBannerColors.map(c=>compositeRequestFingerprint("apply_dashboard_manifest",coloredBanner(c))),
     ...["bad\nline","bad\rline","bad\r\nline","bad\tline"].map(c=>compositeRequestFingerprint("apply_dashboard_manifest",malformedBanner(c)))];
@@ -250,6 +253,14 @@ describe("durable composite worker",()=>{
       expect(await f.client("apply_dashboard_manifest",linked,"linked-native")).toMatchObject({
         ok:false,error:{send_state:"not_sent"}});
       expect(f.rows()).toEqual([]);expect(f.writes).toEqual([]);
+    }finally{f.dispose();}
+  });
+  it("refuses a normalized existing native view before an earlier banner can mutate",async()=>{
+    const f=fakeVisual({approveViews:true,existingViewName:"  CASE   STATUS  "});try{
+      expect(await f.client("apply_dashboard_manifest",mixedNativeBannerManifest,"native-existing-name")).toMatchObject({
+        ok:false,error:{send_state:"not_sent"}});
+      expect(f.writes).toEqual([]);
+      expect(f.rows()).toEqual([]);
     }finally{f.dispose();}
   });
   it("enforces the native-view primitive grant independently of the manifest fingerprint",async()=>{
