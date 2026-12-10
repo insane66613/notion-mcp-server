@@ -5,7 +5,15 @@ import { z } from "zod";
  * A domain can still resolve privately or redirect: public reachability and
  * downstream Notion fetch behavior are NOT verified by this syntax check.
  */
-export const CREDENTIAL_FREE_HTTPS_URL_SCHEMA = z.url({ protocol: /^https$/ }).refine((value) => {
+// Run the raw-string check before z.url: Zod URL validation trims some
+// whitespace before a subsequent refine, concealing the original spelling.
+export const CREDENTIAL_FREE_HTTPS_URL_SCHEMA = z.string()
+  .refine((value) => {
+    if (!value.startsWith("https://") || /[\u0000-\u0020\u007f\\]/.test(value)) return false;
+    const authority = value.slice("https://".length).split(/[/?#]/, 1)[0];
+    return !!authority && !/[@%]/.test(authority);
+  }, { message: "Expected a canonical HTTPS URL without ambiguous authority spelling." })
+  .pipe(z.url({ protocol: /^https$/ }).refine((value) => {
   try {
     const url = new URL(value);
     // A final root-label dot denotes the same DNS name. Normalize only for
@@ -21,4 +29,4 @@ export const CREDENTIAL_FREE_HTTPS_URL_SCHEMA = z.url({ protocol: /^https$/ }).r
   } catch {
     return false;
   }
-}, { message: "Expected a credential-free HTTPS URL without a local or IP-literal host." });
+}, { message: "Expected a credential-free HTTPS URL without a local or IP-literal host." }));

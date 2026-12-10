@@ -108,7 +108,6 @@ describe("external page presentation URL contract", () => {
     it.each(fields)("preserves syntactically valid %s URLs without asserting reachability", async (field) => {
       const urls = [
         "https://example.com./image.png",
-        "https://%65xample.com/image.png",
         "https://bücher.example.com/image.png",
         "https://synthetic-not-a-reachability-check.example.net/image.png",
       ];
@@ -120,6 +119,12 @@ describe("external page presentation URL contract", () => {
       expect(sdkCall).toHaveBeenCalledTimes(urls.length);
       expect(op === "create_page" ? stub.pages.update : stub.pages.create).not.toHaveBeenCalled();
     });
+    it.each(fields)("rejects percent-encoded hostname spelling in %s before SDK access", async (field) => {
+      const url = "https://%65xample.com/image.png";
+      expect(await dispatch(op, { ...base(op), [field]: external(url) })).toMatchObject({ ok: false });
+      assertNoSdk();
+    });
+
     it.each(fields)("rejects username/password userinfo in %s before SDK access", async (field) => {
       for (const url of [
         "https://fixture-user:fixture-password@example.com/image.png",
