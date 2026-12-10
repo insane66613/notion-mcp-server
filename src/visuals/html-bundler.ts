@@ -1,4 +1,11 @@
 import { createHash } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
+const readbackRenderClock = new AsyncLocalStorage<string>();
+// Trusted worker-only deterministic rerender of a previously generated visual.
+export function withReadbackRenderTimestamp<T>(timestamp:string,render:()=>T):T {
+  if(!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(timestamp)||new Date(timestamp).toISOString()!==timestamp)throw Error("invalid render timestamp");
+  return readbackRenderClock.run(timestamp,render);
+}
 import { stableStringify } from "../utils/stable-json.js";
 import { inspectHtmlPolicy } from "./html-policy.js";
 
@@ -285,7 +292,7 @@ export function bundleHtmlComponent(input: BundleHtmlInput): {
   validation: HtmlValidationResult;
 } {
   const version = input.version ?? "1.0.0";
-  const generated_at = new Date().toISOString();
+  const generated_at = readbackRenderClock.getStore() ?? new Date().toISOString();
   const theme = input.theme ?? "auto";
   const sourceIds = input.source_ids ?? [];
   const rawInnerHtml = input.html ?? '<div id="nn-root"></div>';

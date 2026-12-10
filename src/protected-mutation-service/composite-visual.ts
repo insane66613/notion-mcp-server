@@ -1,4 +1,5 @@
 import { Client } from "../utils/notion-sdk-runtime.js";
+import { withReadbackRenderTimestamp } from "../visuals/html-bundler.js";
 import { asSdk, type AppendBlockBody, type UpdateBlockBody, type CreateViewBody } from "../utils/notion-types.js";
 import { inspectDashboardLayout, checkWidgetCapacity, widgetPlacementMatches, widgetSettingsMatch } from "./legacy-widget-readback.js";
 import { renderVisualComponent, VISUAL_COMPONENT_IDS } from "../visuals/component-registry.js";
@@ -157,8 +158,33 @@ export function createCompositeVisualHandler(deps:{policy:CompositeVisualPolicy;
     const viewOutputs:Array<{id:string;index:number}>=[];
     try {
       scope=parseWidgetReceiptScope(await client.users.me({}));if(scope.workspaceId!==workspace||scope.principalId!==principal)return refuse();
+      // Inspect exact durable history before current page admission: a failed
+      // provider read cannot erase an already admitted unknown submission.
+      const submitted=unifiedAdmission?.seenExactSubmission(scope,key,operation,fp)===true;
+      const prior=submitted?store.inspectSubmission(scope,key,operation,fp):undefined;
+      if(submitted&&!prior)return {...envelope,state:"hold"};
+      if(prior&&prior.state!=="VERIFIED")return {...envelope,state:"hold",receipt_id:prior.receiptId,composite_progress:{state:prior.state,phase_index:prior.index,phases:prior.plan.map((p,i)=>({kind:p.kind,status:i<prior.index?"response_verified":i>prior.index||prior.state==="PREPARED"?"not_attempted":"indeterminate",...(prior.effects[i]?{provider_id:prior.effects[i].id}:{})}))}};
+      if(prior&&unifiedAdmission!.verifiedCompositeReceipt(scope,key,operation,fp)!==prior.receiptId)return {...envelope,state:"hold",receipt_id:prior.receiptId};
       const target=obj(await client.pages.retrieve({page_id:page}));if(!same(target?.id,page)||target?.archived===true||target?.in_trash===true)return refuse();
       const members=await scan(), seen=new Set<string>();
+      if(prior){
+        if(operation!=="render_visual_component"||unifiedAdmission!.verifiedCompositeReceipt(scope,key,operation,fp)!==prior.receiptId||prior.plan.length!==3||prior.effects.length!==3||prior.plan.map(p=>p.kind).join(",")!=="upload_create,upload_send,embed_append")return refuse();
+        const [created,sent,attached]=prior.effects;
+        if(created.id!==sent.id)return refuse();
+        const existing=members.filter(b=>same(b.id,attached.id)&&b.type==="embed");
+        if(existing.length!==1)return refuse();
+        const live=obj(await client.blocks.retrieve({block_id:attached.id}));
+        if(!same(live?.id,attached.id)||live?.type!=="embed"||!parentMatches(live)||!same(obj(obj(live.embed)?.file_upload)?.id,sent.id))return refuse();
+        const actualCaption=captionOf(live),date=/;gen=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)(?:;|\])/.exec(actualCaption)?.[1];
+        if(!date)return refuse();
+        const v=request.visuals[0],rendered=withReadbackRenderTimestamp(date,()=>renderVisualComponent(v.component_type,v.props)),m=rendered.metadata;
+        const tag=`[nn:id=${m.component_id};v=${m.version};sha=${m.sha256.slice(0,12)}${m.content_sha256?`;content=${m.content_sha256.slice(0,12)}`:""};gen=${m.generated_at}${typeof m.stale_after_seconds==="number"?`;stale=${m.stale_after_seconds}`:""}]`;
+        const caption=(v.caption?`${v.caption} `:"")+tag,filename=`${m.component_id}-v${m.version}.html`;
+        const descriptor=compositeDigest({page,block:null,filename,sha:rendered.sha256,caption});
+        const upload=obj(await client.fileUploads.retrieve({file_upload_id:sent.id}));
+        if(!rendered.valid||actualCaption!==caption||captionOf(existing[0])!==caption||!prior.plan.every(p=>p.descriptor===descriptor)||!same(upload?.id,sent.id)||upload?.status!=="uploaded"||upload?.filename!==filename||upload?.content_type!=="text/html")return refuse();
+        return {...envelope,state:"settled",receipt_id:prior.receiptId,receipt_decision:"deduplicated",result:{ok:true,data:{component_type:v.component_type,metadata:m,byte_size:rendered.byte_size,upload:{file_upload_id:sent.id,block_id:attached.id,block_type:"embed"}}}};
+      }
       if(request.banner){
         if(operation!=="apply_dashboard_manifest"||!request.dashboardId)return refuse();
         const tag=`[nn:dashboard=${request.dashboardId};banner]`;
@@ -344,7 +370,10 @@ export function createCompositeVisualHandler(deps:{policy:CompositeVisualPolicy;
     const unifiedLease=unifiedAdmission?.admit(scope,key,operation,fp);
     if(unifiedAdmission&&!unifiedLease)return refuse();
     const result=await executeComposite({store,scope,key,operation,fingerprint:fp,phases,timeoutMs,...(unifiedAdmission&&unifiedLease?{active:()=>unifiedAdmission.active(unifiedLease),parent:unifiedLease}:{})});
-    if(result.kind!=="verified")return {...envelope,state:"hold",...(result.receiptId?{receipt_id:result.receiptId}:{})};
+    if(result.kind!=="verified"){
+      const checkpoint=store.inspectSubmission(scope,key,operation,fp);
+      return {...envelope,state:"hold",...(result.receiptId?{receipt_id:result.receiptId}:{}),...(checkpoint&&checkpoint.receiptId===result.receiptId?{composite_progress:{state:checkpoint.state,phase_index:checkpoint.index,phases:checkpoint.plan.map((p,i)=>({kind:p.kind,status:i<checkpoint.index?"response_verified":i>checkpoint.index||checkpoint.state==="PREPARED"?"not_attempted":"indeterminate",...(checkpoint.effects[i]?{provider_id:checkpoint.effects[i].id}:{})}))}}:{})};
+    }
     if(unifiedAdmission&&(!unifiedLease||!unifiedAdmission.settleComposite(unifiedLease,result.receiptId)))return {...envelope,state:"hold",receipt_id:result.receiptId};
     const completed=outputs.map(o=>({type:"html_visual" as const,component_id:o.id,action:o.action,file_upload_id:result.effects[o.index].id,block_id:result.effects[o.index+2].id,metadata:o.metadata,byte_size:o.byte_size}));
     const bannerDone=bannerIndex===undefined?[]:[{type:"banner_callout" as const,step:"callout",id:"banner",action:"created",block_id:result.effects[bannerIndex].id}];
@@ -354,7 +383,7 @@ export function createCompositeVisualHandler(deps:{policy:CompositeVisualPolicy;
     const nativeDone=viewOutputs.map(v=>({type:"native_view" as const,step:"native_view",id:v.id,
       action:"created",view_id:result.effects[v.index].id}));
     const allCompleted=[...bannerDone,...tabsDone,...navigationDone,...completed,...nativeDone];
-    return {...envelope,state:"settled",receipt_id:result.receiptId,result:{ok:true,data:operation==="render_visual_component"?{component_type:request.visuals[0].component_type,metadata:completed[0].metadata,byte_size:completed[0].byte_size,upload:{file_upload_id:completed[0].file_upload_id,block_id:completed[0].block_id,block_type:"embed"}}:{dashboard_id:request.dashboardId,non_atomic:true,reconciliation_required:false,completed_count:allCompleted.length,completed:allCompleted,actions:allCompleted,failed:[],failed_count:0}}};
+    return {...envelope,state:"settled",receipt_id:result.receiptId,receipt_decision:"accepted",result:{ok:true,data:operation==="render_visual_component"?{component_type:request.visuals[0].component_type,metadata:completed[0].metadata,byte_size:completed[0].byte_size,upload:{file_upload_id:completed[0].file_upload_id,block_id:completed[0].block_id,block_type:"embed"}}:{dashboard_id:request.dashboardId,non_atomic:true,reconciliation_required:false,completed_count:allCompleted.length,completed:allCompleted,actions:allCompleted,failed:[],failed_count:0}}};
   };
   const issued=Object.freeze(Object.assign(handler,{unifiedAdmission}));
   issuedCompositeHandlers.add(issued);

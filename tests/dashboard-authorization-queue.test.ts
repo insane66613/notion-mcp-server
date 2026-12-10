@@ -1,225 +1,135 @@
-import { beforeAll, describe, expect, it, vi } from "vitest";
-import { bindClientAuthorization, clientAuthorizationPartition } from "../src/services/client-partition.js";
-import { initOperations } from "../src/operations/index.js";
-import { dispatch } from "../src/dispatch/index.js";
-// Test-only injection: exercise legacy queue/readback logic with a synthetic
-// admitted widget gate. Production guard and missing-approval tests stay real.
-vi.mock("../src/coordination/widget-runtime-attestation.js", async () => {
-  const testGate = await import("./fixtures/mock-approved-widget-guard.js");
-  return {
-    guardedDashboardWidgetCreate: testGate.fakeAuthorizedWidgetCreate,
-    getProtectedDashboardWidgetLedger: testGate.fakeOperatorLedger,
-  };
+import {afterEach,beforeAll,describe,expect,it,vi} from "vitest";
+import {randomUUID} from "node:crypto";
+import {bindClientAuthorization,clientAuthorizationPartition} from "../src/services/client-partition.js";
+import {initOperations} from "../src/operations/index.js";
+import {dispatch} from "../src/dispatch/index.js";
+import {strictLegacyWidgetFixture} from "./fixtures/strict-legacy-widget.js";
+const route=vi.hoisted(()=>({current:undefined as ReturnType<typeof import("../src/coordination/protected-mutation-client.js").createProtectedMutationClient>|undefined}));
+vi.mock("../src/coordination/protected-mutation-client.js",async original=>{
+  const real=await original<typeof import("../src/coordination/protected-mutation-client.js")>();
+  return {...real,gatewayProtectedMutationClient:(...args:Parameters<typeof real.gatewayProtectedMutationClient>)=>(route.current??real.gatewayProtectedMutationClient)(...args)};
 });
-
-
-const make = (token: string) => {
-  const client = { views: { retrieve: vi.fn(), create: vi.fn() }, dataSources: { retrieve: vi.fn() } };
-  bindClientAuthorization(client, token);
-  return client;
-};
-let active: ReturnType<typeof make>;
-vi.mock("../src/services/notion.js", () => ({ getClient: async () => active }));
-beforeAll(async () => { await initOperations(); });
-const request = { view_id: "same-dashboard", data_source_id: "source", name: "Widget", type: "table" };
-const dashboard = (id: string, ids: string[] = []) => ({
-  id, type: "dashboard", configuration: { rows: ids.length ? [{ widgets: ids.map(view_id => ({ view_id })) }] : [] },
-});
-const child = (id: string, name = "Widget", dash = request.view_id) => ({
-  id, name, type: "table", data_source_id: "source", dashboard_view_id: dash, filter: null,
-});
-function gate() {
-  let release!: () => void;
-  const promise = new Promise<void>(resolve => { release = resolve; });
-  return { promise, release };
+const make=(token:string)=>{const client={views:{retrieve:vi.fn(),create:vi.fn()},dataSources:{retrieve:vi.fn()}};bindClientAuthorization(client,token);return client;};
+let active:ReturnType<typeof make>;
+vi.mock("../src/services/notion.js",()=>({getClient:async()=>active}));
+const uid=()=>randomUUID().replace(/-/g,"");
+const request={view_id:uid(),data_source_id:uid(),name:"Widget",type:"table" as const};
+const dashboard=(id:string,ids:string[]=[])=>({id,type:"dashboard",configuration:{rows:ids.length?[{widgets:ids.map(view_id=>({view_id}))}]:[]}});
+const child=(id:string,name="Widget",dash=request.view_id)=>({id,name,type:"table",data_source_id:request.data_source_id,dashboard_view_id:dash,filter:null});
+let fixtures:Array<ReturnType<typeof strictLegacyWidgetFixture>>=[];
+function bind(approved:Parameters<typeof strictLegacyWidgetFixture>[0],api:ReturnType<typeof make>){
+  const f=strictLegacyWidgetFixture(approved,api);fixtures.push(f);route.current=f.route;return f;
 }
-// A turn boundary, not a timing estimate: all runnable microtasks can finish
-// while the explicitly deferred provider request stays blocked.
-const turn = () => new Promise<void>(resolve => setImmediate(resolve));
-
-describe("authorization-scoped dashboard serialization", () => {
-  it.each(["ensure_dashboard_widget", "create_view"] as const)(
-    "another authorization's %s progresses despite a blocked ensure on the same textual dashboard ID",
-    async op => {
-      const a = make("cross-auth-a-" + op), b = make("cross-auth-b-" + op);
-      const entered = gate(), blocked = gate();
-      a.views.retrieve.mockImplementation(async () => {
-        entered.release();
-        await blocked.promise;
-        return dashboard(request.view_id);
-      });
-      b.views.retrieve.mockResolvedValue(dashboard(request.view_id));
-      b.views.create.mockResolvedValue(child("b-widget"));
-      active = a;
-      const first = dispatch("ensure_dashboard_widget", { ...request, dry_run: true });
-      await entered.promise;
-      active = b;
-      const second = dispatch(op, op === "ensure_dashboard_widget" ? { ...request, dry_run: true } : request);
-      let secondDone = false;
-      void second.then(() => { secondDone = true; });
-      try {
-        await turn();
-        expect(secondDone).toBe(true);
-        // A write performs two additional native verification reads; the
-        // read-only ensure dry run performs only the capacity preflight.
-        expect(b.views.retrieve).toHaveBeenCalledTimes(op === "create_view" ? 3 : 1);
-      } finally {
-        blocked.release();
-        await Promise.all([first, second]);
-      }
-      expect(await second).toMatchObject(op === "create_view"
-        ? { ok: false, error: { code: "dashboard_widget_verification_pending" } }
-        : { ok: true });
-    }
-  );
-
-  it("serializes both entrypoints for the same token and captures the queued client's authorization", async () => {
-    const a = make("shared-token"), replacement = make("shared-token"), c = make("unrelated-token");
-    const entered = gate(), blocked = gate();
-    a.views.retrieve.mockImplementation(async () => {
-      entered.release();
-      await blocked.promise;
-      return dashboard(request.view_id);
-    });
-    replacement.views.retrieve.mockResolvedValue(dashboard(request.view_id));
-    replacement.views.create.mockResolvedValue(child("replacement-widget"));
-    c.views.retrieve.mockResolvedValue(dashboard(request.view_id));
-    c.views.create.mockResolvedValue(child("wrong-client"));
-    active = a;
-    const first = dispatch("ensure_dashboard_widget", { ...request, dry_run: true });
+beforeAll(async()=>{await initOperations();});
+afterEach(()=>{route.current=undefined;for(const f of fixtures.reverse())f.dispose();fixtures=[];});
+function gate(){let release!:()=>void;const promise=new Promise<void>(resolve=>{release=resolve;});return {promise,release};}
+const turn=()=>new Promise<void>(resolve=>setImmediate(resolve));
+const pending={ok:false,error:{code:"dashboard_widget_verification_pending",send_state:"sent_outcome_unknown"}};
+const refused={ok:false,error:{send_state:"not_sent"}};
+describe("authorization-scoped dashboard serialization",()=>{
+  it.each(["ensure_dashboard_widget","create_view"] as const)("another authorization's %s progresses despite a blocked ensure on the same textual dashboard ID",async op=>{
+    const a=make("cross-auth-a-"+op),b=make("cross-auth-b-"+op),entered=gate(),blocked=gate();
+    a.views.retrieve.mockImplementation(async()=>{entered.release();await blocked.promise;return dashboard(request.view_id);});
+    b.views.retrieve.mockResolvedValue(dashboard(request.view_id));b.views.create.mockResolvedValue(child(uid()));
+    active=a;const first=dispatch("ensure_dashboard_widget",{...request,dry_run:true});
     await entered.promise;
-    active = replacement;
-    const second = dispatch("create_view", request);
-    try {
-      await turn();
-      expect(replacement.views.retrieve).not.toHaveBeenCalled();
-      active = c;
-    } finally {
-      blocked.release();
-      await Promise.all([first, second]);
-    }
-    expect(await second).toMatchObject({ ok: false,
-      error: { code: "dashboard_widget_verification_pending" } });
-    expect(replacement.views.create).toHaveBeenCalledTimes(1);
-    expect(c.views.retrieve).not.toHaveBeenCalled();
-    expect(c.views.create).not.toHaveBeenCalled();
+    active=b;
+    if(op==="create_view")bind([request],b);
+    const second=dispatch(op,op==="ensure_dashboard_widget"?{...request,dry_run:true}:{...request,idempotency_key:"cross-auth-write"});
+    try{
+      const result=await Promise.race([second,new Promise<never>((_,reject)=>setTimeout(()=>reject(Error("independent authorization did not progress")),1000))]);
+      expect(result).toMatchObject(op==="create_view"?pending:{ok:true});
+      expect(b.views.retrieve).toHaveBeenCalledTimes(op==="create_view"?3:1);
+      expect(a.views.create).not.toHaveBeenCalled();
+    }finally{blocked.release();await Promise.all([first,second]);}
   });
-
-  it("does not serialize different dashboards even for the same token", async () => {
-    const a = make("one-token-two-dashboards");
-    const entered = gate(), blocked = gate();
-    a.views.retrieve.mockImplementation(async ({ view_id }) => {
-      if (view_id === request.view_id) {
-        entered.release(); await blocked.promise;
-      }
-      return dashboard(view_id);
-    });
-    active = a;
-    const first = dispatch("ensure_dashboard_widget", { ...request, dry_run: true });
+  it("serializes both entrypoints for the same worker authorization and captures the queued client's authorization",async()=>{
+    const a=make("shared-token"),replacement=make("shared-token"),c=make("unrelated-token");
+    expect(clientAuthorizationPartition(a)).toBe(clientAuthorizationPartition(replacement));
+    expect(clientAuthorizationPartition(a)).not.toBe(clientAuthorizationPartition(c));
+    const entered=gate(),blocked=gate(),one=child(uid()),two=child(uid(),"Second"),other={...request,name:"Second"};
+    bind([request,other],replacement);
+    let visible=false;
+    replacement.views.retrieve.mockImplementation(async({view_id})=>view_id===request.view_id?dashboard(view_id,visible?[one.id]:[]):view_id===one.id?one:two);
+    replacement.views.create.mockImplementationOnce(async()=>{entered.release();await blocked.promise;visible=true;return one;}).mockResolvedValueOnce(two);
+    active=a;
+    const first=dispatch("ensure_dashboard_widget",{...request,idempotency_key:"shared-first"});
+    await entered.promise;active=replacement;
+    const second=dispatch("create_view",{...other,idempotency_key:"shared-second"});
+    try{await turn();expect(replacement.views.create).toHaveBeenCalledTimes(1);active=c;}
+    finally{blocked.release();await Promise.all([first,second]);}
+    expect(await first).toMatchObject({ok:true,data:{action:"created"}});
+    expect(await second).toMatchObject(pending);
+    expect(replacement.views.create).toHaveBeenCalledTimes(2);
+    expect(c.views.retrieve).not.toHaveBeenCalled();expect(c.views.create).not.toHaveBeenCalled();
+    expect(a.views.create).not.toHaveBeenCalled();
+  });
+  it("does not serialize different dashboards even for the same token",async()=>{
+    const a=make("one-token-two-dashboards"),entered=gate(),blocked=gate();
+    a.views.retrieve.mockImplementation(async({view_id})=>{if(view_id.replace(/-/g,"")===request.view_id){entered.release();await blocked.promise;}return dashboard(view_id);});
+    active=a;
+    const first=dispatch("ensure_dashboard_widget",{...request,dry_run:true});
     await entered.promise;
-    const second = dispatch("ensure_dashboard_widget", { ...request, view_id: "other-dashboard", dry_run: true });
-    let done = false;
-    void second.then(() => { done = true; });
-    try {
-      await turn();
-      expect(done).toBe(true);
-    } finally {
-      blocked.release();
-      await Promise.all([first, second]);
-    }
+    const second=dispatch("ensure_dashboard_widget",{...request,view_id:"other-dashboard",dry_run:true});
+    let done=false;void second.then(()=>{done=true;});
+    try{await turn();expect(done).toBe(true);}finally{blocked.release();await Promise.all([first,second]);}
   });
 });
-
-// Capture only maps that receive this synthetic partition key. No production
-// diagnostics or raw credentials need to be exported.
-function trackPartition(client: object) {
-  const key = clientAuthorizationPartition(client);
-  const maps = new Set<Map<unknown, unknown>>();
-  const original = Map.prototype.set;
-  const spy = vi.spyOn(Map.prototype, "set").mockImplementation(function(this: Map<unknown, unknown>, k, v) {
-    if (k === key) maps.add(this);
-    return original.call(this, k, v);
-  });
-  return { retained: () => [...maps].filter(map => map.has(key)).length, restore: () => spy.mockRestore() };
+function trackPartition(client:object){
+  const key=clientAuthorizationPartition(client),maps=new Set<Map<unknown,unknown>>(),original=Map.prototype.set;
+  const spy=vi.spyOn(Map.prototype,"set").mockImplementation(function(this:Map<unknown,unknown>,k,v){if(k===key)maps.add(this);return original.call(this,k,v);});
+  return {retained:()=>[...maps].filter(map=>map.has(key)).length,restore:()=>spy.mockRestore()};
 }
-
-describe("authorization partition lifecycle", () => {
-  it("retains no empty partition after dry run or a rejected dashboard read", async () => {
-    const a = make("cleanup-read-only");
-    active = a;
-    const tracker = trackPartition(a);
-    try {
+describe("authorization partition lifecycle",()=>{
+  it("retains no empty partition after dry run or a rejected dashboard read",async()=>{
+    const a=make("cleanup-read-only");active=a;const tracker=trackPartition(a);
+    try{
       a.views.retrieve.mockResolvedValueOnce(dashboard(request.view_id)).mockRejectedValueOnce(new Error("synthetic read failure"));
-      expect(await dispatch("ensure_dashboard_widget", { ...request, dry_run: true })).toMatchObject({ ok: true });
-      await turn();
-      expect(tracker.retained()).toBe(0);
-      expect(await dispatch("ensure_dashboard_widget", request)).toMatchObject({ ok: false });
-      await turn();
-      expect(tracker.retained()).toBe(0);
-    } finally { tracker.restore(); }
+      expect(await dispatch("ensure_dashboard_widget",{...request,dry_run:true})).toMatchObject({ok:true});
+      await turn();expect(tracker.retained()).toBe(0);
+      expect(await dispatch("ensure_dashboard_widget",request)).toMatchObject({ok:false});
+      await turn();expect(tracker.retained()).toBe(0);
+    }finally{tracker.restore();}
   });
-
-  it("retains genuine uncertain IDs until each exact widget is reconciled, then removes the partition", async () => {
-    const a = make("cleanup-pending");
-    active = a;
-    const tracker = trackPartition(a);
-    const one = child("one", "One"), two = child("two", "Two");
-    try {
-      a.views.retrieve.mockResolvedValue(dashboard(request.view_id));
-      a.views.create.mockResolvedValueOnce(one).mockResolvedValueOnce(two);
-      for (const name of ["One", "Two"]) {
-        expect(await dispatch("ensure_dashboard_widget", { ...request, name })).toMatchObject({ ok: false,
-          error: { code: "dashboard_widget_verification_pending" } });
-      }
-      await turn();
-      expect(tracker.retained()).toBe(1);
-      a.views.retrieve.mockImplementation(async ({ view_id }) =>
-        view_id === request.view_id ? dashboard(view_id, ["one"]) : one);
-      expect(await dispatch("ensure_dashboard_widget", { ...request, name: "One" })).toMatchObject({ ok: true, data: { action: "existing" } });
-      expect(await dispatch("ensure_dashboard_widget", { ...request, name: "Two" })).toMatchObject({ ok: false, error: { code: "dashboard_widget_verification_pending" } });
-      await turn();
-      expect(tracker.retained()).toBe(1);
-      a.views.retrieve.mockImplementation(async ({ view_id }) =>
-        view_id === request.view_id ? dashboard(view_id, ["one", "two"]) : view_id === "one" ? one : two);
-      expect(await dispatch("ensure_dashboard_widget", { ...request, name: "Two" })).toMatchObject({ ok: true, data: { action: "existing" } });
-      await turn();
-      expect(tracker.retained()).toBe(0);
-      expect(a.views.create).toHaveBeenCalledTimes(2);
-    } finally { tracker.restore(); }
+  it("retains genuine uncertain IDs until each exact widget is reconciled, then releases durable admission",async()=>{
+    const a=make("cleanup-pending"),one=child(uid(),"One"),two=child(uid(),"Two"),first={...request,name:"One"},second={...request,name:"Two"};
+    const f=bind([first,second],a);
+    a.views.retrieve.mockResolvedValue(dashboard(request.view_id));a.views.create.mockResolvedValueOnce(one).mockResolvedValueOnce(two);
+    const call=(name:string,key:string)=>dispatch("ensure_dashboard_widget",{...request,name,idempotency_key:key});
+    expect(await call("One","one")).toMatchObject(pending);
+    // Workspace-wide unknown-effect fence supersedes the old in-memory
+    // behavior that permitted several unresolved CREATEs in one workspace.
+    expect(await call("Two","two")).toMatchObject(refused);
+    expect(a.views.create).toHaveBeenCalledTimes(1);
+    expect(f.inspect(first)).toMatchObject({kind:"observed",receipt:{state:"PROVIDER_ACK",providerId:one.id}});
+    a.views.retrieve.mockImplementation(async({view_id})=>view_id===request.view_id?dashboard(view_id,[one.id]):view_id===one.id?one:two);
+    expect(await call("One","one")).toMatchObject({ok:true,data:{action:"existing"}});
+    expect(await call("Two","two")).toMatchObject(pending);
+    expect(f.inspect(second)).toMatchObject({kind:"observed",receipt:{state:"PROVIDER_ACK",providerId:two.id}});
+    expect(f.parentRows().map(r=>r.state)).toEqual(["VERIFIED","PROVIDER_ACK"]);
+    a.views.retrieve.mockImplementation(async({view_id})=>view_id===request.view_id?dashboard(view_id,[one.id,two.id]):view_id===one.id?one:two);
+    expect(await call("Two","two")).toMatchObject({ok:true,data:{action:"existing"}});
+    expect(f.parentRows().map(r=>r.state)).toEqual(["VERIFIED","VERIFIED"]);
+    expect(a.views.create).toHaveBeenCalledTimes(2);
   });
-
-  it("does not lose an uncertain creation when another dashboard reconciles the last earlier pending entry", async () => {
-    const a = make("cleanup-race");
-    active = a;
-    const tracker = trackPartition(a);
-    const one = child("first", "First"), two = child("second", "Second", "other-dashboard");
-    const entered = gate(), blocked = gate();
-    try {
-      a.views.retrieve.mockResolvedValue(dashboard(request.view_id));
-      a.views.create.mockResolvedValueOnce(one);
-      expect(await dispatch("ensure_dashboard_widget", { ...request, name: "First" })).toMatchObject({ ok: false,
-        error: { code: "dashboard_widget_verification_pending" } });
-      a.views.retrieve.mockImplementation(async ({ view_id }) =>
-        view_id === request.view_id ? dashboard(view_id, ["first"]) :
-          view_id === "first" ? one : dashboard("other-dashboard"));
-      a.views.create.mockImplementationOnce(async () => {
-        entered.release(); await blocked.promise; return two;
-      });
-      const other = { ...request, view_id: "other-dashboard", name: "Second" };
-      const inFlight = dispatch("ensure_dashboard_widget", other);
-      await entered.promise;
-      try {
-        expect(await dispatch("ensure_dashboard_widget", { ...request, name: "First" })).toMatchObject({ ok: true, data: { action: "existing" } });
-      } finally {
-        blocked.release();
-        await inFlight;
-      }
-      expect(await inFlight).toMatchObject({ ok: false,
-        error: { code: "dashboard_widget_verification_pending" } });
-      expect(await dispatch("ensure_dashboard_widget", other)).toMatchObject({ ok: false, error: { code: "dashboard_widget_verification_pending" } });
-      expect(a.views.create).toHaveBeenCalledTimes(2);
-      await turn();
-      expect(tracker.retained()).toBe(1);
-    } finally { tracker.restore(); }
+  it("does not lose an uncertain creation when another dashboard reconciles the last earlier pending entry",async()=>{
+    const a=make("cleanup-race"),otherId=uid(),first={...request,name:"First"},other={...request,view_id:otherId,name:"Second"},one=child(uid(),"First"),two=child(uid(),"Second",otherId);
+    const f=bind([first,other],a),entered=gate(),blocked=gate();
+    a.views.retrieve.mockImplementation(async({view_id})=>view_id===first.view_id?dashboard(view_id):view_id===otherId?dashboard(view_id):view_id===one.id?one:two);
+    a.views.create.mockResolvedValueOnce(one);
+    const call=(intent:typeof request,key:string)=>dispatch("ensure_dashboard_widget",{...intent,idempotency_key:key});
+    expect(await call(first,"first")).toMatchObject(pending);
+    expect(await call(other,"second")).toMatchObject(refused);
+    a.views.retrieve.mockImplementation(async({view_id})=>view_id===first.view_id?dashboard(view_id,[one.id]):view_id===otherId?dashboard(view_id):view_id===one.id?one:two);
+    expect(await call(first,"first")).toMatchObject({ok:true,data:{action:"existing"}});
+    a.views.create.mockImplementationOnce(async()=>{entered.release();await blocked.promise;return two;});
+    const inflight=call(other,"second");await entered.promise;
+    try{expect(await call(first,"first")).toMatchObject({ok:true,data:{action:"existing"}});}
+    finally{blocked.release();await inflight;}
+    expect(await inflight).toMatchObject(pending);
+    expect(await call(other,"second")).toMatchObject(pending);
+    expect(f.parentRows().map(r=>r.state)).toEqual(["VERIFIED","PROVIDER_ACK"]);
+    expect(f.inspect(other)).toMatchObject({kind:"observed",receipt:{state:"PROVIDER_ACK",providerId:two.id}});
+    expect(a.views.create).toHaveBeenCalledTimes(2);
   });
 });

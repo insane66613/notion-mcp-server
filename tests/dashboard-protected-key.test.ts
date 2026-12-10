@@ -6,6 +6,17 @@ import { initOperations } from "../src/operations/index.js";
 import { dispatch } from "../src/dispatch/index.js";
 import { beginIdempotentRequest, markDownstreamAttempt } from "../src/dispatch/protected-idempotency.js";
 
+import { strictLegacyWidgetFixture } from "./fixtures/strict-legacy-widget.js";
+import { strictLegacyCompositeFixture } from "./fixtures/strict-legacy-composite.js";
+const workerRoute=vi.hoisted(()=>({current:undefined as ReturnType<typeof import("../src/coordination/protected-mutation-client.js").createProtectedMutationClient>|undefined}));
+vi.mock("../src/coordination/protected-mutation-client.js",async original=>{
+  const real=await original<typeof import("../src/coordination/protected-mutation-client.js")>();
+  return {...real,gatewayProtectedMutationClient:(...args:Parameters<typeof real.gatewayProtectedMutationClient>)=>(workerRoute.current??real.gatewayProtectedMutationClient)(...args)};
+});
+let workerFixture:{dispose:()=>void}|undefined;
+function bindWorker<T extends {route:NonNullable<typeof workerRoute.current>;dispose:()=>void}>(f:T):T{workerFixture?.dispose();workerFixture=f;workerRoute.current=f.route;return f;}
+afterEach(()=>{workerRoute.current=undefined;workerFixture?.dispose();workerFixture=undefined;});
+
 const stub = {
   dataSources: { retrieve: vi.fn() },
   views: { retrieve: vi.fn(), create: vi.fn() },
@@ -201,36 +212,21 @@ describe("protected Dashboard create idempotency", () => {
   });
 
   it("denies a keyed Dashboard CREATE without operator approval and durably deduplicates the HOLD", async () => {
-    const payload = { ...request, idempotency_key: "protected-dashboard-create-1" };
-    const first = await dispatch("create_view", payload);
-    expect(first).toMatchObject({
-      ok: false, error: { code: "dashboard_widget_coordination_hold" },
-      idempotency_receipt: { decision: "accepted", durable: true },
-    });
-    const again = await dispatch("create_view", payload);
-    expect(again).toMatchObject({
-      ok: false, idempotency_receipt: { decision: "deduplicated", durable: true },
-    });
-    expect(stub.views.create).not.toHaveBeenCalled();
-    const { readFile } = await import("node:fs/promises");
-    const state = JSON.parse(await readFile(process.env.NOTION_MCP_IDEMPOTENCY_STATE_PATH!, "utf8"));
-    const phases = Object.values((Object.values(state.entries)[0] as any).phase_progress ?? {}) as any[];
-    expect(phases).toEqual([]);
+    const denied={...request,data_source_id:"77ceffb998b244e9a4b34078eb30fd35"};
+    const f=bindWorker(strictLegacyWidgetFixture([{...denied,name:"Approved alternative"}],stub));
+    const payload={...denied,idempotency_key:"protected-dashboard-create-1"};
+    for(let i=0;i<2;i++)expect(await dispatch("create_view",payload)).toMatchObject({ok:false,error:{send_state:"not_sent"}});
+    // Refused before admission: do not fabricate an accepted legacy JSON receipt.
+    expect(f.parentRows()).toEqual([]);expect(f.inspect(denied)).toMatchObject({kind:"not_found"});
+    expect(stub.views.create).not.toHaveBeenCalled();expect(stub.views.retrieve).not.toHaveBeenCalled();
   });
 
   it("denies ensure_dashboard_widget before the native CREATE phase when operator approval is missing", async () => {
-    const result = await dispatch("ensure_dashboard_widget", {
-      ...request, idempotency_key: "R45-ensure-create",
-    });
-    expect(result).toMatchObject({
-      ok: false, error: { code: "dashboard_widget_coordination_hold" },
-      idempotency_receipt: { decision: "accepted", durable: true },
-    });
-    expect(stub.views.create).not.toHaveBeenCalled();
-    const { readFile } = await import("node:fs/promises");
-    const ledger = JSON.parse(await readFile(process.env.NOTION_MCP_IDEMPOTENCY_STATE_PATH!, "utf8"));
-    const entry = Object.values(ledger.entries)[0] as any;
-    expect(entry.phase_progress ?? {}).toEqual({});
+    const denied={...request,data_source_id:"77ceffb998b244e9a4b34078eb30fd35"};
+    const f=bindWorker(strictLegacyWidgetFixture([{...denied,name:"Approved alternative"}],stub));
+    expect(await dispatch("ensure_dashboard_widget",{...denied,idempotency_key:"R45-ensure-create"})).toMatchObject({ok:false,error:{send_state:"not_sent"}});
+    expect(f.parentRows()).toEqual([]);expect(f.inspect(denied)).toMatchObject({kind:"not_found"});
+    expect(stub.views.create).not.toHaveBeenCalled();expect(stub.views.retrieve).not.toHaveBeenCalled();
   });
 
   it("rejects mixed unkeyed batches and item-level keys before SDK access", async () => {
@@ -321,29 +317,17 @@ describe("R42 protected visual publication reuses the incumbent ledger", () => {
   });
 
   it("executes keyed trusted publication once and durably deduplicates a repeat", async () => {
-    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
-    stub.fileUploads.create.mockReset().mockResolvedValue({
-      id: "77ceffb9-98b2-44e9-a4b3-4078eb30fd35", status: "pending",
-    });
-    stub.fileUploads.send.mockReset().mockResolvedValue({
-      id: "77ceffb9-98b2-44e9-a4b3-4078eb30fd35", status: "uploaded", content_type: "text/html",
-    });
-    stub.blocks.children.append.mockReset().mockResolvedValue({
-      results: [{ id: "b18bd0fd-236e-49cc-8a7f-2cc9b2d712dd", type: "embed" }],
-    });
-    const payload = { ...visual, idempotency_key: "protected-r42-kpi-1" };
-    const first = await dispatch("render_visual_component", payload);
-
-    expect(first).toMatchObject({
-      ok: true, idempotency_receipt: { decision: "accepted", durable: true },
-    });
-    const again = await dispatch("render_visual_component", payload);
-    expect(again).toMatchObject({
-      idempotency_receipt: { decision: "deduplicated", durable: true },
-    });
-    expect(stub.fileUploads.create).toHaveBeenCalledTimes(1);
-    expect(stub.fileUploads.send).toHaveBeenCalledTimes(1);
-    expect(stub.blocks.children.append).toHaveBeenCalledTimes(1);
+    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS","true");
+    const f=bindWorker(strictLegacyCompositeFixture("render_visual_component",visual));
+    const payload={...visual,idempotency_key:"protected-r42-kpi-1"};
+    const first=await dispatch("render_visual_component",payload);
+    expect(first).toMatchObject({ok:true,idempotency_receipt:{decision:"accepted",durable:true}});
+    workerRoute.current=f.reopen();const again=await dispatch("render_visual_component",payload);
+    expect(again).toMatchObject({ok:true,idempotency_receipt:{decision:"deduplicated",durable:true,receipt_id:(first as any).idempotency_receipt.receipt_id}});
+    expect(f.writes).toEqual(["create","send","append"]);expect(f.compositeRows()).toHaveLength(1);
+    const block=[...f.blocks.values()][0];block.embed.caption=[{plain_text:"drifted"}];
+    expect(await dispatch("render_visual_component",payload)).toMatchObject({ok:false,error:{send_state:"not_sent"}});
+    expect(f.writes).toEqual(["create","send","append"]);
   });
 
   it("keeps a prior attempted visual publication indeterminate across reservations", async () => {
@@ -530,60 +514,28 @@ describe("R43 HTML multi-step protected checkpoint recovery", () => {
   const BLOCK_ID = "b18bd0fd-236e-49cc-8a7f-2cc9b2d712dd";
 
   it("fsyncs create, send and embed-append responses in the incumbent ledger", async () => {
-    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
-    stub.fileUploads.create.mockReset().mockResolvedValue({ id: FILE_ID, status: "pending" });
-    stub.fileUploads.send.mockReset().mockResolvedValue({ id: FILE_ID, status: "uploaded", content_type: "text/html" });
-    stub.blocks.children.append.mockReset().mockResolvedValue({ results: [{ id: BLOCK_ID, type: "embed" }] });
-    const result = await dispatch("render_visual_component", {
-      ...visual, idempotency_key: "R43-phases-ok",
-    });
-    expect(result).toMatchObject({
-      ok: true, idempotency_receipt: { decision: "accepted", durable: true },
-    });
-    const { readFile } = await import("node:fs/promises");
-    const ledger = JSON.parse(await readFile(process.env.NOTION_MCP_IDEMPOTENCY_STATE_PATH!, "utf8"));
-    const entries = Object.values(ledger.entries) as any[];
-    expect(entries).toHaveLength(1);
-    const phases = Object.values(entries[0].phase_progress) as any[];
-    expect(phases.map(p => [p.phase, p.status])).toEqual([
-      ["file_upload.create", "response_verified"],
-      ["file_upload.send", "response_verified"],
-      ["file_upload.embed_append", "response_verified"],
-    ]);
-    expect(phases[0].file_upload_id).toBe(FILE_ID);
-    expect(phases[2].block_id).toBe(BLOCK_ID);
-    expect(stub.fileUploads.create).toHaveBeenCalledTimes(1);
-    expect(stub.blocks.children.append).toHaveBeenCalledTimes(1);
+    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS","true");
+    const f=bindWorker(strictLegacyCompositeFixture("render_visual_component",visual));
+    const result=await dispatch("render_visual_component",{...visual,idempotency_key:"R43-phases-ok"});
+    expect(result).toMatchObject({ok:true,idempotency_receipt:{decision:"accepted",durable:true}});
+    const rows=f.compositeRows();expect(rows).toHaveLength(1);expect(rows[0]).toMatchObject({state:"VERIFIED",phase_index:3,phase_count:3});
+    const phases=JSON.parse(String(rows[0].effects));
+    expect(phases.map((p:any)=>p.phase)).toEqual(["upload_create","upload_send","embed_append"]);
+    expect(phases[0].id).toBe([...f.uploads.keys()][0]);expect(phases[1].id).toBe(phases[0].id);expect(phases[2].id).toBe([...f.blocks.keys()][0]);
+    expect(f.parentRows()[0]).toMatchObject({state:"VERIFIED",effect_id:rows[0].receipt_id});
+    expect(f.writes).toEqual(["create","send","append"]);
   });
 
   it("keeps a lost send response STARTED and prevents a new-key bypass/replay", async () => {
-    vi.stubEnv("NOTIONNOW_RESUME_DEPLOYMENT_SHA256", "a".repeat(64));
-    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
-    stub.fileUploads.create.mockReset().mockResolvedValue({ id: FILE_ID, status: "pending" });
-    stub.fileUploads.send.mockReset().mockRejectedValueOnce(new Error("lost provider response"));
-    stub.blocks.children.append.mockReset();
-    const first = await dispatch("render_visual_component", {
-      ...visual, idempotency_key: "R43-phases-lost",
-    });
-    expect(first).toMatchObject({
-      ok: false, error: { code: "upload_outcome_unknown" },
-      idempotency_receipt: { decision: "indeterminate", durable: false },
-    });
-    const { getReceiptById } = await import("../src/dispatch/protected-idempotency.js");
-    const receipt = await getReceiptById((first as any).idempotency_receipt.receipt_id);
-    expect(receipt).toMatchObject({ ok: true, data: { recovery: {
-      classification: "native_reconciliation_required",
-      unresolved_provider_phase_indices: [2],
-      observed_provider_response_phase_indices: [1],
-    } } });
-    const second = await dispatch("render_visual_component", {
-      ...visual, idempotency_key: "R43-phases-bypass",
-    });
-    expect(second).toMatchObject({ ok: false, error: {
-      code: "target_reconciliation_required",
-    } });
-    expect(stub.fileUploads.create).toHaveBeenCalledTimes(1);
-    expect(stub.fileUploads.send).toHaveBeenCalledTimes(1);
-    expect(stub.blocks.children.append).not.toHaveBeenCalled();
+    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS","true");
+    const f=bindWorker(strictLegacyCompositeFixture("render_visual_component",visual,{fail:"send"}));
+    const first=await dispatch("render_visual_component",{...visual,idempotency_key:"R43-phases-lost"});
+    expect(first).toMatchObject({ok:false,error:{code:"upload_outcome_unknown",send_state:"sent_outcome_unknown"},idempotency_receipt:{decision:"indeterminate",durable:false}});
+    expect(f.compositeRows()[0]).toMatchObject({state:"AMBIGUOUS",phase_index:1,phase_count:3});
+    expect(JSON.parse(String(f.compositeRows()[0].effects))).toEqual([{phase:"upload_create",id:[...f.uploads.keys()][0]}]);
+    expect((first as any).error.details.effects.map((p:any)=>p.status)).toEqual(["response_verified","indeterminate","not_attempted"]);
+    expect(await dispatch("render_visual_component",{...visual,idempotency_key:"R43-phases-lost"})).toMatchObject({ok:false,error:{send_state:"sent_outcome_unknown"}});
+    expect(await dispatch("render_visual_component",{...visual,idempotency_key:"R43-phases-bypass"})).toMatchObject({ok:false,error:{send_state:"not_sent"}});
+    expect(f.writes).toEqual(["create","send"]);expect(f.parentRows()[0]).toMatchObject({state:"ACTIVE"});
   });
 });

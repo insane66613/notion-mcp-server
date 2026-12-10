@@ -1,4 +1,5 @@
-import { Client } from "../utils/notion-sdk-runtime.js";
+import { Client, APIResponseError } from "../utils/notion-sdk-runtime.js";
+import { DefinitiveWidgetRejection } from "../coordination/widget-create-protocol.js";
 import { compileWhere, type PropertyTypes } from "../schema/filter-dsl.js";
 import { asSdk, type CreateViewBody } from "../utils/notion-types.js";
 import { canonicalId, WidgetWhereResolutionError, type WidgetIntent } from "./protocol.js";
@@ -33,6 +34,36 @@ export function createServiceOwnedNotionProvider(credential: string): ServicePro
     if (!props || !Object.keys(props).length || Object.values(props).some(p => typeof record(p)?.id !== "string" || typeof record(p)?.type !== "string")) throw Error("source schema unavailable");
     return props;
   };
+  const inspectTarget = async (intent: WidgetIntent) => {
+    try {
+      const layout = inspectDashboardLayout(await client.views.retrieve({view_id:intent.view_id}),intent.view_id);
+      if(!layout.ok)return {code:layout.code} as const;
+      const capacity=checkWidgetCapacity(layout.rows,intent.placement);
+      let matching:{id:string;widget:Record<string,unknown>}|undefined;
+      for(const id of layout.rows.flat()){
+        let widget:Record<string,unknown>|undefined;
+        try{widget=record(await client.views.retrieve({view_id:id}));}
+        catch{return {code:capacity??"dashboard_layout_unavailable"} as const;}
+        if(!widget||!sameId(widget.id,id)||!sameId(widget.dashboard_view_id,intent.view_id)||typeof widget.name!=="string")
+          return {code:capacity??"dashboard_layout_unavailable"} as const;
+        if(logicalName(widget.name)!==logicalName(intent.name))continue;
+        if(matching||widget.name!==intent.name||widget.type!==intent.type||!sameId(widget.data_source_id,intent.data_source_id)||!widgetPlacementMatches(layout.rows,id,intent.placement))
+          return {code:"dashboard_widget_conflict"} as const;
+        matching={id,widget};
+      }
+      return {matching,capacity};
+    }catch{return {code:"dashboard_layout_unavailable"} as const;}
+  };
+  const verifyDetail=async(id:string,intent:WidgetIntent):Promise<boolean|string>=>{
+    const [childRaw,parentRaw]=await Promise.all([client.views.retrieve({view_id:id}),client.views.retrieve({view_id:intent.view_id})]);
+    const child=record(childRaw);
+    if(!child||!sameId(child.id,id)||!sameId(child.dashboard_view_id,intent.view_id))return false;
+    const layout=inspectDashboardLayout(parentRaw,intent.view_id);
+    if(!layout.ok||!widgetPlacementMatches(layout.rows,canonicalId(id)!,intent.placement))return false;
+    if(!sameId(child.data_source_id,intent.data_source_id)||child.name!==intent.name||child.type!==intent.type)return "dashboard_widget_conflict";
+    try{return widgetSettingsRefusal(child,intent,await properties(intent))??true;}catch{return false;}
+  };
+
   return Object.freeze({
     identity: () => client.users.me({}),
     reconcileVerified: true as const,
@@ -48,50 +79,47 @@ export function createServiceOwnedNotionProvider(credential: string): ServicePro
         return { ...intent, filter };
       } catch { throw new WidgetWhereResolutionError("where_compile_error"); }
     },
+    preflightTyped: async(intent:WidgetIntent)=>{
+      const target=await inspectTarget(intent);
+      return target.code??(!target.matching?target.capacity:undefined);
+    },
     beforeCreate: async (intent: WidgetIntent) => {
-      // READ-ONLY and invoked under the durable per-Dashboard reservation.
-      // Never create from this callback, including after a timed-out read.
-      try {
-        const layout = inspectDashboardLayout(await client.views.retrieve({ view_id: intent.view_id }), intent.view_id);
-        if (!layout.ok) return layout.code;
-        const capacity = checkWidgetCapacity(layout.rows, intent.placement);
-        let matchingId: string | undefined;
-        for (const id of layout.rows.flat()) {
-          let widget: Record<string, unknown> | undefined;
-          try { widget = record(await client.views.retrieve({ view_id: id })); }
-          catch { return capacity ?? "dashboard_layout_unavailable"; }
-          if (!widget || !sameId(widget.id, id) || !sameId(widget.dashboard_view_id, intent.view_id) || typeof widget.name !== "string") return capacity ?? "dashboard_layout_unavailable";
-          if (logicalName(widget.name) !== logicalName(intent.name)) continue;
-          // Reconciliation must not CREATE a duplicate, and must not adopt a
-          // same-name widget if source/type/placement/settings have drifted.
-          if (matchingId || widget.name !== intent.name || widget.type !== intent.type ||
-              !sameId(widget.data_source_id, intent.data_source_id) ||
-              !widgetPlacementMatches(layout.rows, id, intent.placement)) return "dashboard_widget_conflict";
-          let schema: unknown;
-          try { schema = await properties(intent); } catch { return "view_filter_schema_unavailable"; }
-          const refusal = widgetSettingsRefusal(widget, intent, schema);
-          if (refusal) return refusal;
-          matchingId = id;
-        }
-        // A verified existing membership does not consume Dashboard capacity
-        // and never initiates an irreversible provider mutation.
-        if (matchingId) return { existingProviderId: matchingId };
-        if (capacity) return capacity;
-        try { await properties(intent); } catch { return "view_filter_schema_unavailable"; }
-      } catch { return "dashboard_layout_unavailable"; }
+      const target=await inspectTarget(intent);
+      if(target.code)return target.code;
+      if(target.matching){
+        let schema:unknown;
+        try{schema=await properties(intent);}catch{return "view_filter_schema_unavailable";}
+        const refusal=widgetSettingsRefusal(target.matching.widget,intent,schema);
+        return refusal??{existingProviderId:target.matching.id};
+      }
+      if(target.capacity)return target.capacity;
+      try{await properties(intent);}catch{return "view_filter_schema_unavailable";}
       return undefined;
     },
+
     createWidget: async (intent: WidgetIntent) => {
-      const created = await client.views.create(asSdk<CreateViewBody>(intent));
-      return created.id;
+      try {
+        const created = await client.views.create(asSdk<CreateViewBody>(intent));
+        return created.id;
+      } catch (err) {
+        // Pinned SDK 5.32.0, retry:false; official status/retry guidance
+        // permits these exact rejections. Never infer no-write from a
+        // timeout, foreign error, mismatched code, or unknown response body.
+        if(err instanceof APIResponseError){
+          const pairs = {400:"validation_error",401:"unauthorized",403:"restricted_resource",404:"object_not_found",429:"rate_limited",529:"service_overload"} as const;
+          const code = pairs[err.status as keyof typeof pairs];
+          if(code && code === err.code){
+            try {
+              const body = record(JSON.parse(err.body));
+              if(body?.object==="error" && body.code===code && body.status===err.status)
+                return new DefinitiveWidgetRejection(code);
+            } catch {}
+          }
+        }
+        throw err;
+      }
     },
-    verifyWidget: async (id: string, intent: WidgetIntent) => {
-      const [childRaw, parentRaw] = await Promise.all([client.views.retrieve({ view_id: id }), client.views.retrieve({ view_id: intent.view_id })]);
-      const child = record(childRaw);
-      if (!child || !sameId(child.id, id) || !sameId(child.dashboard_view_id, intent.view_id) || !sameId(child.data_source_id, intent.data_source_id) || child.name !== intent.name || child.type !== intent.type) return false;
-      const layout = inspectDashboardLayout(parentRaw, intent.view_id);
-      if (!layout.ok || !widgetPlacementMatches(layout.rows, canonicalId(id)!, intent.placement)) return false;
-      try { return widgetSettingsMatch(child, intent, await properties(intent)); } catch { return false; }
-    },
+    verifyWidget: async(id:string,intent:WidgetIntent)=>await verifyDetail(id,intent)===true,
+    verifyWidgetDetail: verifyDetail,
   });
 }

@@ -21,8 +21,11 @@ export type ProtectedMutationReply = Readonly<{
   correlation_id: string;
   state: "settled" | "refused" | "hold";
   receipt_id?: string;
+  receipt_decision?: "accepted"|"deduplicated";
+  composite_progress?: {state:string;phase_index:number;phases:Array<{kind:string;status:string;provider_id?:string}>};
   receipt_fingerprint?: string;
   refusal_code?: string;
+  hold_code?: "dashboard_widget_checkpoint_pending" | "dashboard_widget_coordination_hold" | "dashboard_widget_conflict";
   pending_provider_id?: string;
   resolved_intent?: unknown;
   request_fingerprint?: string;
@@ -34,7 +37,7 @@ export type ProtectedMutationReply = Readonly<{
 // This interface is NOT an authentication mechanism; never use caller input
 // to select the IPC endpoint, principal, credential, ledger or provider ACK.
 export type ProtectedMutationTransport = (request: ProtectedMutationRequest) => Promise<unknown>;
-type Result = OperationResult | BatchResult;
+type Result = (OperationResult & {idempotency_receipt?:{receipt_id:string;decision:"accepted"|"deduplicated"|"indeterminate";durable:boolean}}) | BatchResult;
 const MAX_REQUEST_BYTES = 256 * 1024;
 const MAX_RESPONSE_BYTES = 1024 * 1024;
 const own = (value: unknown, key: string): unknown => {
@@ -201,6 +204,8 @@ export function createProtectedMutationClient(transport?: ProtectedMutationTrans
         return unknownOutcome(correlation_id);
       if (own(response, "state") === "refused" && own(response, "result") === undefined) {
         const refusal = own(response, "refusal_code");
+        const rejected = ["validation_error","unauthorized","restricted_resource","object_not_found","rate_limited","service_overload"].find(code=>refusal==="provider_rejected_"+code);
+        if(rejected)return {ok:false,error:{code:rejected,message:"Notion definitively rejected the submitted mutation. No provider effect was recorded.",fix:"Correct the cause or respect the provider retry interval, then explicitly submit with a new durable key.",send_state:"response_received",retryable:false}};
         const drift = ["filter", "sorts", "quick_filters", "configuration"].find(field => refusal === "dashboard_widget_conflict_" + field);
         return { ok: false, error: {
           code: drift ? "dashboard_widget_conflict" : ["not_dashboard", "dashboard_layout_unavailable", "dashboard_full", "invalid_dashboard_row", "dashboard_row_full", "dashboard_widget_conflict", "view_filter_schema_unavailable", "where_compile_error", "dashboard_widget_property_alias_ambiguous"].includes(String(refusal)) ? String(refusal) : "protected_mutation_worker_refused",
@@ -215,6 +220,12 @@ export function createProtectedMutationClient(transport?: ProtectedMutationTrans
         (own(response, "request_fingerprint") === typed.requestFingerprint ? matchResolvedTypedIntent(typed, own(response, "resolved_intent"), fingerprint) : undefined) :
         minimalGatewayWidgetIntent(operation, sanitized, fingerprint);
       const pendingId = own(response, "pending_provider_id");
+      const holdCode=own(response,"hold_code");
+      if ((operation==="create_view"||operation==="ensure_dashboard_widget")&&own(response,"state")==="hold"&&result===undefined&&receipt===undefined&&!!intent&&
+          (typed?own(response,"caller_key_bound")===true:(fingerprint===idempotency_key||own(response,"caller_key_bound")===true))&&
+          (holdCode==="dashboard_widget_checkpoint_pending"||holdCode==="dashboard_widget_coordination_hold"||holdCode==="dashboard_widget_conflict")&&
+          (pendingId===undefined||validReceipt(pendingId))&&(holdCode==="dashboard_widget_coordination_hold"||validReceipt(pendingId)))
+        return {ok:false,error:{code:holdCode,message:holdCode==="dashboard_widget_conflict"?"The acknowledged widget exists but its saved settings differ from the original intent.":"The worker could not confirm a durable mutation checkpoint.",fix:"Reconcile the original receipt and provider effect; never replay CREATE.",send_state:"sent_outcome_unknown",retryable:false,details:{correlation_id,receipt_fingerprint:fingerprint,...(pendingId?{provider_id:pendingId}:{})}}};
       if ((operation === "create_view" || operation === "ensure_dashboard_widget") &&
           own(response, "state") === "hold" && result === undefined && receipt === undefined &&
           fingerprint !== undefined && !!intent && validReceipt(pendingId) &&
@@ -228,6 +239,13 @@ export function createProtectedMutationClient(transport?: ProtectedMutationTrans
           details: { correlation_id, provider_id: pendingId, receipt_fingerprint: fingerprint },
         } };
       }
+      const composite=operation==="render_visual_component"||operation==="apply_dashboard_manifest"||operation==="reconcile_dashboard";
+      const progress=own(response,"composite_progress"),phases=own(progress,"phases"),phaseIndex=own(progress,"phase_index"),progressState=own(progress,"state");
+      if(composite&&own(response,"state")==="hold"&&result===undefined&&validReceipt(receipt)&&Array.isArray(phases)&&phases.length>0&&phases.length<=64&&typeof phaseIndex==="number"&&Number.isInteger(phaseIndex)&&phaseIndex>=0&&phaseIndex<phases.length&&["PREPARED","CALL_STARTED","PROVIDER_ACK","AMBIGUOUS"].includes(String(progressState))&&phases.every((p,i)=>typeof own(p,"kind")==="string"&&/^[a-z_]{1,64}$/.test(String(own(p,"kind")))&&own(p,"status")===(i<phaseIndex?"response_verified":i>phaseIndex||progressState==="PREPARED"?"not_attempted":"indeterminate")&&(own(p,"provider_id")===undefined||!!canonicalId(own(p,"provider_id"))))){
+        const effects=phases.map(p=>({phase:own(p,"kind"),status:own(p,"status"),...(own(p,"provider_id")?{provider_id:own(p,"provider_id")}:{})}));
+        const code=operation==="reconcile_dashboard"?"dashboard_reconciliation_indeterminate":operation==="apply_dashboard_manifest"?"dashboard_partial_failure":own(phases[phaseIndex],"kind")==="upload_send"?"upload_outcome_unknown":"protected_mutation_outcome_unknown";
+        return {ok:false,error:{code,message:"The worker recorded an incomplete composite operation. Reconcile the original receipt; never replay.",send_state:"sent_outcome_unknown",retryable:false,details:{correlation_id,receipt_id:receipt,phase_index:phaseIndex,effects,indeterminate_count:effects.filter(e=>e.status==="indeterminate").length,not_attempted_count:effects.filter(e=>e.status==="not_attempted").length}},idempotency_receipt:{receipt_id:receipt,decision:"indeterminate",durable:false}};
+      }
       const data = own(result, "data");
       const widget = operation === "ensure_dashboard_widget" ? own(data, "widget") : data;
       const receiptVerified = fingerprint === undefined ? !typed && validReceipt(receipt) :
@@ -237,6 +255,8 @@ export function createProtectedMutationClient(transport?: ProtectedMutationTrans
         canonicalId(own(widget, "dashboard_view_id")) === intent.view_id && canonicalId(own(widget, "data_source_id")) === intent.data_source_id;
       if (own(response, "state") !== "settled" || !receiptVerified || !validResult(result, operation, sanitized))
         return unknownOutcome(correlation_id, validReceipt(receipt) ? receipt : undefined);
+      const decision=own(response,"receipt_decision");
+      if(composite&&validReceipt(receipt)&&(decision==="accepted"||decision==="deduplicated")&&result.ok===true)return {...result,idempotency_receipt:{receipt_id:receipt,decision,durable:true}};
       return result;
     } catch {
       // A lost/malformed response after invoking the transport is uncertain,

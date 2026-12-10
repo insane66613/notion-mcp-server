@@ -1,107 +1,45 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { beforeAll, beforeEach, afterEach, describe, it, expect, vi } from "vitest";
-
-const PAGE = "3ab5030f-c6e5-801e-b170-cd93167dd607";
-const BLOCK = "b18bd0fd-236e-49cc-8a7f-2cc9b2d712dd";
-const UPLOAD = "77ceffb9-98b2-44e9-a4b3-4078eb30fd35";
-const client = {
-  pages: { retrieve: vi.fn() },
-  blocks: { update: vi.fn(), retrieve: vi.fn(), children: { append: vi.fn(), list: vi.fn() } },
-  fileUploads: { create: vi.fn(), send: vi.fn(), complete: vi.fn() },
-  views: { create: vi.fn(), retrieve: vi.fn() },
-};
-vi.mock("../src/services/notion.js", () => ({ getClient: async () => client }));
+import { beforeAll,afterEach,describe,it,expect,vi } from "vitest";
 import { initOperations } from "../src/operations/index.js";
 import { dispatch } from "../src/dispatch/index.js";
-import { getReceiptById } from "../src/dispatch/protected-idempotency.js";
-
-let dir = "";
-const manifest = {
-  dashboard_id: "phase-r45", title: "R45", target_page_id: PAGE,
-  native_views: [],
-  visuals: [{ component_id: "r45-visual", component_type: "kpi_card" as const,
-    version: "1.0.0", props: { cards: [{ label: "Test", value: 5 }] } }],
-};
-const previous = {
-  id: BLOCK, type: "embed", embed: {
-    caption: [{ plain_text: "[nn:id=r45-visual;v=0.1.0;sha=prior1234567;gen=2026-12-01T00:00:00Z]" }],
-  },
-};
-
-beforeAll(async () => { await initOperations(); });
-beforeEach(async () => {
-  vi.clearAllMocks();
-  dir = await mkdtemp(join(tmpdir(), "r45-embed-"));
-  vi.stubEnv("NOTION_MCP_IDEMPOTENCY_STATE_PATH", join(dir, "ledger.json"));
-  vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
-  vi.stubEnv("NOTIONNOW_RESUME_DEPLOYMENT_SHA256", "a".repeat(64));
-  client.pages.retrieve.mockResolvedValue({ id: PAGE, is_locked: false, icon: null });
-  client.blocks.children.list.mockResolvedValue({
-    results: [previous], has_more: false, next_cursor: null,
-  });
-  client.fileUploads.create.mockResolvedValue({ id: UPLOAD, status: "pending" });
-  client.fileUploads.send.mockResolvedValue({ id: UPLOAD, status: "uploaded", content_type: "text/html" });
-  client.blocks.update.mockResolvedValue({ id: BLOCK, type: "embed" });
+import { strictLegacyWidgetFixture } from "./fixtures/strict-legacy-widget.js";
+import { strictLegacyCompositeFixture } from "./fixtures/strict-legacy-composite.js";
+const workerRoute=vi.hoisted(()=>({current:undefined as ReturnType<typeof import("../src/coordination/protected-mutation-client.js").createProtectedMutationClient>|undefined}));
+vi.mock("../src/coordination/protected-mutation-client.js",async original=>{
+  const real=await original<typeof import("../src/coordination/protected-mutation-client.js")>();
+  return {...real,gatewayProtectedMutationClient:(...args:Parameters<typeof real.gatewayProtectedMutationClient>)=>(workerRoute.current??real.gatewayProtectedMutationClient)(...args)};
 });
-afterEach(async () => {
-  vi.unstubAllEnvs();
-  if (dir) await rm(dir, { recursive: true, force: true });
-  dir = "";
-});
-describe("R45 visual update durable phase checkpoint", () => {
-  it("fsyncs STARTED then response_verified for a native matching block update", async () => {
-    const result = await dispatch("reconcile_dashboard", {
-      manifest, dry_run: false, idempotency_key: "R45-phase-ok",
-    });
-    expect(result).toMatchObject({ ok: true, idempotency_receipt: { durable: true } });
-    expect(client.blocks.update).toHaveBeenCalledTimes(1);
-    const ledger = JSON.parse(await readFile(join(dir, "ledger.json"), "utf8"));
-    const entry = Object.values(ledger.entries)[0] as any;
-    const phases = Object.values(entry.phase_progress) as any[];
-    expect(phases).toEqual(expect.arrayContaining([
-      expect.objectContaining({ phase: "dashboard.embed_update", status: "response_verified",
-        block_id: BLOCK, file_upload_id: UPLOAD }),
-    ]));
-  });
+let workerFixture:{dispose:()=>void}|undefined;
+function bindWorker<T extends {route:NonNullable<typeof workerRoute.current>;dispose:()=>void}>(f:T):T{workerFixture?.dispose();workerFixture=f;workerRoute.current=f.route;return f;}
+afterEach(()=>{workerRoute.current=undefined;workerFixture?.dispose();workerFixture=undefined;});
 
-  it("preserves a started phase when the native block update acknowledgment is lost", async () => {
-    client.blocks.update.mockRejectedValueOnce(new Error("post-send response lost"));
-    const first = await dispatch("reconcile_dashboard", {
-      manifest, dry_run: false, idempotency_key: "R45-phase-lost",
-    });
-    expect(first).toMatchObject({ ok: false, error: {
-      code: "dashboard_reconciliation_indeterminate", send_state: "sent_outcome_unknown",
-    }, idempotency_receipt: { decision: "indeterminate", durable: false } });
-    const id = (first as any).idempotency_receipt.receipt_id;
-    const recovered = await getReceiptById(id);
-    expect(recovered).toMatchObject({ ok: true, data: {
-      recovery: { classification: "native_reconciliation_required" },
-    } });
-    const ledger = JSON.parse(await readFile(join(dir, "ledger.json"), "utf8"));
-    const entry = Object.values(ledger.entries)[0] as any;
-    const phases = Object.values(entry.phase_progress) as any[];
-    expect(phases).toEqual(expect.arrayContaining([
-      expect.objectContaining({ phase: "dashboard.embed_update", status: "started",
-        block_id: BLOCK, file_upload_id: UPLOAD }),
-    ]));
-    expect(client.blocks.update).toHaveBeenCalledTimes(1);
+const PAGE="3ab5030f-c6e5-801e-b170-cd93167dd607",BLOCK="b18bd0fd-236e-49cc-8a7f-2cc9b2d712dd";
+const manifest={dashboard_id:"phase-r45",title:"R45",target_page_id:PAGE,native_views:[],visuals:[{component_id:"r45-visual",component_type:"kpi_card",version:"1.0.0",props:{cards:[{label:"Test",value:5}]}}]};
+const payload={manifest,dry_run:false};
+beforeAll(async()=>{await initOperations()});
+afterEach(()=>vi.unstubAllEnvs());
+function fixture(fail?:"update"|"malformed"){vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS","true");const f=bindWorker(strictLegacyCompositeFixture("reconcile_dashboard",payload,{existing:{component:"r45-visual",id:BLOCK},fail}));vi.stubEnv("NOTION_MCP_IDEMPOTENCY_STATE_PATH",f.legacyPath);return f;}
+describe("R45 visual update durable phase checkpoint",()=>{
+  it("fsyncs STARTED then response_verified for a native matching block update",async()=>{
+    const f=fixture(),result=await dispatch("reconcile_dashboard",{...payload,idempotency_key:"R45-phase-ok"});
+    expect(result).toMatchObject({ok:true,idempotency_receipt:{durable:true}});
+    expect(f.writes).toEqual(["create","send","update"]);const row=f.compositeRows()[0];
+    expect(row).toMatchObject({state:"VERIFIED",phase_index:3,phase_count:3});
+    expect(JSON.parse(String(row.effects))).toEqual([{phase:"upload_create",id:[...f.uploads.keys()][0]},{phase:"upload_send",id:[...f.uploads.keys()][0]},{phase:"embed_update",id:BLOCK.replace(/-/g,"")}]);
+    expect(f.parentRows()[0]).toMatchObject({state:"VERIFIED",effect_id:row.receipt_id});
   });
-
-  it("refuses malformed successful provider identity without marking phase settled", async () => {
-    client.blocks.update.mockResolvedValueOnce({ id: "different-block", type: "embed" });
-    const result = await dispatch("reconcile_dashboard", {
-      manifest, dry_run: false, idempotency_key: "R45-phase-malformed",
-    });
-    expect(result).toMatchObject({ ok: false, error: {
-      code: "dashboard_reconciliation_indeterminate", send_state: "sent_outcome_unknown",
-    } });
-    const ledger = JSON.parse(await readFile(join(dir, "ledger.json"), "utf8"));
-    const entry = Object.values(ledger.entries)[0] as any;
-    const phases = Object.values(entry.phase_progress) as any[];
-    expect(phases).toEqual(expect.arrayContaining([
-      expect.objectContaining({ phase: "dashboard.embed_update", status: "started" }),
-    ]));
+  it("preserves a started phase when the native block update acknowledgment is lost",async()=>{
+    const f=fixture("update"),first=await dispatch("reconcile_dashboard",{...payload,idempotency_key:"R45-phase-lost"});
+    expect(first).toMatchObject({ok:false,error:{code:"dashboard_reconciliation_indeterminate",send_state:"sent_outcome_unknown"},idempotency_receipt:{decision:"indeterminate",durable:false}});
+    expect(f.compositeRows()[0]).toMatchObject({state:"AMBIGUOUS",phase_index:2,phase_count:3,receipt_id:(first as any).idempotency_receipt.receipt_id});
+    expect(JSON.parse(String(f.compositeRows()[0].effects))).toEqual([{phase:"upload_create",id:[...f.uploads.keys()][0]},{phase:"upload_send",id:[...f.uploads.keys()][0]}]);
+    expect((first as any).error.details.effects[2]).toMatchObject({phase:"embed_update",status:"indeterminate"});
+    expect(await dispatch("reconcile_dashboard",{...payload,idempotency_key:"R45-phase-lost"})).toMatchObject({ok:false,error:{send_state:"sent_outcome_unknown"}});
+    expect(f.writes).toEqual(["create","send","update"]);
+  });
+  it("refuses malformed successful provider identity without marking phase settled",async()=>{
+    const f=fixture("malformed"),result=await dispatch("reconcile_dashboard",{...payload,idempotency_key:"R45-phase-malformed"});
+    expect(result).toMatchObject({ok:false,error:{code:"dashboard_reconciliation_indeterminate",send_state:"sent_outcome_unknown"}});
+    expect(f.compositeRows()[0]).toMatchObject({state:"AMBIGUOUS",phase_index:2});
+    expect(f.parentRows()[0]).toMatchObject({state:"ACTIVE"});expect(f.writes).toEqual(["create","send","update"]);
   });
 });

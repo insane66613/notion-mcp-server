@@ -7,7 +7,11 @@ import { fingerprintWidgetIntent, parseWidgetReceiptScope } from "./widget-ident
 // The provider adapter must disable all automatic CREATE retries.
 type Awaitable<T> = T | PromiseLike<T>;
 type Ambiguity = "create_threw" | "create_timeout" | "invalid_provider_id";
-type HoldReason = "invalid_input" | "identity_unavailable" | "ledger_unavailable" | "admission_refused" |
+// Only a trusted provider adapter may construct this bounded response marker.
+export class DefinitiveWidgetRejection {
+  constructor(readonly code: "validation_error" | "unauthorized" | "restricted_resource" | "object_not_found" | "rate_limited" | "service_overload") {}
+}
+type HoldReason = "acknowledged_drift" | "provider_rejected" | "invalid_input" | "identity_unavailable" | "ledger_unavailable" | "admission_refused" |
   "existing_receipt" | "fingerprint_conflict" | "call_not_allowed" |
   "provider_outcome_unknown" | "json_checkpoint_not_confirmed" | "ambiguity_not_confirmed" |
   "ack_not_confirmed" | "verification_not_confirmed" | "preflight_refused";
@@ -144,6 +148,12 @@ export async function executeWidgetCreate<T>(options: WidgetCreateOptions<T>): P
   // The only CREATE invocation. A timeout does not cancel or disprove the
   // provider write; late success/rejection cannot trigger another attempt.
   const outcome = await bounded(() => create(intent), timeoutMs);
+  if (outcome.kind === "returned" && outcome.value instanceof DefinitiveWidgetRejection) {
+    const done = ledger.markDefinitiveNoWrite(scope,key,fingerprint,lease);
+    if(done.kind === "updated" && done.receipt.state === "NO_WRITE")
+      return {kind:"hold",reason:"provider_rejected",state:"NO_WRITE",preflightCode:outcome.value.code};
+    return {kind:"hold",reason:"ambiguity_not_confirmed"};
+  }
   const id = outcome.kind === "returned" ? providerUuid(outcome.value) : undefined;
   if (!id) {
     const evidence: Ambiguity = outcome.kind === "timeout" ? "create_timeout" :

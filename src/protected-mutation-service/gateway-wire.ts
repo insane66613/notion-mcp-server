@@ -43,9 +43,9 @@ function createGatewayFrameHandler(handler: ReturnType<typeof createMutationHand
       payload: typed ? { ...typed.base, where: typed.where } : intent, idempotency_key: typed ? typed.requestFingerprint : fingerprint, correlation_id: correlation }));
     try {
       const answer = await handler(peer, workerFrame, { operation, key });
-      if (answer.correlation_id === correlation && answer.result.kind === "hold" && (answer.result.reason === "caller_key_refused" || answer.result.reason === "typed_resolution_refused" || answer.result.reason === "unified_admission_refused")) {
-        const code = answer.result.reason === "typed_resolution_refused" ? answer.result.refusalCode : undefined;
-        return { ...envelope, state: "refused", ...(code === "view_filter_schema_unavailable" || code === "where_compile_error" ? { refusal_code: code } : {}) };
+      if (answer.correlation_id === correlation && answer.result.kind === "hold" && (answer.result.reason === "policy_denied" || answer.result.reason === "caller_key_refused" || answer.result.reason === "typed_resolution_refused" || answer.result.reason === "unified_admission_refused" || answer.result.reason === "widget_conflict_refused")) {
+        const code = answer.result.reason === "typed_resolution_refused" || answer.result.reason === "widget_conflict_refused" ? answer.result.refusalCode : undefined;
+        return { ...envelope, state: "refused", ...(typeof code==="string"&&/^[a-z_]{1,80}$/.test(code)?{refusal_code:code}:{}) };
       }
       if (typed) {
         if (answer.request_fingerprint !== typed.requestFingerprint || !answer.resolved_intent) return { ...envelope, state: "hold" };
@@ -54,8 +54,25 @@ function createGatewayFrameHandler(handler: ReturnType<typeof createMutationHand
       }
       if (!intent || !fingerprint) return { ...envelope, state: "hold" };
       if (key !== fingerprint && answer.caller_key_bound !== true) return { ...envelope, state: "hold" };
-      if (answer.correlation_id === correlation && answer.result.kind === "hold" && answer.result.reason === "preflight_refused" && answer.result.state === "PREPARED")
+      if (answer.correlation_id === correlation && answer.result.kind === "hold" && answer.result.reason === "provider_rejected" && answer.result.state === "NO_WRITE")
+        return { ...envelope, state:"refused", refusal_code:"provider_rejected_"+answer.result.preflightCode };
+      if (answer.correlation_id === correlation && answer.result.kind === "hold" && answer.result.reason === "preflight_refused" && (answer.result.state === "PREPARED" || answer.result.state === "NO_WRITE"))
         return { ...envelope, state: "refused", refusal_code: answer.result.preflightCode };
+      if (answer.correlation_id === correlation && answer.result.kind === "hold" && answer.result.reason==="acknowledged_drift" && answer.result.state==="PROVIDER_ACK"){
+        const pendingId=canonicalId(answer.result.providerId);
+        if(!pendingId)return {...envelope,state:"hold"};
+        return {...envelope,state:"hold",hold_code:"dashboard_widget_conflict",receipt_fingerprint:fingerprint,pending_provider_id:uuid(pendingId),
+          ...(answer.caller_key_bound?{caller_key_bound:true as const}:{}),...(typed?{resolved_intent:intent,request_fingerprint:typed.requestFingerprint}:{})};
+      }
+      if (answer.correlation_id === correlation && answer.result.kind === "hold" &&
+          (answer.result.reason==="ack_not_confirmed"||answer.result.reason==="verification_not_confirmed"||answer.result.reason==="json_checkpoint_not_confirmed")) {
+        const pendingId=canonicalId(answer.result.providerId);
+        return {...envelope,state:"hold",receipt_fingerprint:fingerprint,
+          hold_code:answer.result.reason==="json_checkpoint_not_confirmed"?"dashboard_widget_checkpoint_pending":"dashboard_widget_coordination_hold",
+          ...(pendingId?{pending_provider_id:uuid(pendingId)}:{}),
+          ...(answer.caller_key_bound?{caller_key_bound:true as const}:{}),
+          ...(typed?{resolved_intent:intent,request_fingerprint:typed.requestFingerprint}:{})};
+      }
       if (answer.correlation_id === correlation && answer.result.kind === "verification_pending" && answer.result.state === "PROVIDER_ACK") {
         const pendingId = canonicalId(answer.result.providerId);
         if (!pendingId) return { ...envelope, state: "hold" };

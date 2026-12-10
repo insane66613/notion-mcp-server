@@ -152,6 +152,93 @@ describe("worker-owned pending Dashboard verification",()=>{
     }finally{f.dispose();}
   });
 });
+describe("exact ACK recovery",()=>{
+  it("reconciles the exact durable ACK on the original key after readback becomes available, without CREATE replay",async()=>{
+    const f=setup();try{
+      const create=vi.fn(async()=>providerId);
+      const verify=vi.fn(async()=>false);
+      const client=makeClient(f,create,verify);
+      const key="exact-ack-recovery";
+      expect(await client("ensure_dashboard_widget",intent,key)).toMatchObject({ok:false,error:{code:"dashboard_widget_verification_pending"}});
+      verify.mockResolvedValue(true);
+      expect(await client("ensure_dashboard_widget",otherIntent,key)).toMatchObject({ok:false});
+      expect(await client("create_view",intent,key)).toMatchObject({ok:false});
+      expect(await client("ensure_dashboard_widget",intent,"different-key")).toMatchObject({ok:false});
+      expect(verify).toHaveBeenCalledTimes(1);
+      expect(await client("ensure_dashboard_widget",intent,key)).toMatchObject({ok:true,data:{action:"existing",verified:true,widget:{id:expect.any(String)}}});
+      expect(verify).toHaveBeenLastCalledWith(providerId,intent);
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(f.stores.widgets.inspect(scope,fp.key)).toMatchObject({kind:"observed",receipt:{state:"VERIFIED",providerId}});
+      expect(f.rows()).toEqual([{state:"VERIFIED",operation:"ensure_dashboard_widget",effect_id:providerId}]);
+      expect(f.gate.admit(scope,"next-after-ack","render_visual_component",visualFp)).toBeDefined();
+    }finally{f.dispose();}
+  });
+  it("recovers an acknowledged raw CREATE through readback only, including reopened stores",async()=>{
+    const f=setup();try{
+      const create=vi.fn(async()=>providerId),verify=vi.fn(async()=>false);
+      const key="raw-exact-ack";
+      expect(await makeClient(f,create,verify)("create_view",intent,key)).toMatchObject({ok:false,error:{code:"dashboard_widget_verification_pending"}});
+      const children=f.openChildren("open"),gate=f.openGate("open",children);
+      const widget=createMutationHandler({policy:{gatewaySid:peer.sid,workspaceId,principalId,dashboardId:dashboard,dataSourceId:source,approvedIntentFingerprints:[fp.fingerprint.sha256]},provider:{identity:async()=>identity,createWidget:create,verifyWidget:verify},ledger:children.widgets,callerKeys:children.keys,unifiedAdmission:gate,timeoutMs:1000});
+      const composite=createCompositeVisualHandler({policy:{gatewaySid:peer.sid,workspaceId,principalId,pageId:page,allowTrustedHtml:true,approvedRequestFingerprints:[visualFp],approvedPrimitives:["upload_file","append_blocks","update_block"]},store:children.composites,credential:"fixture-not-live",unifiedAdmission:gate,timeoutMs:1000});
+      const frame=createUnifiedGatewayFrameHandler(widget,composite),client=createProtectedMutationClient(r=>frame(peer,Buffer.from(JSON.stringify(r))));
+      verify.mockResolvedValue(true);
+      expect(await client("create_view",intent,key)).toMatchObject({ok:true,data:{id:expect.any(String)}});
+      expect(verify).toHaveBeenLastCalledWith(providerId,intent);
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(f.rows()).toEqual([{state:"VERIFIED",operation:"create_view",effect_id:providerId}]);
+    }finally{f.dispose();}
+  });
+  it("never adopts a matching widget after a CREATE with no acknowledged effect ID",async()=>{
+    const f=setup();try{
+      const create=vi.fn(async()=>undefined),verify=vi.fn(async()=>true),client=makeClient(f,create,verify);
+      const key="unknown-no-id";
+      expect(await client("ensure_dashboard_widget",intent,key)).toMatchObject({ok:false});
+      expect(await client("ensure_dashboard_widget",intent,key)).toMatchObject({ok:false});
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(verify).not.toHaveBeenCalled();
+      expect(f.stores.widgets.inspect(scope,fp.key)).toMatchObject({kind:"observed",receipt:{state:"AMBIGUOUS",providerId:null}});
+      expect(f.rows()).toEqual([{state:"ACTIVE",operation:"ensure_dashboard_widget",effect_id:null}]);
+    }finally{f.dispose();}
+  });
+
+});
+describe("definitive pre-SEND no-write settlement",()=>{
+  it("records refusal in both durable stores, releases capacity, and never reuses the refused caller key",async()=>{
+    const f=setup();try{
+      const create=vi.fn(async()=>providerId),verify=vi.fn(async()=>true);
+      let full=true;
+      const before=vi.fn(async()=>full?"dashboard_row_full":undefined);
+      const frame=createUnifiedGatewayFrameHandler(f.widgetHandler(f.gate,create,verify,before),f.compositeHandler(f.gate));
+      const client=createProtectedMutationClient(r=>frame(peer,Buffer.from(JSON.stringify(r))));
+      expect(await client("create_view",intent,"refused-original")).toMatchObject({ok:false,error:{code:"dashboard_row_full",send_state:"not_sent"}});
+      expect(create).not.toHaveBeenCalled();
+      expect(f.rows()).toEqual([{state:"NO_WRITE",operation:"create_view",effect_id:null}]);
+      expect(f.stores.widgets.inspect(scope,fp.key)).toMatchObject({kind:"observed",receipt:{state:"NO_WRITE",providerId:null}});
+      full=false;
+      expect(await client("create_view",intent,"refused-original")).toMatchObject({ok:false,error:{send_state:"not_sent"}});
+      expect(create).not.toHaveBeenCalled();
+      expect(await client("create_view",intent,"explicit-new-key")).toMatchObject({ok:true});
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(f.rows().map(r=>r.state)).toEqual(["NO_WRITE","VERIFIED"]);
+      expect(await client("create_view",intent,"refused-original")).toMatchObject({ok:false,error:{send_state:"not_sent"}});
+      expect(create).toHaveBeenCalledTimes(1);
+    }finally{f.dispose();}
+  });
+  it("opens a distinct operation after a proven pre-SEND refusal without creating a fake verified effect",async()=>{
+    const f=setup(),writes=fakeComposite();try{
+      const create=vi.fn(async()=>providerId);
+      const frame=createUnifiedGatewayFrameHandler(f.widgetHandler(f.gate,create,vi.fn(async()=>true),async()=>"invalid_dashboard_row"),f.compositeHandler(f.gate));
+      const client=createProtectedMutationClient(r=>frame(peer,Buffer.from(JSON.stringify(r))));
+      expect(await client("ensure_dashboard_widget",intent,"row-refused")).toMatchObject({ok:false,error:{code:"invalid_dashboard_row"}});
+      expect(await client("render_visual_component",visual,"after-refusal")).toMatchObject({ok:true});
+      expect(writes).toEqual(["create","send","append"]);
+      expect(create).not.toHaveBeenCalled();
+      expect(f.rows().map(r=>r.state)).toEqual(["NO_WRITE","VERIFIED"]);
+    }finally{f.dispose();}
+  });
+});
+
 describe("strict production transport authority",()=>{
   it("rejects unissued handler objects and excludes source-only factory exports",async()=>{
     const f=setup();try{

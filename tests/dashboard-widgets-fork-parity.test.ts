@@ -165,20 +165,15 @@ describe("create_view Dashboard widgets", () => {
   });
 
   it("checks row indices and the four-widget row limit", async () => {
-    stub.views.retrieve.mockResolvedValue(dashboard([4, 1]));
-    let result = await dispatch("create_view", {
-      ...widget, placement: { type: "existing_row", row_index: 0 },
-    });
-    expect(result).toMatchObject({ ok: false, error: { code: "dashboard_row_full" } });
-    result = await dispatch("create_view", {
-      ...widget, placement: { type: "existing_row", row_index: 2 },
-    });
-    expect(result).toMatchObject({ ok: false, error: { code: "invalid_dashboard_row" } });
-    result = await dispatch("create_view", {
-      ...widget, placement: { type: "new_row", row_index: 3 },
-    });
-    expect(result).toMatchObject({ ok: false, error: { code: "invalid_dashboard_row" } });
+    const placements=[{type:"existing_row",row_index:0},{type:"existing_row",row_index:2},{type:"new_row",row_index:3}] as const;
+    bindWorker(placements.map(placement=>({...fw,placement})));
+    stub.views.retrieve.mockImplementation(async({view_id})=>view_id===fw.view_id?fwDashboard([rowIds(4),rowIds(1,1)]):saved(view_id,{name:"Other "+view_id}));
+    for(let i=0;i<placements.length;i++){
+      const result=await dispatch("create_view",{...fw,placement:placements[i],idempotency_key:"fork-row-"+i});
+      expect(result).toMatchObject({ok:false,error:{code:i===0?"dashboard_row_full":"invalid_dashboard_row",send_state:"not_sent"}});
+    }
     expect(stub.views.create).not.toHaveBeenCalled();
+    expect(boundWorker!.parentRows().map(r=>r.state)).toEqual(["NO_WRITE","NO_WRITE","NO_WRITE"]);
   });
 
   it("checks the 12-widget Dashboard limit", async () => {

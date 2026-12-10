@@ -1,5 +1,5 @@
 import { createHmac } from "node:crypto";
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const notionStub = {
   pages: {
@@ -36,6 +36,17 @@ import { bindClientAuthorization } from "../src/services/client-partition.js";
 import { VISUAL_COMPONENT_IDS } from "../src/visuals/component-registry.js";
 import { configureOperationAccess } from "../src/operations/access.js";
 import { getActiveTransport, setActiveTransport } from "../src/config/http.js";
+
+import { strictLegacyWidgetFixture } from "./fixtures/strict-legacy-widget.js";
+import { strictLegacyCompositeFixture } from "./fixtures/strict-legacy-composite.js";
+const workerRoute=vi.hoisted(()=>({current:undefined as ReturnType<typeof import("../src/coordination/protected-mutation-client.js").createProtectedMutationClient>|undefined}));
+vi.mock("../src/coordination/protected-mutation-client.js",async original=>{
+  const real=await original<typeof import("../src/coordination/protected-mutation-client.js")>();
+  return {...real,gatewayProtectedMutationClient:(...args:Parameters<typeof real.gatewayProtectedMutationClient>)=>(workerRoute.current??real.gatewayProtectedMutationClient)(...args)};
+});
+let workerFixture:{dispose:()=>void}|undefined;
+function bindWorker<T extends {route:NonNullable<typeof workerRoute.current>;dispose:()=>void}>(f:T):T{workerFixture?.dispose();workerFixture=f;workerRoute.current=f.route;return f;}
+afterEach(()=>{workerRoute.current=undefined;workerFixture?.dispose();workerFixture=undefined;});
 
 const PAGE = "3ab5030f-c6e5-801e-b170-cd93167dd607";
 
@@ -607,34 +618,24 @@ describe("visual refresh authorization and retention", () => {
 
 describe("R31 fail-closed dashboard admission and uncertainty", () => {
   it("denies widget CREATE in a manifest before its banner can mutate Notion", async () => {
-    const result = await dispatch("apply_dashboard_manifest", { manifest: {
-      dashboard_id: "r31-widget", title: "Widget", target_page_id: PAGE,
-      banner_callout: { text: "Must not publish" }, visuals: [],
-      native_views: [{ id: "widget-1", name: "Widget", data_source_id: PAGE,
-        type: "table", mode: "dashboard_widget", dashboard_view_id: PAGE }],
-    } });
-    expect(result).toMatchObject({ ok: false, error: { code: "widget_runtime_not_attested" } });
-    expect(notionStub.blocks.children.append).not.toHaveBeenCalled();
-    expect(notionStub.views.create).not.toHaveBeenCalled();
+    const payload={manifest:{dashboard_id:"r31-widget",title:"Widget",target_page_id:PAGE,banner_callout:{text:"Must not publish"},visuals:[],native_views:[{id:"widget-1",name:"Widget",data_source_id:PAGE,type:"table",mode:"dashboard_widget",dashboard_view_id:PAGE}]}};
+    expect(await dispatch("apply_dashboard_manifest",payload)).toMatchObject({ok:false,error:{code:"dashboard_idempotency_key_required"}});
+    const f=bindWorker(strictLegacyCompositeFixture("apply_dashboard_manifest",payload));
+    expect(await dispatch("apply_dashboard_manifest",{...payload,idempotency_key:"unapproved-native"})).toMatchObject({ok:false,error:{send_state:"not_sent"}});
+    expect(f.writes).toEqual([]);expect(f.compositeRows()).toEqual([]);expect(f.parentRows()).toEqual([]);
+    expect(notionStub.blocks.children.append).not.toHaveBeenCalled();expect(notionStub.views.create).not.toHaveBeenCalled();
   });
   it("stops later writes and reports them as unattempted after an ambiguous banner append", async () => {
-    notionStub.blocks.children.append.mockRejectedValueOnce(new Error("timeout after Send"));
-    const result = await dispatch("apply_dashboard_manifest", { manifest: {
-      dashboard_id: "r31-hold", title: "Hold", target_page_id: PAGE,
-      banner_callout: { text: "First write" },
-      tabs: [{ label: "Not attempted" }], visuals: [],
-      native_views: [{ id: "table-1", name: "Table", data_source_id: PAGE,
-        type: "table", mode: "linked_database" }],
-    } });
-    expect(result).toMatchObject({ ok: false, error: {
-      code: "dashboard_partial_failure", details: {
-        indeterminate_count: 1, not_attempted_count: 2,
-      },
-    } });
-    expect((result as any).error.details.effects.map((e: any) => e.status))
-      .toEqual(["indeterminate", "not_attempted", "not_attempted"]);
-    expect(notionStub.blocks.children.append).toHaveBeenCalledTimes(1);
-    expect(notionStub.views.create).not.toHaveBeenCalled();
+    // Linked database CREATE remains outside the protected worker's approved native-widget mode.
+    const payload={manifest:{dashboard_id:"r31-hold",title:"Hold",target_page_id:PAGE,banner_callout:{text:"First write"},tabs:[{label:"Not attempted"}],visuals:[],native_views:[{id:"table-1",name:"Table",data_source_id:PAGE,type:"table",mode:"dashboard_widget",dashboard_view_id:PAGE}]}};
+    const f=bindWorker(strictLegacyCompositeFixture("apply_dashboard_manifest",payload,{approveViews:true,fail:"append"}));
+    const result=await dispatch("apply_dashboard_manifest",{...payload,idempotency_key:"banner-unknown"});
+    expect(result).toMatchObject({ok:false,error:{code:"dashboard_partial_failure",details:{indeterminate_count:1,not_attempted_count:2}}});
+    expect((result as any).error.details.effects.map((e:any)=>e.status)).toEqual(["indeterminate","not_attempted","not_attempted"]);
+    expect(f.writes).toEqual(["append"]);expect(f.compositeRows()[0]).toMatchObject({state:"AMBIGUOUS",phase_index:0,phase_count:3});
+    expect(f.api.views.create).not.toHaveBeenCalled();expect(notionStub.blocks.children.append).not.toHaveBeenCalled();
+    expect(await dispatch("apply_dashboard_manifest",{...payload,idempotency_key:"banner-unknown"})).toMatchObject({ok:false,error:{send_state:"sent_outcome_unknown"}});
+    expect(f.writes).toEqual(["append"]);
   });
   it("scans every parent block page before ensuring an HTML component", async () => {
     notionStub.blocks.children.list
@@ -1034,25 +1035,15 @@ describe("R42 server-owned HTML provenance cannot be spoofed", () => {
   });
 
   it("keeps registry-generated HTML attachable but refuses injected executable props", async () => {
-    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "true");
-    const safe = await dispatch("render_visual_component", {
-      component_type: "kpi_card", props: {
-        component_id: "trusted-kpi", cards: [{ label: "Verified", value: 7 }],
-      }, attach_to_page_id: PAGE,
-    });
-    expect(safe).toMatchObject({ ok: true });
-    expect(notionStub.fileUploads.create).toHaveBeenCalledTimes(1);
-    expect(notionStub.blocks.children.append).toHaveBeenCalledTimes(1);
-
-    vi.clearAllMocks();
-    const attack = '"><script>globalThis["loc"+"ation"]="https://evil.example"</script>';
-    const preview = await dispatch("render_visual_component", {
-      component_type: "kpi_card", props: {
-        component_id: "escaped-kpi", cards: [{ label: attack, value: 7 }],
-      },
-    });
-    if (preview.ok) {
-      expect(JSON.stringify(preview.data)).not.toContain(attack);
-    }
+    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS","true");
+    const payload={component_type:"kpi_card",props:{component_id:"trusted-kpi",cards:[{label:"Verified",value:7}]},attach_to_page_id:PAGE};
+    const f=bindWorker(strictLegacyCompositeFixture("render_visual_component",payload));vi.stubEnv("NOTION_MCP_IDEMPOTENCY_STATE_PATH",f.legacyPath);
+    const safe=await dispatch("render_visual_component",{...payload,idempotency_key:"trusted-html"});
+    expect(safe).toMatchObject({ok:true,idempotency_receipt:{decision:"accepted",durable:true}});
+    expect(f.writes).toEqual(["create","send","append"]);expect(f.compositeRows()[0]).toMatchObject({state:"VERIFIED",phase_index:3});
+    const attack='"><script>globalThis["loc"+"ation"]="https://evil.example"</script>';
+    const preview=await dispatch("render_visual_component",{component_type:"kpi_card",props:{component_id:"escaped-kpi",cards:[{label:attack,value:7}]}});
+    if(preview.ok)expect(JSON.stringify(preview.data)).not.toContain(attack);
+    expect(f.writes).toEqual(["create","send","append"]);
   });
 });
