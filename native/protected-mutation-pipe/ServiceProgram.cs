@@ -1,0 +1,136 @@
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Reflection;
+using System.Text;
+using System.Text.Json;
+
+namespace NotionAwkoy.ProtectedMutation;
+
+// SCM-only production entry. No console fallback, environment token, flags,
+// installation or credential copying. A missing operator-pinned receipt always
+// prevents SERVICE_RUNNING and cannot be converted to a successful probe.
+public static class ServiceProgram
+{
+    public static int Main(string[] args)
+    {
+        if (args.Length != 0 || !OperatingSystem.IsWindows()) return 64;
+        try
+        {
+            ScmServiceDispatcher.Run(ProtectedServiceBootstrap.RunAsync);
+            return 0;
+        }
+        catch
+        {
+            // No raw credentials, receipt content or failure details in stdout.
+            return 1;
+        }
+    }
+}
+
+internal sealed record ApprovedWorkerRuntime(
+    string SourceSha, string ServiceSid, string GatewaySid,
+    string NodePath, string NodeSha256, string ScriptPath, string ScriptSha256,
+    string WorkingDirectory, string LedgerSha256, string CredentialReceiptSha256);
+
+internal static class ProtectedServiceBootstrap
+{
+    private const string NotConfigured = "native operator receipt unavailable";
+    private static readonly string ReceiptFile = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+        "SanityCloud", "NotionAwkoy", "approved-native-worker-v1.json");
+    // The exact source SHA is embedded by the separately governed release build.
+    // Default test builds have UNPROVISIONED and cannot become SCM RUNNING.
+    private static readonly string? ExpectedSourceSha = typeof(ServiceProgram).Assembly
+        .GetCustomAttributes<AssemblyMetadataAttribute>()
+        .SingleOrDefault(a => a.Key == "NotionAwkoySourceSha")?.Value;
+    private static readonly byte[] Probe = Encoding.UTF8.GetBytes(
+        "{\"version\":1,\"operation\":\"native_bootstrap_probe\"}");
+    private static bool Hex(string? value, int size) =>
+        value is not null && value.Length == size && value.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
+    private static string FileHash(string path)
+    {
+        if (!Path.IsPathFullyQualified(path)) throw new InvalidOperationException("worker path is not absolute");
+        using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        return Convert.ToHexString(SHA256.HashData(input)).ToLowerInvariant();
+    }
+    private static ApprovedWorkerRuntime ReadPinnedOperatorReceipt()
+    {
+        var pin = typeof(ServiceProgram).Assembly
+            .GetCustomAttributes<AssemblyMetadataAttribute>()
+            .SingleOrDefault(a => a.Key == "NotionAwkoyOperatorReceiptSha256")?.Value;
+        if (!Hex(pin, 64) || !Hex(ExpectedSourceSha, 40)) throw new InvalidOperationException(NotConfigured);
+        if (!OperatingSystem.IsWindows() || !File.Exists(ReceiptFile))
+            throw new InvalidOperationException(NotConfigured);
+        byte[] raw;
+        using (var receipt = new FileStream(ReceiptFile, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            if (receipt.Length is < 1 or > 16384) throw new InvalidOperationException("receipt bounds");
+            raw = new byte[checked((int)receipt.Length)];
+            receipt.ReadExactly(raw);
+        }
+        var hash = Convert.ToHexString(SHA256.HashData(raw)).ToLowerInvariant();
+        if (!CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(hash), Encoding.ASCII.GetBytes(pin!)))
+            throw new InvalidOperationException("receipt pin mismatch");
+        var config = JsonSerializer.Deserialize<ApprovedWorkerRuntime>(
+            raw, new JsonSerializerOptions { PropertyNameCaseInsensitive = false })
+            ?? throw new InvalidOperationException("receipt schema invalid");
+        if (!Hex(config.SourceSha, 40) || config.SourceSha != ExpectedSourceSha ||
+            !Hex(config.NodeSha256, 64) || !Hex(config.ScriptSha256, 64) ||
+            !Hex(config.LedgerSha256, 64) || !Hex(config.CredentialReceiptSha256, 64) ||
+            config.ServiceSid == config.GatewaySid ||
+            !config.ServiceSid.StartsWith("S-1-5-80-", StringComparison.Ordinal) ||
+            !config.GatewaySid.StartsWith("S-1-5-80-", StringComparison.Ordinal))
+            throw new InvalidOperationException("operator receipt scope invalid");
+        using var identity = WindowsIdentity.GetCurrent();
+        if (identity.User?.Value != config.ServiceSid) throw new UnauthorizedAccessException("incorrect Windows service identity");
+        if (!Directory.Exists(config.WorkingDirectory) ||
+            FileHash(config.NodePath) != config.NodeSha256 ||
+            FileHash(config.ScriptPath) != config.ScriptSha256)
+            throw new InvalidOperationException("pinned worker files unavailable");
+        // The provider credential, journal migration, service SID ACL and sole
+        // mutation authority must be independently verified by the node child
+        // and returned in the exact private bootstrap reply. No caller can set
+        // these via a pipe request, environment variable or CLI switch.
+        return config;
+    }
+    public static async Task RunAsync(Action ready, CancellationToken stop)
+    {
+        ArgumentNullException.ThrowIfNull(ready);
+        var approved = ReadPinnedOperatorReceipt();
+        using var child = new StdioWorkerChannel(approved.NodePath, approved.ScriptPath, approved.WorkingDirectory);
+        try
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
+            deadline.CancelAfter(TimeSpan.FromSeconds(15));
+            var response = await child.InvokeAsync(approved.GatewaySid, Probe, deadline.Token);
+            using var body = JsonDocument.Parse(response);
+            var root = body.RootElement;
+            if (root.ValueKind != JsonValueKind.Object ||
+                !root.TryGetProperty("version", out var version) || version.GetInt32() != 1 ||
+                !root.TryGetProperty("kind", out var kind) || kind.GetString() != "native_bootstrap_verified" ||
+                !root.TryGetProperty("source_sha", out var source) || source.GetString() != approved.SourceSha ||
+                !root.TryGetProperty("ledger_sha256", out var ledger) || ledger.GetString() != approved.LedgerSha256 ||
+                !root.TryGetProperty("credential_receipt_sha256", out var credential) ||
+                    credential.GetString() != approved.CredentialReceiptSha256 ||
+                !root.TryGetProperty("exclusive_native_worker", out var exclusive) ||
+                    exclusive.ValueKind != JsonValueKind.True)
+                throw new InvalidOperationException("native provider and journal bootstrap unverified");
+            using var host = new AuthenticatedPipeHost(approved.ServiceSid, approved.GatewaySid);
+            if (!child.VerifiedTreeDrained && !stop.IsCancellationRequested)
+            {
+                ready();
+                while (!stop.IsCancellationRequested)
+                {
+                    await host.ServeOneAsync(
+                        (sid, payload, cancellation) => child.InvokeAsync(sid, payload, cancellation),
+                        stop);
+                }
+            }
+        }
+        catch
+        {
+            // No fallback request routing. Unknown child state remains HOLD.
+            throw;
+        }
+    }
+}

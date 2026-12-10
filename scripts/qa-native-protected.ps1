@@ -25,7 +25,8 @@ $base = @(
 )
 $cases = @(
     @{ Name = 'NativePipeFixture'; Sources = @('native/protected-mutation-pipe/StdioWorkerChannel.cs', 'tests/native/protected-mutation-pipe/Program.cs'); Marker = 'NATIVE_FIXTURE_PASS=12' },
-    @{ Name = 'SuspendedFixture'; Sources = @('tests/native/suspended-custody/SuspendedFixture.cs'); Marker = 'SUSPENDED_FIXTURE_PASS=12' }
+    @{ Name = 'SuspendedFixture'; Sources = @('tests/native/suspended-custody/SuspendedFixture.cs'); Marker = 'SUSPENDED_FIXTURE_PASS=12' },
+    @{ Name = 'ScmBootstrapFixture'; Sources = @('native/protected-mutation-pipe/ServiceProgram.cs', 'native/protected-mutation-pipe/StdioWorkerChannel.cs', 'tests/native/scm-bootstrap/ServiceBootstrapFixture.cs'); Marker = 'NATIVE_SCM_BOOTSTRAP_FIXTURE_PASS=4'; Main = 'NotionAwkoy.ProtectedMutation.Qa.ServiceBootstrapFixture' }
 )
 $runtime = Join-Path $workspace 'Fixture.runtimeconfig.json'
 [IO.File]::WriteAllText($runtime, '{"runtimeOptions":{"tfm":"net9.0","framework":{"name":"Microsoft.NETCore.App","version":"9.0.23"}}}' + "`n", [Text.UTF8Encoding]::new($false))
@@ -35,6 +36,7 @@ foreach ($test in $cases) {
     $dll = Join-Path $workspace ($test.Name + '.dll')
     $rsp = Join-Path $workspace ($test.Name + '.rsp')
     $args = @('/nostdlib+', '/langversion:latest', '/nullable:enable', '/warnaserror+', '/target:exe', ('/out:"' + $dll + '"'))
+    if ($test.ContainsKey('Main')) { $args += '/main:' + $test.Main }
     $args += @(Get-ChildItem -LiteralPath $refs -Filter '*.dll' | Sort-Object Name | ForEach-Object { '/reference:"' + $_.FullName + '"' })
     $sources = @($base + $test.Sources | ForEach-Object { Join-Path $root $_ }) + @($helper)
     foreach ($file in $sources) { if (-not (Test-Path -LiteralPath $file)) { throw "Missing source: $file" } }
@@ -51,4 +53,4 @@ foreach ($test in $cases) {
     }
     Write-Output ("SHA256=" + (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash + " " + $test.Name)
 }
-Write-Output 'NATIVE_PROTECTED_ACCEPTANCE_PASS=24'
+Write-Output 'NATIVE_PROTECTED_ACCEPTANCE_PASS=28'
