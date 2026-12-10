@@ -204,3 +204,40 @@ describe("parent-fenced composite child execution",()=>{
     }finally{f.dispose();}
   });
 });
+describe("atomic parent-child mutation serialization",()=>{
+  it("serializes the parent generation lock across a competing recovery attempt",()=>{
+    const f=setup();try{
+      f.stores.composites.bindUnifiedAdmission(f.gate);
+      const parent=f.gate.admit(scope,"atomic-child","render_visual_component",visualFp)!;
+      const recoveredStores=f.openChildren("open");
+      const other=f.openGate("open",recoveredStores,{verifyOldExecutorExcluded:()=>true});
+      recoveredStores.composites.bindUnifiedAdmission(other);
+      const before=Date.now();
+      const plan=[{kind:"upload_create",descriptor:compositeDigest("atomic-phase")}];
+      const child=f.gate.withActiveLease(parent,()=>{
+        // This callback executes while the parent DB holds BEGIN IMMEDIATE.
+        // The competing owner must not rotate even with a permissive fake
+        // native-exclusion witness, because it cannot obtain the DB lock.
+        expect(other.quarantineAbandoned(scope,parent.keyDigest,parent.token)).toBeUndefined();
+        return true;
+      });
+      expect(child).toBe(true);
+      expect(Date.now()-before).toBeGreaterThanOrEqual(250);
+      const admitted=f.stores.composites.admit(scope,"atomic-child","render_visual_component",visualFp,plan,parent)!;
+      expect(admitted).toBeDefined();
+      expect(f.stores.composites.start(admitted,0)).toBe(true);
+      expect(f.gate.active(parent)).toBe(true);
+      const d=new DatabaseSync(f.options("gate.sqlite").databasePath,{readOnly:true});try{
+        expect(d.prepare("SELECT state,owner,epoch,token FROM unified_jobs").get()).toMatchObject({state:"ACTIVE",owner:parent.owner,epoch:1,token:parent.token});
+      }finally{d.close();}
+    }finally{f.dispose();}
+  },15000);
+  it("rejects an asynchronous callback escaping the parent authority transaction",async()=>{
+    const f=setup();try{
+      const parent=f.gate.admit(scope,"sync-only","render_visual_component",visualFp)!;
+      expect(f.gate.withActiveLease(parent,()=>Promise.resolve("escaped"))).toBeUndefined();
+      expect(f.gate.active(parent)).toBe(false);
+      expect(f.rows()).toEqual([{state:"ACTIVE",operation:"render_visual_component",effect_id:null}]);
+    }finally{f.dispose();}
+  });
+});

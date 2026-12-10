@@ -650,7 +650,7 @@ export class CompositeMutationReceipts {
       const planDigest=digest("notionawkoy:composite-plan:v1\0"+planText);
       if(!validCallerMutationKey(key)||!["apply_dashboard_manifest","reconcile_dashboard","render_visual_component"].includes(operation)||!(/^[a-f0-9]{64}$/).test(fingerprint)||!(/^[a-f0-9]{64}$/).test(planDigest)||!Number.isSafeInteger(count)||count<1||count>64)return;
       const keyDigest=digest("notionawkoy:composite-key:v1\0"+key), receiptId=randomUUID();
-      return this.transaction(()=>{
+      const insert=()=>this.transaction(()=>{
         // Workspace-wide unresolved fence (including other principals and keys).
         // No replay of even VERIFIED jobs; recovery must read native evidence.
         if(this.db.prepare("SELECT 1 FROM composite_jobs WHERE workspace=? AND (key_digest=? OR (operation=? AND fingerprint=?) OR state!='VERIFIED') LIMIT 1").get(scope.workspaceId,keyDigest,operation,fingerprint))return;
@@ -658,15 +658,17 @@ export class CompositeMutationReceipts {
         if(Number(inserted.changes)!==1)throw Error("admission write unconfirmed");
         return Object.freeze({receiptId,scope,keyDigest,planDigest,count,...(parent?{parent}:{})});
       });
+      // Lock the parent database across child admission and its commit.
+      return parent?this.unified?.withActiveLease(parent,insert):insert();
     }catch{return;}
   }
   private change(lease:CompositeLease,index:number,from:string,to:string,effect?:CompositeEffect,advance=false): boolean {
     try{
       const scope=this.scope(lease.scope);
       if(this.unified&&!lease.parent)return false;
-      if(lease.parent&&(!this.unified||!this.unified.active(lease.parent)))return false;
+      if(lease.parent&&!this.unified)return false;
       if(!Number.isSafeInteger(index)||index<0||index>=lease.count)return false;
-      return this.transaction(()=>{
+      const update=()=>this.transaction(()=>{
         const args=[scope.workspaceId,lease.keyDigest,scope.principalId,lease.receiptId,lease.planDigest,lease.count,index,from] as const;
         const where="workspace=? AND key_digest=? AND principal=? AND receipt_id=? AND plan_digest=? AND phase_count=? AND phase_index=? AND state=?";
         const row=this.db.prepare("SELECT effects,plan FROM composite_jobs WHERE "+where).get(...args);
@@ -674,7 +676,7 @@ export class CompositeMutationReceipts {
         const persisted:unknown=JSON.parse(row.plan);
         const linked=persisted!==null&&typeof persisted==="object"&&!Array.isArray(persisted)?persisted as {parent?:unknown;phases?:unknown}:undefined;
         if(lease.parent){
-          if(!this.unified||!this.unified.active(lease.parent)||!linked||JSON.stringify(linked.parent)!==JSON.stringify(compositeParentWitness(lease.parent)))return false;
+          if(!this.unified||!linked||JSON.stringify(linked.parent)!==JSON.stringify(compositeParentWitness(lease.parent)))return false;
         }else if(!Array.isArray(persisted))return false;
         const plan=linked?.phases??persisted;
         if(!Array.isArray(plan)||plan.length!==lease.count||digest("notionawkoy:composite-plan:v1\0"+row.plan)!==lease.planDigest||plan.some(p=>!p||!(/^[a-z_]{1,64}$/).test(p.kind)||!(/^[a-f0-9]{64}$/).test(p.descriptor)))throw Error("invalid phase plan");
@@ -686,6 +688,9 @@ export class CompositeMutationReceipts {
         const result=this.db.prepare("UPDATE composite_jobs SET state=?, phase_index=?, effects=? WHERE "+where).run(to,next,JSON.stringify(effects),...args);
         return Number(result.changes)===1;
       })===true;
+      // Recovery uses BEGIN IMMEDIATE on the same parent database, so it
+      // cannot rotate between authority validation and the child commit.
+      return lease.parent?this.unified!.withActiveLease(lease.parent,update)===true:update();
     }catch{return false;}
   }
   start(lease:CompositeLease,index:number):boolean{return this.change(lease,index,"PREPARED","CALL_STARTED");}
@@ -794,6 +799,17 @@ export class UnifiedMutationAdmission {
   private args(lease:UnifiedLease){const s=this.scope(lease.scope);return [s.workspaceId,lease.keyDigest,s.principalId,lease.token,lease.owner,lease.epoch,lease.operation,lease.fingerprint] as const;}
   private static readonly predicate="workspace=? AND key_digest=? AND principal=? AND token=? AND owner=? AND epoch=? AND operation=? AND fingerprint=? AND state='ACTIVE'";
   active(lease:UnifiedLease):boolean{try{return this.transaction(()=>lease.owner===this.owner&&this.historyClear()&&!!this.db.prepare("SELECT 1 FROM unified_jobs WHERE "+UnifiedMutationAdmission.predicate).get(...this.args(lease)))===true;}catch{return false;}}
+  // Synchronously serialize the child commit under an exclusive parent lock.
+  // Do not invoke asynchronous provider I/O through this callback.
+  withActiveLease<T>(lease:UnifiedLease,mutation:()=>T):T|undefined {
+    if(lease.owner!==this.owner||typeof mutation!=="function")return;
+    return this.transaction(()=>{
+      if(!this.historyClear()||!this.db.prepare("SELECT 1 FROM unified_jobs WHERE "+UnifiedMutationAdmission.predicate).get(...this.args(lease)))return;
+      const result=mutation();
+      if(result instanceof Promise)throw Error("asynchronous authority escape");
+      return result;
+    });
+  }
   private settle(lease:UnifiedLease,effect:string,verify:()=>boolean):boolean{
     try{return this.transaction(()=>{if(lease.owner!==this.owner||!this.historyClear()||!this.childrenClear(lease.scope)||!verify())return false;return Number(this.db.prepare("UPDATE unified_jobs SET state='VERIFIED',effect_id=? WHERE "+UnifiedMutationAdmission.predicate).run(effect,...this.args(lease)).changes)===1;})===true;}catch{return false;}
   }

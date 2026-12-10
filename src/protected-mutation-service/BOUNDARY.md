@@ -308,3 +308,26 @@ external boolean witness; no native SCM process exclusion implementation or
 PID-reuse-resistant proof was deployed. Production remains HOLD pending these
 controls, historical native evidence, full compatibility, independent review,
 and runtime acceptance.
+## Child transition lock-order repair checkpoint
+
+Worker-owned composite child admission and every child state transition now
+acquire `UnifiedMutationAdmission.withActiveLease()` synchronously and hold
+the parent SQLite `BEGIN IMMEDIATE` lock until the child database transaction
+commits. Recovery also needs `BEGIN IMMEDIATE` on that identical parent store.
+This enforces unified->child lock ordering and prevents a recovery epoch change
+*between* a successful parent check and the durable child commit. Synchronous
+callbacks returning a Promise are rejected with an unusable gate; no provider
+I/O is authorized inside these synchronous critical sections. Focused tests
+simulate a competing recovery under the exclusive parent lock and confirm it
+cannot rotate the generation before the child lock is released.
+
+This does **not** grant a protected provider send permit across an asynchronous
+network call. Recovery after a worker crash still requires a native, non-PID-
+reusable attestation that the old process and every descendant with provider
+transport capability can no longer send. The current externally supplied
+boolean exclusion callback is not that proof. A STARTED child phase can remain
+unresolved after a crash, and its provider outcome cannot be inferred. The
+legacy JSON journal remains unquiesced, with historical unknown effects.
+Do not deploy, restart, merge, relax tests, synthesize a native witness or
+resume/replay an indeterminate provider operation on the strength of these
+source-only transaction tests.
