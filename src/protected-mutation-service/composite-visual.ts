@@ -2,7 +2,7 @@ import { Client } from "../utils/notion-sdk-runtime.js";
 import { asSdk, type AppendBlockBody, type UpdateBlockBody } from "../utils/notion-types.js";
 import { renderVisualComponent, VISUAL_COMPONENT_IDS } from "../visuals/component-registry.js";
 import { fingerprintWidgetIntent, parseWidgetReceiptScope } from "../coordination/widget-identity.js";
-import { CompositeMutationReceipts, validCallerMutationKey, type CompositeOperation, type CompositeEffect } from "../coordination/dashboard-widget-receipts.js";
+import { CompositeMutationReceipts, UnifiedMutationAdmission, validCallerMutationKey, type CompositeOperation, type CompositeEffect } from "../coordination/dashboard-widget-receipts.js";
 import { canonicalId } from "./protocol.js";
 import { compositeDigest, executeComposite, type CompositePhase } from "./composite-executor.js";
 import type { AuthenticatedPipePeer } from "./service.js";
@@ -54,13 +54,14 @@ function parse(operation:CompositeOperation,payload:unknown):Request|undefined {
 }
 export function compositeRequestFingerprint(operation:CompositeOperation,payload:unknown):string {return compositeDigest({operation,payload});}
 export type CompositeVisualPolicy=Readonly<{gatewaySid:string;workspaceId:string;principalId:string;pageId:string;allowTrustedHtml:true;approvedRequestFingerprints:readonly string[];approvedPrimitives:readonly ("upload_file"|"append_blocks"|"update_block")[];approvedExistingEmbeds?:Readonly<Record<string,string>>}>;
-export function createCompositeVisualHandler(deps:{policy:CompositeVisualPolicy;store:CompositeMutationReceipts;credential:string;timeoutMs?:number}) {
+export function createCompositeVisualHandler(deps:{policy:CompositeVisualPolicy;store:CompositeMutationReceipts;credential:string;timeoutMs?:number;unifiedAdmission?:UnifiedMutationAdmission}) {
   const p=deps.policy, page=canonicalId(p.pageId), workspace=canonicalId(p.workspaceId), principal=canonicalId(p.principalId), gateway=p.gatewaySid;
   const approved=new Set(p.approvedRequestFingerprints), existing=new Map(Object.entries(p.approvedExistingEmbeds??{}));
   const timeoutMs=deps.timeoutMs??15000;
   const primitives=new Set(p.approvedPrimitives);
   if(!page||!workspace||!principal||!/^S-1-5-80-(?:[0-9]{1,10}-){4}[0-9]{1,10}$/.test(gateway)||p.allowTrustedHtml!==true||!(deps.store instanceof CompositeMutationReceipts)||!approved.size||approved.size>256||[...approved].some(x=>!(/^[a-f0-9]{64}$/).test(x))||[...existing].some(([k,v])=>!token(k)||!canonicalId(v))||new Set([...existing.values()].map(canonicalId)).size!==existing.size||!Number.isSafeInteger(timeoutMs)||timeoutMs<1||timeoutMs>60000||!deps.credential.trim())throw Error("invalid composite policy");
-  const store=deps.store;
+  const store=deps.store, unifiedAdmission=deps.unifiedAdmission;
+  if(unifiedAdmission!==undefined&&(!(unifiedAdmission instanceof UnifiedMutationAdmission)||!unifiedAdmission.matchesCompositeStore(store)))throw Error("unified composite binding mismatch");
   const client=new Client({auth:deps.credential,retry:false,timeoutMs,logger:()=>{},fetch:async(url,init)=>{
     const target=new URL(url),method=init?.method?.toUpperCase(),route=target.pathname;
     const id="[a-f0-9-]{32,36}";
@@ -83,7 +84,7 @@ export function createCompositeVisualHandler(deps:{policy:CompositeVisualPolicy;
       if(typeof res.next_cursor!=="string"||!res.next_cursor||cursors.has(res.next_cursor))throw Error("incomplete scan");cursor=res.next_cursor;cursors.add(cursor);
     }throw Error("scan bound");
   }
-  return async(peer:AuthenticatedPipePeer|undefined,operation:unknown,payload:unknown,key:unknown,correlation:string):Promise<ProtectedMutationReply|undefined>=>{
+  const handler=async(peer:AuthenticatedPipePeer|undefined,operation:unknown,payload:unknown,key:unknown,correlation:string):Promise<ProtectedMutationReply|undefined>=>{
     if(!operationOk(operation)||!validCallerMutationKey(key)||!canonicalId(correlation))return;
     const envelope={version:1 as const,operation,idempotency_key:key,correlation_id:correlation};
     const refuse=()=>({...envelope,state:"refused" as const});
@@ -126,9 +127,13 @@ export function createCompositeVisualHandler(deps:{policy:CompositeVisualPolicy;
         outputs.push({id:m.component_id,metadata:m,byte_size:rendered.byte_size,index,action:block?"updated":"created"});
       }
     }catch{return refuse();}
-    const result=await executeComposite({store,scope,key,operation,fingerprint:fp,phases,timeoutMs});
+    const unifiedLease=unifiedAdmission?.admit(scope,key,operation,fp);
+    if(unifiedAdmission&&!unifiedLease)return refuse();
+    const result=await executeComposite({store,scope,key,operation,fingerprint:fp,phases,timeoutMs,...(unifiedAdmission&&unifiedLease?{active:()=>unifiedAdmission.active(unifiedLease)}:{})});
     if(result.kind!=="verified")return {...envelope,state:"hold",...(result.receiptId?{receipt_id:result.receiptId}:{})};
+    if(unifiedAdmission&&(!unifiedLease||!unifiedAdmission.settleComposite(unifiedLease,result.receiptId)))return {...envelope,state:"hold",receipt_id:result.receiptId};
     const completed=outputs.map(o=>({component_id:o.id,action:o.action,file_upload_id:result.effects[o.index].id,block_id:result.effects[o.index+2].id,metadata:o.metadata,byte_size:o.byte_size}));
     return {...envelope,state:"settled",receipt_id:result.receiptId,result:{ok:true,data:operation==="render_visual_component"?{component_type:request.visuals[0].component_type,metadata:completed[0].metadata,byte_size:completed[0].byte_size,upload:{file_upload_id:completed[0].file_upload_id,block_id:completed[0].block_id,block_type:"embed"}}:{dashboard_id:request.dashboardId,non_atomic:true,reconciliation_required:false,completed_count:completed.length,completed,actions:completed,failed:[],failed_count:0}}};
   };
+  return Object.assign(handler,{unifiedAdmission});
 }

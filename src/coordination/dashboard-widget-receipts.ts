@@ -1,5 +1,5 @@
-import { createHash, randomUUID } from "node:crypto";
-import { closeSync, lstatSync, openSync, realpathSync } from "node:fs";
+import { createHash, createHmac, randomUUID } from "node:crypto";
+import { closeSync, lstatSync, openSync, realpathSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -215,6 +215,17 @@ export class DashboardWidgetReceipts {
     }
   }
 
+  // Trusted admission coordinator only. The live gate is acquired before this
+  // read; a separate uncoordinated writer must never share these stores.
+  admissionStamp(): string | undefined {
+    try { if(!this.usable)return; this.checkBackend();this.checkSchema();return digest(JSON.stringify([this.options.databasePath,this.fileId,APP_ID,SCHEMA_VERSION])); } catch {return;}
+  }
+  admissionClear(scope: ReceiptScope): boolean {
+    try {if(!this.admissionStamp()||this.options.verifyScope(scope)!==true)return false;
+      return !this.db.prepare("SELECT 1 FROM widget_receipts WHERE workspace=? AND state!='VERIFIED' LIMIT 1").get(uuid(scope.workspaceId)) &&
+        !this.db.prepare("SELECT 1 FROM widget_receipt_conflicts WHERE workspace=? LIMIT 1").get(uuid(scope.workspaceId));
+    }catch{return false;}
+  }
   private importHistory(rows: MigratedWidget[]): void {
     const gates = new Map<string, { id: Identity; row: Row }>();
     const insert = this.db.prepare("INSERT INTO widget_receipts (workspace,principal,widget_key,version,fingerprint,owner,token,epoch,state,provider_id) VALUES (?,?,?,?,?,?,?,?,?,?)");
@@ -502,6 +513,14 @@ export class CallerKeyBindings {
         rows.length !== 1 || rows[0].name !== "caller_key_bindings" || rows[0].type !== "table" || rows[0].sql !== bindingDDL)
       throw Error("invalid caller-key store schema");
   }
+  admissionStamp(): string | undefined {
+    try {if(!this.usable)return;this.checkBackend();this.checkSchema();return digest(JSON.stringify([this.options.databasePath,this.fileId,BINDING_APP_ID]));}catch{return;}
+  }
+  admissionKeyUnused(scope: ReceiptScope,key:string):boolean {
+    try {if(!this.admissionStamp()||this.options.verifyScope(scope)!==true||!validCallerMutationKey(key))return false;
+      return !this.db.prepare("SELECT 1 FROM caller_key_bindings WHERE workspace=? AND key_digest=? LIMIT 1").get(uuid(scope.workspaceId),digest("notionawkoy:caller-mutation-key:v1\0"+key));
+    }catch{return false;}
+  }
   bind(scope: ReceiptScope, key: unknown, operation: CallerKeyOperation, fingerprint: string): CallerKeyBindingResult {
     let workspace: string, principal: string, keyDigest: string;
     try {
@@ -586,6 +605,23 @@ export class CompositeMutationReceipts {
     const scope=Object.freeze({workspaceId:uuid(input.workspaceId),principalId:uuid(input.principalId)});
     if(/^0{32}$/.test(scope.workspaceId)||/^0{32}$/.test(scope.principalId)||this.options.verifyScope(scope)!==true)throw Error("scope denied");return scope;
   }
+  admissionStamp():string|undefined {
+    try{if(!this.usable)return;this.checkBackend();this.checkSchema();return digest(JSON.stringify([this.options.databasePath,this.fileId,COMPOSITE_APP_ID]));}catch{return;}
+  }
+  admissionClear(input:ReceiptScope):boolean {
+    try{const scope=this.scope(input);return !!this.admissionStamp()&&!this.db.prepare("SELECT 1 FROM composite_jobs WHERE workspace=? AND state!='VERIFIED' LIMIT 1").get(scope.workspaceId);}catch{return false;}
+  }
+  admissionKeyUnused(input:ReceiptScope,key:string):boolean {
+    try{const scope=this.scope(input);return !!this.admissionStamp()&&validCallerMutationKey(key)&&!this.db.prepare("SELECT 1 FROM composite_jobs WHERE workspace=? AND key_digest=? LIMIT 1").get(scope.workspaceId,digest("notionawkoy:composite-key:v1\0"+key));}catch{return false;}
+  }
+  admissionVerified(input:ReceiptScope,receiptId:string,operation:CompositeOperation,fingerprint:string):boolean {
+    try{const scope=this.scope(input);if(!this.admissionStamp())return false;
+      const row=this.db.prepare("SELECT phase_count,phase_index,plan_digest,plan,effects FROM composite_jobs WHERE workspace=? AND principal=? AND receipt_id=? AND operation=? AND fingerprint=? AND state='VERIFIED'").get(scope.workspaceId,scope.principalId,receiptId,operation,fingerprint);
+      if(!row||row.phase_count!==row.phase_index||typeof row.plan!=="string"||typeof row.effects!=="string"||digest("notionawkoy:composite-plan:v1\0"+row.plan)!==row.plan_digest)return false;
+      const plan=JSON.parse(row.plan),effects=JSON.parse(row.effects);
+      return Array.isArray(plan)&&Array.isArray(effects)&&plan.length===row.phase_count&&effects.length===plan.length&&effects.every((e,i)=>e.phase===plan[i].kind&&!/^0{32}$/.test(uuid(e.id)));
+    }catch{return false;}
+  }
   admit(input:ReceiptScope,key:unknown,operation:CompositeOperation,fingerprint:string,plan:readonly CompositePlanStep[]): CompositeLease | undefined {
     try {
       const scope=this.scope(input),count=plan.length;
@@ -629,5 +665,106 @@ export class CompositeMutationReceipts {
   acknowledge(lease:CompositeLease,index:number,effect:CompositeEffect):boolean{return this.change(lease,index,"CALL_STARTED","PROVIDER_ACK",effect);}
   ambiguous(lease:CompositeLease,index:number):boolean{return this.change(lease,index,"CALL_STARTED","AMBIGUOUS");}
   verify(lease:CompositeLease,index:number):boolean{return this.change(lease,index,"PROVIDER_ACK",index+1===lease.count?"VERIFIED":"PREPARED",undefined,true);}
+  close():void{if(this.usable){this.usable=false;this.db.close();}}
+}
+// The frozen incumbent journal is an additional fence, not a source of new
+// permissions. Completeness (including pruned entries and quiesced writers)
+// must be established by the trusted operator, never a request parameter.
+export type FrozenLegacyFence = Readonly<{ databasePath:string; sha256:string; count:number; verifyLocalPath:LedgerOptions["verifyLocalPath"]; verifyComplete:(sha256:string,count:number)=>boolean }>;
+function legacyObject(v:unknown):Record<string,unknown>{if(!v||typeof v!=="object"||Array.isArray(v))throw Error("legacy object");return v as Record<string,unknown>;}
+function readFrozenLegacy(proof:FrozenLegacyFence,key?:string):{stamp:string;clear:boolean;unused:boolean}{
+  const file=canonicalPath(proof.databasePath,proof.verifyLocalPath),id=fileIdentity(file);
+  if(!(/^[a-f0-9]{64}$/).test(proof.sha256)||!Number.isSafeInteger(proof.count)||proof.count<1||lstatSync(file).size>64*1024*1024)throw Error("legacy proof invalid");
+  const raw=readFileSync(file);if(raw.length>64*1024*1024||fileIdentity(file)!==id||createHash("sha256").update(raw).digest("hex")!==proof.sha256)throw Error("legacy snapshot changed");
+  const root=legacyObject(JSON.parse(raw.toString("utf8")));
+  if(!raw.equals(Buffer.from(JSON.stringify(root,null,2)+"\n"))||root.version!==1||typeof root.hash_salt!=="string"||root.hash_salt.length<32||root.target_admission_witnesses!==undefined)throw Error("legacy contract invalid");
+  const entries=legacyObject(root.entries),claims=root.target_claims===undefined?{}:legacyObject(root.target_claims);
+  if(Object.keys(entries).length!==proof.count||proof.verifyComplete(proof.sha256,proof.count)!==true)throw Error("legacy completeness unavailable");
+  let clear=Object.keys(claims).length===0;
+  for(const [hash,value] of Object.entries(entries)){
+    const e=legacyObject(value);
+    if(!(/^[a-f0-9]{64}$/).test(hash)||e.key_hash!==hash||typeof e.operation!=="string"||!e.operation||!(["completed","pending","indeterminate","failed"] as unknown[]).includes(e.state)||typeof e.downstream_write_attempted!=="boolean"||!Number.isSafeInteger(e.downstream_write_count)||Number(e.downstream_write_count)<0||e.downstream_write_attempted!==(Number(e.downstream_write_count)>0)||typeof e.updated_at!=="string"||!Number.isFinite(Date.parse(e.updated_at))||!Array.isArray(e.attempts)||!e.attempts.length||e.attempts.length!==e.submitted_attempt_count||!Array.isArray(e.effect_identifiers)||e.effect_identifiers.some(x=>typeof x!=="string"))throw Error("legacy entry invalid");
+    if(e.state==="completed"&&typeof e.operation_result_ok!=="boolean")throw Error("legacy result invalid");
+    if(e.state==="pending"||e.state==="indeterminate"||(e.downstream_write_attempted&&(e.state!=="completed"||e.operation_result_ok!==true||!e.effect_identifiers.length)))clear=false;
+    for(const field of ["phase_progress","item_progress"]){
+      if(e[field]===undefined)continue;
+      for(const v of Object.values(legacyObject(e[field]))){const item=legacyObject(v);if(field==="phase_progress"?item.status!=="response_verified":(item.status!=="settled"||item.safe_for_resume!==true))clear=false;}
+    }
+    if(e.target_claim_scopes!==undefined&&(!Array.isArray(e.target_claim_scopes)||e.target_claim_scopes.length))clear=false;
+  }
+  const unused=key===undefined||!Object.hasOwn(entries,createHmac("sha256",root.hash_salt).update(key).digest("hex"));
+  return {stamp:digest(JSON.stringify([file,id,proof.sha256,proof.count])),clear,unused};
+}
+const UNIFIED_APP_ID=0x554d4131;
+const unifiedConfigDDL=`CREATE TABLE unified_config (id INTEGER PRIMARY KEY CHECK(id=1), binding TEXT NOT NULL) STRICT`;
+const unifiedJobsDDL=`CREATE TABLE unified_jobs (
+  workspace TEXT NOT NULL, key_digest TEXT NOT NULL, principal TEXT NOT NULL,
+  token TEXT NOT NULL UNIQUE, operation TEXT NOT NULL, fingerprint TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('ACTIVE','VERIFIED')), effect_id TEXT,
+  CHECK((state='ACTIVE' AND effect_id IS NULL) OR (state='VERIFIED' AND effect_id IS NOT NULL)),
+  PRIMARY KEY(workspace,key_digest)
+) STRICT`;
+export type UnifiedOperation=CallerKeyOperation|CompositeOperation;
+export type UnifiedLease=Readonly<{scope:ReceiptScope;keyDigest:string;token:string;operation:UnifiedOperation;fingerprint:string}>;
+export type UnifiedStores=Readonly<{widgets:DashboardWidgetReceipts;keys:CallerKeyBindings;composites:CompositeMutationReceipts;legacy:FrozenLegacyFence}>;
+export class UnifiedMutationAdmission {
+  private usable=true;
+  private readonly db:DatabaseSync;
+  private readonly options:LedgerOptions;
+  private readonly fileId:string;
+  private readonly stores:UnifiedStores;
+  private readonly binding:string;
+  private constructor(db:DatabaseSync,options:LedgerOptions,fileId:string,stores:UnifiedStores,binding:string){this.db=db;this.options=options;this.fileId=fileId;this.stores=stores;this.binding=binding;}
+  private static binding(stores:UnifiedStores,legacyStamp:string):string{
+    const ids=[stores.widgets.admissionStamp(),stores.keys.admissionStamp(),stores.composites.admissionStamp(),legacyStamp];
+    if(ids.some(x=>!x)||new Set(ids).size!==4)throw Error("unavailable stores");return digest(JSON.stringify(ids));
+  }
+  static open(options:LedgerOptions,stores:UnifiedStores):{kind:"opened";admission:UnifiedMutationAdmission}|Refusal{
+    const SQLite=loadSQLite();if(!SQLite)return refused("unsupported_runtime");let db:DatabaseSync|undefined;
+    try{
+      if(!options||typeof options.verifyScope!=="function"||typeof options.verifyLocalPath!=="function"||(options.mode!==undefined&&options.mode!=="open"&&options.mode!=="initialize")||!(stores.widgets instanceof DashboardWidgetReceipts)||!(stores.keys instanceof CallerKeyBindings)||!(stores.composites instanceof CompositeMutationReceipts))return refused("invalid_input_or_scope");
+      const fixed={...options},pinned=Object.freeze({...stores,legacy:Object.freeze({...stores.legacy})}),legacy=readFrozenLegacy(pinned.legacy),binding=UnifiedMutationAdmission.binding(pinned,legacy.stamp);
+      const file=canonicalPath(fixed.databasePath,fixed.verifyLocalPath);checkSidecars(file);
+      if(fixed.mode==="initialize")closeSync(openSync(file,"wx",0o600));const fileId=fileIdentity(file);db=new SQLite(file);
+      db.exec("PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF; BEGIN IMMEDIATE");
+      if(fixed.mode==="initialize"){db.exec(unifiedConfigDDL+";"+unifiedJobsDDL+`; PRAGMA application_id=${UNIFIED_APP_ID}; PRAGMA user_version=1`);db.prepare("INSERT INTO unified_config VALUES(1,?)").run(binding);}
+      const gate=new UnifiedMutationAdmission(db,fixed,fileId,pinned,binding);gate.checkSchema();
+      if(db.prepare("PRAGMA quick_check").get()?.quick_check!=="ok")throw Error("unified integrity");db.exec("COMMIT");gate.checkBackend();return {kind:"opened",admission:gate};
+    }catch{try{db?.close();}catch{}return refused("backend_unavailable");}
+  }
+  matchesWidgetStores(widgets:DashboardWidgetReceipts,keys:CallerKeyBindings|undefined):boolean{return widgets===this.stores.widgets&&keys===this.stores.keys;}
+  matchesCompositeStore(composites:CompositeMutationReceipts):boolean{return composites===this.stores.composites;}
+  private checkBackend():void{const file=canonicalPath(this.options.databasePath,this.options.verifyLocalPath);if(fileIdentity(file)!==this.fileId)throw Error("unified store replaced");checkSidecars(file);}
+  private checkSchema():void{
+    const db=this.db,rows=db.prepare("SELECT name,type,sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name").all();
+    if(db.prepare("PRAGMA application_id").get()?.application_id!==UNIFIED_APP_ID||db.prepare("PRAGMA user_version").get()?.user_version!==1||db.prepare("PRAGMA journal_mode").get()?.journal_mode!=="delete"||db.prepare("PRAGMA synchronous").get()?.synchronous!==2||rows.length!==2||rows[0].name!=="unified_config"||rows[0].sql!==unifiedConfigDDL||rows[1].name!=="unified_jobs"||rows[1].sql!==unifiedJobsDDL||db.prepare("SELECT binding FROM unified_config WHERE id=1").get()?.binding!==this.binding)throw Error("unified schema mismatch");
+  }
+  private transaction<T>(fn:()=>T):T|undefined{if(!this.usable)return;try{this.checkBackend();this.db.exec("BEGIN IMMEDIATE");this.checkSchema();const v=fn();this.db.exec("COMMIT");this.checkBackend();return v;}catch{try{this.db.exec("ROLLBACK");}catch{}try{this.close();}catch{}return;}}
+  private scope(input:ReceiptScope):ReceiptScope{const s=Object.freeze({workspaceId:uuid(input.workspaceId),principalId:uuid(input.principalId)});if(/^0{32}$/.test(s.workspaceId)||/^0{32}$/.test(s.principalId)||this.options.verifyScope(s)!==true)throw Error("scope denied");return s;}
+  private historyClear(key?:string):boolean{const legacy=readFrozenLegacy(this.stores.legacy,key);return legacy.clear&&legacy.unused&&UnifiedMutationAdmission.binding(this.stores,legacy.stamp)===this.binding;}
+  private childrenClear(scope:ReceiptScope):boolean{return this.stores.widgets.admissionClear(scope)&&this.stores.composites.admissionClear(scope);}
+  admit(input:ReceiptScope,key:unknown,operation:UnifiedOperation,fingerprint:string):UnifiedLease|undefined{
+    try{const scope=this.scope(input);if(!validCallerMutationKey(key)||!(["create_view","ensure_dashboard_widget","apply_dashboard_manifest","reconcile_dashboard","render_visual_component"] as unknown[]).includes(operation)||!(/^[a-f0-9]{64}$/).test(fingerprint))return;
+      const keyDigest=digest("notionawkoy:unified-key:v1\0"+key),token=randomUUID();
+      return this.transaction(()=>{
+        if(!this.historyClear(key)||!this.childrenClear(scope)||!this.stores.keys.admissionKeyUnused(scope,key)||!this.stores.composites.admissionKeyUnused(scope,key)||this.db.prepare("SELECT 1 FROM unified_jobs WHERE workspace=? AND (key_digest=? OR state='ACTIVE') LIMIT 1").get(scope.workspaceId,keyDigest))return;
+        if(Number(this.db.prepare("INSERT INTO unified_jobs VALUES(?,?,?,?,?,?,'ACTIVE',NULL)").run(scope.workspaceId,keyDigest,scope.principalId,token,operation,fingerprint).changes)!==1)throw Error("unified admission unconfirmed");return Object.freeze({scope,keyDigest,token,operation,fingerprint});
+      });
+    }catch{return;}
+  }
+  private args(lease:UnifiedLease){const s=this.scope(lease.scope);return [s.workspaceId,lease.keyDigest,s.principalId,lease.token,lease.operation,lease.fingerprint] as const;}
+  private static readonly predicate="workspace=? AND key_digest=? AND principal=? AND token=? AND operation=? AND fingerprint=? AND state='ACTIVE'";
+  active(lease:UnifiedLease):boolean{try{return this.transaction(()=>this.historyClear()&&!!this.db.prepare("SELECT 1 FROM unified_jobs WHERE "+UnifiedMutationAdmission.predicate).get(...this.args(lease)))===true;}catch{return false;}}
+  private settle(lease:UnifiedLease,effect:string,verify:()=>boolean):boolean{
+    try{return this.transaction(()=>{if(!this.historyClear()||!this.childrenClear(lease.scope)||!verify())return false;return Number(this.db.prepare("UPDATE unified_jobs SET state='VERIFIED',effect_id=? WHERE "+UnifiedMutationAdmission.predicate).run(effect,...this.args(lease)).changes)===1;})===true;}catch{return false;}
+  }
+  settleWidget(lease:UnifiedLease,key:WidgetKey,fingerprint:Fingerprint,providerId:string):boolean{
+    if((lease.operation!=="create_view"&&lease.operation!=="ensure_dashboard_widget")||lease.fingerprint!==fingerprint.sha256)return false;
+    try{const id=uuid(providerId);if(/^0{32}$/.test(id))return false;return this.settle(lease,id,()=>{const result=this.stores.widgets.inspect(lease.scope,key);return result.kind==="observed"&&result.receipt.state==="VERIFIED"&&result.receipt.providerId===id&&result.receipt.fingerprint.version===fingerprint.version&&result.receipt.fingerprint.sha256===fingerprint.sha256;});}catch{return false;}
+  }
+  settleComposite(lease:UnifiedLease,receiptId:string):boolean{
+    if(lease.operation==="create_view"||lease.operation==="ensure_dashboard_widget")return false;
+    const operation=lease.operation;return this.settle(lease,receiptId,()=>this.stores.composites.admissionVerified(lease.scope,receiptId,operation,lease.fingerprint));
+  }
   close():void{if(this.usable){this.usable=false;this.db.close();}}
 }

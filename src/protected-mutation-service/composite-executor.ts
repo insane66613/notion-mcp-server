@@ -20,7 +20,7 @@ async function bounded<T>(callback: () => Promise<T>, ms: number): Promise<{ ok:
   try { return { ok: true, value: await Promise.race([Promise.resolve().then(callback), new Promise<never>((_, reject) => { timer = setTimeout(() => reject(Error("phase deadline")), ms); })]) }; }
   catch { return { ok: false }; } finally { if (timer !== undefined) clearTimeout(timer); }
 }
-export async function executeComposite(deps: { store: CompositeMutationReceipts; scope: ReceiptScope; key: string; operation: CompositeOperation; fingerprint: string; phases: readonly CompositePhase[]; timeoutMs: number }): Promise<CompositeExecution> {
+export async function executeComposite(deps: { store: CompositeMutationReceipts; scope: ReceiptScope; key: string; operation: CompositeOperation; fingerprint: string; phases: readonly CompositePhase[]; timeoutMs: number; active?: () => boolean }): Promise<CompositeExecution> {
   const effects: CompositeEffect[] = [];
   const snapshot = () => Object.freeze(effects.map(e => Object.freeze({ ...e })));
   const hold = (stage: Extract<CompositeExecution,{kind:"hold"}>["stage"], receiptId?: string): CompositeExecution => ({ kind: "hold", stage, ...(receiptId ? { receiptId } : {}), effects: snapshot() });
@@ -37,8 +37,8 @@ export async function executeComposite(deps: { store: CompositeMutationReceipts;
       const checked=await bounded(()=>phase.beforeSend!(prior),timeoutMs);
       if(!checked.ok||checked.value!==true)return hold("preflight",lease.receiptId);
     }
-    if(!store.start(lease,index))return hold("start",lease.receiptId);
-    const response=await bounded(()=>phase.send(prior),timeoutMs);
+    if((deps.active&&!deps.active())||!store.start(lease,index))return hold("start",lease.receiptId);
+    const response=await bounded(()=>{if(deps.active&&!deps.active())throw Error("unified send permit absent");return phase.send(prior);},timeoutMs);
     const id=response.ok?canonicalId(response.value):undefined;
     if(!id){store.ambiguous(lease,index);return hold("send",lease.receiptId);}
     const effect=Object.freeze({phase:phase.kind,id});

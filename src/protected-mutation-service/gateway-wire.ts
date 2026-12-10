@@ -3,6 +3,7 @@ import { canonicalId, MAX_MUTATION_FRAME_BYTES, canonicalGatewayWidgetIntent, ca
 import type { AuthenticatedPipePeer, createMutationHandler } from "./service.js";
 import { fingerprintWidgetIntent } from "../coordination/widget-identity.js";
 import type { createCompositeVisualHandler } from "./composite-visual.js";
+import { UnifiedMutationAdmission } from "../coordination/dashboard-widget-receipts.js";
 
 const operations: readonly ProtectedMutationOperation[] = ["create_view", "ensure_dashboard_widget", "apply_dashboard_manifest", "reconcile_dashboard", "render_visual_component"];
 const uuid = (id: string) => `${id.slice(0, 8)}-${id.slice(8, 12)}-${id.slice(12, 16)}-${id.slice(16, 20)}-${id.slice(20)}`;
@@ -11,6 +12,7 @@ const uuid = (id: string) => `${id.slice(0, 8)}-${id.slice(8, 12)}-${id.slice(12
 // endpoints and pass peer metadata obtained from the actual Windows token.
 // This module never chooses a transport, creates a listener or reads secrets.
 export function createGatewayFrameHandler(handler: ReturnType<typeof createMutationHandler>, composite?: ReturnType<typeof createCompositeVisualHandler>) {
+  if(composite&&handler.unifiedAdmission!==composite.unifiedAdmission)throw Error("mixed unified admission authority");
   return async (peer: AuthenticatedPipePeer | undefined, frame: Uint8Array): Promise<ProtectedMutationReply | undefined> => {
     let raw: Record<string, unknown>;
     try {
@@ -41,7 +43,7 @@ export function createGatewayFrameHandler(handler: ReturnType<typeof createMutat
       payload: typed ? { ...typed.base, where: typed.where } : intent, idempotency_key: typed ? typed.requestFingerprint : fingerprint, correlation_id: correlation }));
     try {
       const answer = await handler(peer, workerFrame, { operation, key });
-      if (answer.correlation_id === correlation && answer.result.kind === "hold" && (answer.result.reason === "caller_key_refused" || answer.result.reason === "typed_resolution_refused")) return { ...envelope, state: "refused" };
+      if (answer.correlation_id === correlation && answer.result.kind === "hold" && (answer.result.reason === "caller_key_refused" || answer.result.reason === "typed_resolution_refused" || answer.result.reason === "unified_admission_refused")) return { ...envelope, state: "refused" };
       if (typed) {
         if (answer.request_fingerprint !== typed.requestFingerprint || !answer.resolved_intent) return { ...envelope, state: "hold" };
         fingerprint = fingerprintWidgetIntent(answer.resolved_intent).fingerprint.sha256;
@@ -61,4 +63,10 @@ export function createGatewayFrameHandler(handler: ReturnType<typeof createMutat
         data: operation === "ensure_dashboard_widget" ? { action: answer.result.reused ? "existing" : "created", verified: true, widget } : widget } };
     } catch { return { ...envelope, state: "hold" }; }
   };
+}
+// Production bootstrap must use this constructor, not the source-only fixture
+// adapter above. A missing, mixed or unbound gate cannot produce a listener.
+export function createUnifiedGatewayFrameHandler(handler:ReturnType<typeof createMutationHandler>,composite:ReturnType<typeof createCompositeVisualHandler>){
+  if(!(handler.unifiedAdmission instanceof UnifiedMutationAdmission)||handler.unifiedAdmission!==composite.unifiedAdmission)throw Error("unified authority required");
+  return createGatewayFrameHandler(handler,composite);
 }

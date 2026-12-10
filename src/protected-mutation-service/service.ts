@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { CallerKeyBindings, DashboardWidgetReceipts, validCallerMutationKey, type CallerKeyOperation } from "../coordination/dashboard-widget-receipts.js";
+import { CallerKeyBindings, DashboardWidgetReceipts, UnifiedMutationAdmission, validCallerMutationKey, type CallerKeyOperation, type UnifiedLease } from "../coordination/dashboard-widget-receipts.js";
 import { executeWidgetCreate, type WidgetCreateResult } from "../coordination/widget-create-protocol.js";
 import { parseWidgetReceiptScope, fingerprintWidgetIntent } from "../coordination/widget-identity.js";
 import { canonicalId, parseMutationFrame, parseTypedMutationFrame, matchResolvedTypedIntent, type WidgetIntent } from "./protocol.js";
@@ -24,7 +24,7 @@ export type ServicePolicy = Readonly<{
   approvedIntentFingerprints: readonly string[];
 }>;
 type Denial = "invalid_frame" | "unauthorized_peer" | "policy_denied" |
-  "identity_unavailable" | "identity_mismatch" | "service_unavailable" | "caller_key_refused" | "typed_resolution_refused";
+  "identity_unavailable" | "identity_mismatch" | "service_unavailable" | "caller_key_refused" | "typed_resolution_refused" | "unified_admission_refused";
 export type MutationResponse = Readonly<{
   correlation_id?: string;
   caller_key_bound?: true;
@@ -38,8 +38,10 @@ export function createMutationHandler(deps: Readonly<{
   policy: ServicePolicy; provider: ServiceProvider;
   ledger: DashboardWidgetReceipts; timeoutMs?: number;
   callerKeys?: CallerKeyBindings;
+  unifiedAdmission?: UnifiedMutationAdmission;
 }>) {
-  const { policy, provider, ledger, callerKeys } = deps;
+  const { policy, provider, ledger, callerKeys, unifiedAdmission } = deps;
+  if(unifiedAdmission!==undefined&&(!(unifiedAdmission instanceof UnifiedMutationAdmission)||!unifiedAdmission.matchesWidgetStores(ledger,callerKeys)))throw Error("unified widget binding mismatch");
   const gatewaySid = policy.gatewaySid;
   const workspaceId = canonicalId(policy.workspaceId);
   const principalId = canonicalId(policy.principalId);
@@ -60,7 +62,7 @@ export function createMutationHandler(deps: Readonly<{
   const reconcileVerified = provider.reconcileVerified === true;
   const resolveWhere = provider.resolveWhere?.bind(provider);
   const verify = provider.verifyWidget.bind(provider);
-  return async (peer: AuthenticatedPipePeer | undefined, frame: Uint8Array,
+  const handler = async (peer: AuthenticatedPipePeer | undefined, frame: Uint8Array,
     caller?: Readonly<{ key: string; operation: CallerKeyOperation }>): Promise<MutationResponse> => {
     if (!peer || peer.transport !== "windows_named_pipe" || peer.remote !== false || peer.sid !== gatewaySid)
       return { result: { kind: "hold", reason: "unauthorized_peer" } };
@@ -78,6 +80,7 @@ export function createMutationHandler(deps: Readonly<{
     if (caller && (!validCallerMutationKey(caller.key) || (caller.operation !== "create_view" && caller.operation !== "ensure_dashboard_widget") ||
         (callerKeys === undefined && caller.key !== idempotency_key))) return deny("caller_key_refused");
     let authenticatedIdentity: unknown;
+    let unifiedLease: UnifiedLease | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       authenticatedIdentity = structuredClone(await Promise.race([
@@ -108,6 +111,11 @@ export function createMutationHandler(deps: Readonly<{
         finally { if (resolutionTimer !== undefined) clearTimeout(resolutionTimer); }
       }
       if (!idempotency_key || !approved.has(idempotency_key)) return deny("policy_denied");
+      if(unifiedAdmission){
+        if(!caller)return deny("unified_admission_refused");
+        unifiedLease=unifiedAdmission.admit(scope,caller.key,caller.operation,idempotency_key);
+        if(!unifiedLease)return deny("unified_admission_refused");
+      }
       if (callerKeys && caller && callerKeys.bind(scope, caller.key, caller.operation, idempotency_key) !== "bound") return deny("caller_key_refused");
     } catch { return deny("identity_mismatch"); }
     try {
@@ -116,9 +124,18 @@ export function createMutationHandler(deps: Readonly<{
         if (!matchResolvedTypedIntent(typed.request, resolved, idempotency_key)) return "view_filter_schema_unavailable";
         return beforeCreate?.(intent);
       } : beforeCreate;
+      const guardedCreate = unifiedAdmission ? async (intent: WidgetIntent) => {
+        if(!unifiedLease||!unifiedAdmission.active(unifiedLease))throw Error("unified send permit absent");
+        return create(intent);
+      } : create;
       const result = await executeWidgetCreate({ ledger, authenticatedIdentity,
-        intent: payload, owner: randomUUID(), timeoutMs, create, verify, beforeCreate: guardedCheck, reconcileVerified: reconcileVerified && caller?.operation === "ensure_dashboard_widget" });
+        intent: payload, owner: randomUUID(), timeoutMs, create: guardedCreate, verify, beforeCreate: guardedCheck, reconcileVerified: reconcileVerified && caller?.operation === "ensure_dashboard_widget" });
+      if(unifiedAdmission&&result.kind==="verified"){
+        const resolved=fingerprintWidgetIntent(payload);
+        if(!unifiedLease||!unifiedAdmission.settleWidget(unifiedLease,resolved.key,resolved.fingerprint,result.providerId))return deny("service_unavailable");
+      }
       return { correlation_id, result, ...(callerKeys && caller ? { caller_key_bound: true as const } : {}), ...(typed ? { resolved_intent: payload, request_fingerprint: typed.request.requestFingerprint } : {}) };
     } catch { return deny("service_unavailable"); }
   };
+  return Object.assign(handler,{unifiedAdmission});
 }

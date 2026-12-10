@@ -222,3 +222,38 @@ production bootstrap must coordinate all admission gates and reconcile incumbent
 JSON phase/key migration before activation. Full legacy parity, historical
 migration, signed-URL-safe recovery, production SCM executable and credential
 isolation, reproducible .NET build, Copilot and native acceptance remain HOLD.
+## Unified admission checkpoint
+
+A source-only UnifiedMutationAdmission store now serializes cooperating widget
+and composite worker handlers through a durable workspace-wide ACTIVE fence.
+It binds one caller-key digest, authenticated principal, operation, intent
+fingerprint and unique lease token; the same key cannot be reused across
+operation types. The gate pins exact widget/caller/composite database file
+identities and the frozen incumbent journal path/identity/hash/count. Existing
+unresolved widget/composite receipts and prior caller keys are checked before
+admission. Legacy keys are checked with the original salted HMAC, without
+rewriting the incumbent file or assuming completeness of the current snapshot.
+Pending/indeterminate entries, unsettled phases, target claims and incomplete
+write evidence block all new admissions. Complete/quiesced history (including
+pruned entries) requires independent trusted operator evidence. Missing, changed,
+replaced or unavailable storage fails closed. No automatic ACTIVE release.
+
+Both authenticated handlers acquire the same gate before subordinate admission,
+check the active lease immediately before provider sends, and settle only after
+independent durable subordinate receipt readback. The production-only frame
+constructor requires both handlers to share the exact same gate object. Existing
+unbound constructors remain source/test fixtures, not production entrypoints.
+The global fence intentionally trades throughput and automatic retry/reconciliation
+for safety, even for definitively unsent PREPARED cases. A crash between stores
+leaves ACTIVE rather than permitting a second send. Tests cover actual child exit,
+independent connections, historical HMAC keys, drift and cross-operation fencing.
+
+Production still needs exactly one operator-pinned gate database and a separately
+protected SCM executable, file/credential custody, proof that no uncoordinated
+worker or ordinary gateway route can mutate the same targets, and reconciliation
+of the incumbent unresolved/pruned history. This is not an atomic distributed
+transaction across databases; the persistent outer fence is conservative and
+must not be deleted, reset, restored independently or bypassed. The historical
+journal is not proven complete or quiesced, and production stores are not created.
+Full legacy compatibility, release build, Copilot and native acceptance remain
+HOLD. No live provider mutation was tested.

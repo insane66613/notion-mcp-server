@@ -1,0 +1,81 @@
+import { createHash, createHmac, randomUUID } from "node:crypto";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { spawnSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
+import { describe, expect, it, vi } from "vitest";
+import { CallerKeyBindings, DashboardWidgetReceipts, CompositeMutationReceipts, UnifiedMutationAdmission, type LedgerOptions, type FrozenLegacyFence } from "../src/coordination/dashboard-widget-receipts.js";
+import { fingerprintWidgetIntent } from "../src/coordination/widget-identity.js";
+import { createMutationHandler } from "../src/protected-mutation-service/service.js";
+import { createCompositeVisualHandler, compositeRequestFingerprint } from "../src/protected-mutation-service/composite-visual.js";
+import { createGatewayFrameHandler, createUnifiedGatewayFrameHandler } from "../src/protected-mutation-service/gateway-wire.js";
+import { createProtectedMutationClient } from "../src/coordination/protected-mutation-client.js";
+import { executeComposite, compositeDigest } from "../src/protected-mutation-service/composite-executor.js";
+const uid=()=>randomUUID().replace(/-/g,"");
+const workspaceId=uid(),principalId=uid(),dashboard=uid(),source=uid(),page=uid(),providerId=uid(),scope={workspaceId,principalId};
+const intent={view_id:dashboard,data_source_id:source,name:"Unified widget",type:"table" as const};
+const otherIntent={...intent,name:"Second widget"};
+const fp=fingerprintWidgetIntent(intent),fp2=fingerprintWidgetIntent(otherIntent);
+const peer={transport:"windows_named_pipe" as const,remote:false,sid:"S-1-5-80-100-200-300-400-500"};
+const identity={object:"user",type:"bot",id:principalId,bot:{workspace_id:workspaceId}};
+const visual={component_type:"kpi_card",props:{component_id:"one",title:"Metrics",cards:[{label:"Verified",value:14,status:"ok"}]},attach_to_page_id:page};
+const visualFp=compositeRequestFingerprint("render_visual_component",visual);
+const salt="fixture-salt-012345678901234567890123456789";
+const legacyKey=createHmac("sha256",salt).update("historical-key").digest("hex");
+function setup(state="completed",phaseStatus="response_verified",claim=false){
+  const dir=realpathSync.native(mkdtempSync(path.join(tmpdir(),"unified-admission-"))),handles:Array<{close():void}>=[];
+  const options=(name:string,mode:LedgerOptions["mode"]="open"):LedgerOptions=>({databasePath:path.join(dir,name),mode,verifyLocalPath:f=>path.dirname(f)===dir,verifyScope:s=>s.workspaceId===workspaceId&&s.principalId===principalId});
+  const legacyPath=path.join(dir,"legacy.json");
+  const legacy={version:1,hash_salt:salt,entries:{[legacyKey]:{key_hash:legacyKey,operation:"ensure_dashboard_widget",state,downstream_write_attempted:true,downstream_write_count:1,operation_result_ok:true,updated_at:"2026-12-10T00:00:00Z",attempts:[{receipt_id:uid()}],submitted_attempt_count:1,effect_identifiers:[uid()],phase_progress:{1:{status:phaseStatus}}}},target_claims:claim?{"claim":legacyKey}:{}};
+  const raw=Buffer.from(JSON.stringify(legacy,null,2)+"\n");writeFileSync(legacyPath,raw);
+  const proof:FrozenLegacyFence={databasePath:legacyPath,sha256:createHash("sha256").update(raw).digest("hex"),count:1,verifyLocalPath:options("legacy.json").verifyLocalPath,verifyComplete:()=>true};
+  const openChildren=(mode:LedgerOptions["mode"])=>{const w=DashboardWidgetReceipts.open(options("widget.sqlite",mode)),k=CallerKeyBindings.open(options("key.sqlite",mode)),c=CompositeMutationReceipts.open(options("composite.sqlite",mode));if(w.kind!=="opened"||k.kind!=="opened"||c.kind!=="opened")throw Error("child open");handles.push(w.ledger,k.store,c.store);return {widgets:w.ledger,keys:k.store,composites:c.store,legacy:proof};};
+  const stores=openChildren("initialize");
+  const openGate=(mode:LedgerOptions["mode"],children=stores)=>{const r=UnifiedMutationAdmission.open(options("gate.sqlite",mode),children);if(r.kind!=="opened")throw Error("gate open");handles.push(r.admission);return r.admission;};
+  const gate=openGate("initialize");
+  const widgetHandler=(admission:UnifiedMutationAdmission|undefined,create=vi.fn(async()=>providerId),verify=vi.fn(async()=>true))=>createMutationHandler({policy:{gatewaySid:peer.sid,workspaceId,principalId,dashboardId:dashboard,dataSourceId:source,approvedIntentFingerprints:[fp.fingerprint.sha256,fp2.fingerprint.sha256]},provider:{identity:async()=>identity,createWidget:create,verifyWidget:verify},ledger:stores.widgets,callerKeys:stores.keys,unifiedAdmission:admission,timeoutMs:1000});
+  const compositeHandler=(admission:UnifiedMutationAdmission|undefined)=>createCompositeVisualHandler({policy:{gatewaySid:peer.sid,workspaceId,principalId,pageId:page,allowTrustedHtml:true,approvedRequestFingerprints:[visualFp],approvedPrimitives:["upload_file","append_blocks","update_block"]},store:stores.composites,credential:"fixture-not-live",unifiedAdmission:admission,timeoutMs:1000});
+  const rows=()=>{const d=new DatabaseSync(options("gate.sqlite").databasePath,{readOnly:true});try{return d.prepare("SELECT state,operation,effect_id FROM unified_jobs ORDER BY rowid").all();}finally{d.close();}};
+  return {dir,options,stores,gate,proof,openChildren,openGate,widgetHandler,compositeHandler,rows,dispose(){vi.unstubAllGlobals();for(const h of handles.reverse())h.close();rmSync(dir,{recursive:true,force:true});}};
+}
+const response=(x:unknown)=>new Response(JSON.stringify(x),{status:200,headers:{"content-type":"application/json"}});
+function fakeComposite(uncertain=false){const writes:string[]=[],uploads=new Map<string,any>(),blocks=new Map<string,any>();vi.stubGlobal("fetch",vi.fn(async(input:string|URL,init?:RequestInit)=>{const route=new URL(input).pathname,method=init?.method;
+  if(route==="/v1/users/me")return response(identity);if(route==="/v1/pages/"+page)return response({id:page});if(method==="GET"&&route===`/v1/blocks/${page}/children`)return response({results:[...blocks.values()],has_more:false});
+  if(method==="POST"&&route==="/v1/file_uploads"){writes.push("create");const b=JSON.parse(String(init?.body)),id=uid(),u={id,status:"pending",filename:b.filename,content_type:b.content_type};uploads.set(id,u);return response(u);}
+  const u=/^\/v1\/file_uploads\/([^/]+)(\/send)?$/.exec(route);if(u){const a=uploads.get(u[1]);if(u[2]){writes.push("send");a.status="uploaded";}return response(a);}
+  if(method==="PATCH"&&route===`/v1/blocks/${page}/children`){writes.push("append");const id=uid(),block={id,type:"embed",parent:{page_id:page},embed:JSON.parse(String(init?.body)).children[0].embed};blocks.set(id,uncertain?{...block,embed:{...block.embed,file_upload:undefined,type:"file",file:{url:"https://example.invalid/signed"}}}:block);return response({results:[block]});}
+  if(method==="GET"&&route.startsWith("/v1/blocks/"))return response(blocks.get(route.split("/").at(-1)!));throw Error("unexpected fixture route");}));return writes;}
+const makeClient=(f:ReturnType<typeof setup>,create?:()=>Promise<unknown>,verify?:()=>Promise<boolean>)=>{const frame=createUnifiedGatewayFrameHandler(f.widgetHandler(f.gate,create as any,verify as any),f.compositeHandler(f.gate));return createProtectedMutationClient(r=>frame(peer,Buffer.from(JSON.stringify(r))),10000);};
+
+describe("unified worker admission",()=>{
+  it("serializes independent connections and retains the crash fence across reopen",()=>{const f=setup();try{const lease=f.gate.admit(scope,"one","create_view",fp.fingerprint.sha256)!;expect(lease).toBeDefined();const other=f.openGate("open",f.openChildren("open"));expect(other.admit(scope,"two","render_visual_component",visualFp)).toBeUndefined();f.gate.close();expect(other.admit(scope,"three","ensure_dashboard_widget",fp2.fingerprint.sha256)).toBeUndefined();expect(f.rows()).toEqual([{state:"ACTIVE",operation:"create_view",effect_id:null}]);}finally{f.dispose();}});
+  it("refuses historical HMAC keys across operations, and blocks unresolved legacy entries and phases",()=>{const f=setup();try{expect(f.gate.admit(scope,"historical-key","render_visual_component",visualFp)).toBeUndefined();expect(f.rows()).toEqual([]);}finally{f.dispose();}for(const args of [["indeterminate","response_verified",false],["completed","started",false],["completed","response_verified",true]] as const){const g=setup(...args);try{expect(g.gate.admit(scope,"fresh","create_view",fp.fingerprint.sha256)).toBeUndefined();expect(g.rows()).toEqual([]);}finally{g.dispose();}}});
+  it("blocks preexisting caller-key and composite-key reuse even without a unified row",async()=>{const f=setup();try{expect(f.stores.keys.bind(scope,"old-widget","create_view",fp.fingerprint.sha256)).toBe("bound");expect(f.gate.admit(scope,"old-widget","render_visual_component",visualFp)).toBeUndefined();expect(await executeComposite({store:f.stores.composites,scope,key:"old-composite",operation:"render_visual_component",fingerprint:visualFp,phases:[{kind:"upload_create",descriptor:compositeDigest("old"),send:async()=>uid(),verify:async()=>true}],timeoutMs:1000})).toMatchObject({kind:"verified"});expect(f.gate.admit(scope,"old-composite","create_view",fp.fingerprint.sha256)).toBeUndefined();}finally{f.dispose();}});
+  it("blocks existing unresolved widget and composite receipts in either direction",()=>{const f=setup();try{expect(f.stores.widgets.admit(scope,fp.key,fp.fingerprint,uid())).toMatchObject({kind:"prepared"});expect(f.gate.admit(scope,"composite","render_visual_component",visualFp)).toBeUndefined();}finally{f.dispose();}const g=setup();try{expect(g.stores.composites.admit(scope,"old","render_visual_component",visualFp,[{kind:"upload_create",descriptor:compositeDigest("old")}])).toBeDefined();expect(g.gate.admit(scope,"widget","create_view",fp.fingerprint.sha256)).toBeUndefined();}finally{g.dispose();}});
+  it("holds a verified widget key across operation types, then admits a distinct composite and verifies both child effects",async()=>{const f=setup(),writes=fakeComposite(),create=vi.fn(async()=>providerId);try{const client=makeClient(f,create);expect(await client("create_view",intent,"one")).toMatchObject({ok:true});expect(await client("render_visual_component",visual,"one")).toMatchObject({ok:false,error:{send_state:"not_sent"}});expect(writes).toEqual([]);expect(await client("render_visual_component",visual,"two")).toMatchObject({ok:true});expect(writes).toEqual(["create","send","append"]);expect(await client("create_view",otherIntent,"two")).toMatchObject({ok:false,error:{send_state:"not_sent"}});expect(create).toHaveBeenCalledTimes(1);expect(f.rows().map(r=>r.state)).toEqual(["VERIFIED","VERIFIED"]);}finally{f.dispose();}});
+  it("fences composite sends while a widget is active and after its unknown outcome",async()=>{const f=setup(),writes=fakeComposite();try{let entered!:()=>void,finish!:(x:unknown)=>void;const started=new Promise<void>(r=>entered=r);const client=makeClient(f,()=>new Promise(r=>{finish=r;entered();}));const first=client("create_view",intent,"one");await started;expect(await client("render_visual_component",visual,"two")).toMatchObject({ok:false});finish(undefined);expect(await first).toMatchObject({ok:false});expect(await client("render_visual_component",visual,"three")).toMatchObject({ok:false});expect(writes).toEqual([]);expect(f.rows()[0]).toMatchObject({state:"ACTIVE"});}finally{f.dispose();}});
+  it("refuses a changed historical snapshot and forged settlement without native child evidence",()=>{const f=setup();try{const lease=f.gate.admit(scope,"one","create_view",fp.fingerprint.sha256)!;expect(f.gate.settleWidget(lease,fp.key,fp.fingerprint,providerId)).toBe(false);expect(f.gate.active(lease)).toBe(true);writeFileSync(f.proof.databasePath,Buffer.concat([readFileSync(f.proof.databasePath),Buffer.from(" ")]));expect(f.gate.active(lease)).toBe(false);expect(f.rows()[0]).toMatchObject({state:"ACTIVE"});}finally{f.dispose();}});
+  it("refuses missing/mixed production binding and replacement child database",()=>{const f=setup();try{expect(()=>createUnifiedGatewayFrameHandler(f.widgetHandler(undefined),f.compositeHandler(undefined))).toThrow();expect(()=>createGatewayFrameHandler(f.widgetHandler(f.gate),f.compositeHandler(undefined))).toThrow();const replacement=CallerKeyBindings.open(f.options("replacement.sqlite","initialize"));if(replacement.kind!=="opened")throw Error("replacement open");try{expect(UnifiedMutationAdmission.open(f.options("gate.sqlite"),{...f.stores,keys:replacement.store})).toMatchObject({kind:"refused"});}finally{replacement.store.close();}}finally{f.dispose();}});
+});
+it("actual child exit preserves unified admission without any subordinate send",()=>{
+  const f=setup();try{
+    const moduleUrl=pathToFileURL(path.resolve("src/coordination/dashboard-widget-receipts.ts")).href;
+    const code=`import {DashboardWidgetReceipts,CallerKeyBindings,CompositeMutationReceipts,UnifiedMutationAdmission} from ${JSON.stringify(moduleUrl)};
+    const scope=${JSON.stringify(scope)},dir=${JSON.stringify(f.dir)},proof=${JSON.stringify({databasePath:f.proof.databasePath,sha256:f.proof.sha256,count:f.proof.count})};
+    const opts=name=>({databasePath:dir+${JSON.stringify(path.sep)}+name,verifyLocalPath:p=>p.startsWith(dir+${JSON.stringify(path.sep)}),verifyScope:s=>s.workspaceId===scope.workspaceId&&s.principalId===scope.principalId});
+    const w=DashboardWidgetReceipts.open(opts("widget.sqlite")),k=CallerKeyBindings.open(opts("key.sqlite")),c=CompositeMutationReceipts.open(opts("composite.sqlite"));if(w.kind!=="opened"||k.kind!=="opened"||c.kind!=="opened")process.exit(11);
+    const gate=UnifiedMutationAdmission.open(opts("gate.sqlite"),{widgets:w.ledger,keys:k.store,composites:c.store,legacy:{...proof,verifyLocalPath:opts("legacy.json").verifyLocalPath,verifyComplete:()=>true}});if(gate.kind!=="opened")process.exit(12);if(!gate.admission.admit(scope,"child-key","create_view","${fp.fingerprint.sha256}"))process.exit(13);process.exit(23);`;
+    const child=spawnSync(process.execPath,["--input-type=module","-e",code],{encoding:"utf8",timeout:10000});expect(child.status,child.stderr).toBe(23);
+    expect(f.gate.admit(scope,"other","render_visual_component",visualFp)).toBeUndefined();expect(f.rows()).toEqual([{state:"ACTIVE",operation:"create_view",effect_id:null}]);
+    expect(f.stores.widgets.inspect(scope,fp.key)).toMatchObject({kind:"not_found"});
+  }finally{f.dispose();}
+});
+it("a composite with acknowledged but unverifiable embed fences every subsequent widget send",async()=>{
+  const f=setup(),writes=fakeComposite(true),create=vi.fn(async()=>providerId);try{const client=makeClient(f,create);
+    expect(await client("render_visual_component",visual,"composite")).toMatchObject({ok:false,error:{send_state:"sent_outcome_unknown"}});
+    expect(await client("create_view",intent,"fresh-widget")).toMatchObject({ok:false,error:{send_state:"not_sent"}});
+    expect(writes).toEqual(["create","send","append"]);expect(create).not.toHaveBeenCalled();expect(f.rows()).toEqual([{state:"ACTIVE",operation:"render_visual_component",effect_id:null}]);
+  }finally{f.dispose();}
+});
