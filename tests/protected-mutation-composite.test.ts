@@ -21,6 +21,12 @@ const manifest={manifest:{dashboard_id:"example",title:"Example",target_page_id:
 const bannerManifest={manifest:{dashboard_id:"example",title:"Example",target_page_id:page,
   banner_callout:{text:"HOLD: verify case context",color:"orange_background"},visuals:[],native_views:[]}};
 const mixedBannerManifest={manifest:{...manifest.manifest,banner_callout:bannerManifest.manifest.banner_callout}};
+const uncoloredBannerManifest={manifest:{...bannerManifest.manifest,banner_callout:{text:bannerManifest.manifest.banner_callout.text}}};
+const permittedBannerColors=["default","gray","brown","orange","yellow","green","blue","purple","pink","red",
+  "gray_background","brown_background","orange_background","yellow_background","green_background",
+  "blue_background","purple_background","pink_background","red_background"];
+const coloredBanner=(color:string)=>({manifest:{...bannerManifest.manifest,banner_callout:{...bannerManifest.manifest.banner_callout,color}}});
+const malformedBanner=(value:string)=>({manifest:{...bannerManifest.manifest,banner_callout:{text:value}}});
 const respond=(v:unknown)=>new Response(JSON.stringify(v),{status:200,headers:{"content-type":"application/json"}});
 function storage(){
   const dir=realpathSync.native(mkdtempSync(path.join(tmpdir(),"composite-worker-"))),file=path.join(dir,"composite.sqlite");
@@ -30,13 +36,14 @@ function storage(){
   return {options,open,rows:()=>{const db=new DatabaseSync(file,{readOnly:true});try{return db.prepare("SELECT state,phase_index,phase_count,effects,plan,plan_digest FROM composite_jobs").all();}finally{db.close();}},dispose(){for(const s of stores.reverse())s.close();rmSync(dir,{recursive:true,force:true});}};
 }
 afterEach(()=>vi.unstubAllGlobals());
-function fakeVisual(opts:{signed?:boolean;failSend?:boolean;existing?:boolean;incomplete?:boolean;secondFail?:boolean;denyPrimitive?:boolean;bannerUnknown?:boolean;bannerDrift?:boolean}={}){
+function fakeVisual(opts:{signed?:boolean;failSend?:boolean;existing?:boolean;incomplete?:boolean;secondFail?:boolean;denyPrimitive?:boolean;bannerUnknown?:boolean;bannerDrift?:boolean;bannerColorDrift?:unknown}={}){
   const s=storage(),store=s.open("initialize"),uploads=new Map<string,{id:string;status:string;filename:string;content_type:string}>(),blocks=new Map<string,any>(),writes:string[]=[];
   const knownBlock=uid();
   if(opts.existing)blocks.set(knownBlock,{id:knownBlock,type:"embed",parent:{type:"page_id",page_id:page},embed:{caption:[{plain_text:"[nn:id=one;v=0.9;sha=000000000000;gen=2026-01-01]"}],type:"file_upload",file_upload:{id:uid()}}});
   vi.stubGlobal("fetch",vi.fn(async(input:URL|string,init?:RequestInit)=>{
     const route=new URL(input).pathname,method=init?.method;
     expect(init?.redirect).toBe("error");
+    expect(new Headers(init?.headers).get("Notion-Version")).toBe("2026-03-11");
     if(route==="/v1/users/me")return respond({object:"user",type:"bot",id:principalId,bot:{workspace_id:workspaceId}});
     if(route==="/v1/pages/"+page)return respond({id:page,archived:false,in_trash:false});
     if(method==="GET"&&route===`/v1/blocks/${page}/children`)return respond({results:[...blocks.values()],has_more:!!opts.incomplete,next_cursor:null});
@@ -49,10 +56,12 @@ function fakeVisual(opts:{signed?:boolean;failSend?:boolean;existing?:boolean;in
       const append=route.endsWith("/children"),body=JSON.parse(String(init?.body)),id=append?uid():route.split("/").at(-1)!;
       writes.push(append?"append":"update");
       const kind=append?body.children[0].type:"embed";
+      const nativeColor=Object.prototype.hasOwnProperty.call(opts,"bannerColorDrift")?opts.bannerColorDrift:
+        body.children?.[0]?.callout?.color??"default";
       const block=kind==="callout"?
-        {id,type:"callout",parent:{type:"page_id",page_id:page},callout:body.children[0].callout}:
+        {id,type:"callout",parent:{type:"page_id",page_id:page},callout:{...body.children[0].callout,color:nativeColor}}:
         {id,type:"embed",parent:{type:"page_id",page_id:page},embed:append?body.children[0].embed:body.embed};
-            blocks.set(id,opts.bannerDrift&&kind==="callout"?{...block,callout:{...block.callout,rich_text:[{plain_text:"unexpected banner text"}]}}:
+      blocks.set(id,opts.bannerDrift&&kind==="callout"?{...block,callout:{...block.callout,rich_text:[{plain_text:"unexpected banner text"}]}}:
         opts.signed&&kind==="embed"?{...block,embed:{...block.embed,type:"file",file_upload:undefined,file:{url:"https://example.invalid/signed"}}}:block);
       if(opts.bannerUnknown&&kind==="callout")throw Error("timeout after native banner append");
       return respond(append?{results:[block]}:block);
@@ -60,7 +69,10 @@ function fakeVisual(opts:{signed?:boolean;failSend?:boolean;existing?:boolean;in
     if(method==="GET"&&route.startsWith("/v1/blocks/"))return respond(blocks.get(route.split("/").at(-1)!));
     throw Error(`unexpected fake route ${method} ${route}`);
   }));
-  const approved=[compositeRequestFingerprint("render_visual_component",standalone),compositeRequestFingerprint("apply_dashboard_manifest",manifest),compositeRequestFingerprint("reconcile_dashboard",manifest),compositeRequestFingerprint("apply_dashboard_manifest",bannerManifest),compositeRequestFingerprint("apply_dashboard_manifest",mixedBannerManifest)];
+  const approved=[compositeRequestFingerprint("render_visual_component",standalone),compositeRequestFingerprint("apply_dashboard_manifest",manifest),compositeRequestFingerprint("reconcile_dashboard",manifest),compositeRequestFingerprint("apply_dashboard_manifest",bannerManifest),compositeRequestFingerprint("apply_dashboard_manifest",mixedBannerManifest),
+    compositeRequestFingerprint("apply_dashboard_manifest",uncoloredBannerManifest),
+    ...permittedBannerColors.map(c=>compositeRequestFingerprint("apply_dashboard_manifest",coloredBanner(c))),
+    ...["bad\nline","bad\rline","bad\r\nline","bad\tline"].map(c=>compositeRequestFingerprint("apply_dashboard_manifest",malformedBanner(c)))];
   const composite=createCompositeVisualHandler({policy:{gatewaySid:peer.sid,workspaceId,principalId,pageId:page,allowTrustedHtml:true,approvedRequestFingerprints:approved,approvedPrimitives:opts.denyPrimitive?["upload_file"]:["upload_file","append_blocks","update_block"],approvedExistingEmbeds:opts.existing?{one:knownBlock}:{}},store,credential:"fixture-not-live",timeoutMs:2000});
   const fallback=vi.fn(async()=>{throw Error("widget fallback forbidden");}) as unknown as ReturnType<typeof createMutationHandler>;
   const frame=createGatewayFrameHandler(fallback,composite);
@@ -86,10 +98,46 @@ describe("durable composite worker",()=>{
   });
   it("runs registered renderer, single-part upload and exact native append through the gateway",async()=>{const f=fakeVisual();try{expect(await f.client("render_visual_component",standalone,"key")).toMatchObject({ok:true,data:{component_type:"kpi_card",upload:{block_type:"embed"}}});expect(f.writes).toEqual(["create","send","append"]);expect(f.rows()[0]).toMatchObject({state:"VERIFIED",phase_index:3});expect(await f.client("render_visual_component",standalone,"key")).toMatchObject({ok:false});expect(f.writes).toHaveLength(3);expect(f.fallback).not.toHaveBeenCalled();}finally{f.dispose();}});
   it("refuses signed-URL-only readback with durable upload and block IDs; never repeats",async()=>{const f=fakeVisual({signed:true});try{expect(await f.client("render_visual_component",standalone,"key")).toMatchObject({ok:false,error:{send_state:"sent_outcome_unknown"}});expect(f.rows()[0]).toMatchObject({state:"PROVIDER_ACK",phase_index:2});expect(JSON.parse(String(f.rows()[0].effects))).toHaveLength(3);expect(await f.client("render_visual_component",standalone,"other")).toMatchObject({ok:false});expect(f.writes).toEqual(["create","send","append"]);}finally{f.dispose();}});
+  it("treats an omitted banner color as native default and verifies it exactly",async()=>{
+    const f=fakeVisual();try{
+      expect(await f.client("apply_dashboard_manifest",uncoloredBannerManifest,"default-implicit")).toMatchObject({
+        ok:true,data:{completed_count:1,actions:[{type:"banner_callout",step:"callout",action:"created"}]}});
+      expect(f.writes).toEqual(["append"]);
+      expect([...f.blocks.values()][0].callout.color).toBe("default");
+      expect(f.rows()[0]).toMatchObject({state:"VERIFIED",phase_index:1});
+    }finally{f.dispose();}
+  });
+  it.each(permittedBannerColors)("verifies exact native banner color %s",async color=>{
+    const f=fakeVisual();try{
+      expect(await f.client("apply_dashboard_manifest",coloredBanner(color),"color-"+color)).toMatchObject({ok:true});
+      expect([...f.blocks.values()][0].callout.color).toBe(color);
+      expect(f.writes).toEqual(["append"]);
+    }finally{f.dispose();}
+  });
+  it.each(permittedBannerColors)("refuses a drifted native banner color when %s was requested",async color=>{
+    const f=fakeVisual({bannerColorDrift:color==="red"?"blue":"red"});try{
+      expect(await f.client("apply_dashboard_manifest",coloredBanner(color),"drift-"+color)).toMatchObject({ok:false,error:{send_state:"sent_outcome_unknown"}});
+      expect(f.rows()[0]).toMatchObject({state:"PROVIDER_ACK",phase_index:0});
+      expect(f.writes).toEqual(["append"]);
+    }finally{f.dispose();}
+  });
+  it.each(["red",null])("holds omitted color when native readback returns %s",async drift=>{
+    const f=fakeVisual({bannerColorDrift:drift});try{
+      expect(await f.client("apply_dashboard_manifest",uncoloredBannerManifest,"missing-color-"+String(drift))).toMatchObject({ok:false,error:{send_state:"sent_outcome_unknown"}});
+      expect(f.writes).toEqual(["append"]);
+      expect(f.rows()[0]).toMatchObject({state:"PROVIDER_ACK",phase_index:0});
+    }finally{f.dispose();}
+  });
+  it.each(["bad\nline","bad\rline","bad\r\nline","bad\tline"])("rejects control characters in the banner text before mutation: %j",async content=>{
+    const f=fakeVisual();try{
+      expect(await f.client("apply_dashboard_manifest",malformedBanner(content),"invalid-banner")).toMatchObject({ok:false,error:{send_state:"not_sent"}});
+      expect(f.rows()).toEqual([]);expect(f.writes).toEqual([]);
+    }finally{f.dispose();}
+  });
   it("publishes a banner-only Dashboard manifest through one durable native callout phase",async()=>{
     const f=fakeVisual();try{
       const result=await f.client("apply_dashboard_manifest",bannerManifest,"banner-key");
-      expect(result).toMatchObject({ok:true,data:{completed_count:1,actions:[{step:"callout",id:"banner",action:"created"}]}});
+      expect(result).toMatchObject({ok:true,data:{completed_count:1,actions:[{type:"banner_callout",step:"callout",id:"banner",action:"created"}]}});
       expect(f.writes).toEqual(["append"]);
       expect(f.rows()[0]).toMatchObject({state:"VERIFIED",phase_index:1,phase_count:1});
       const [created]=[...f.blocks.values()];expect(created.type).toBe("callout");
@@ -100,7 +148,7 @@ describe("durable composite worker",()=>{
   });
   it("orders an approved banner before native visual uploads without repeating it",async()=>{
     const f=fakeVisual();try{
-      expect(await f.client("apply_dashboard_manifest",mixedBannerManifest,"banner-with-visuals")).toMatchObject({ok:true,data:{completed_count:3,actions:[{step:"callout",action:"created"},{action:"created"},{action:"created"}]}});
+      expect(await f.client("apply_dashboard_manifest",mixedBannerManifest,"banner-with-visuals")).toMatchObject({ok:true,data:{completed_count:3,actions:[{type:"banner_callout",step:"callout",action:"created"},{type:"html_visual",action:"created"},{type:"html_visual",action:"created"}]}});
       expect(f.writes).toEqual(["append","create","send","append","create","send","append"]);
       expect(f.rows()[0]).toMatchObject({state:"VERIFIED",phase_count:7,phase_index:7});
       expect([...f.blocks.values()].filter(x=>x.type==="callout")).toHaveLength(1);

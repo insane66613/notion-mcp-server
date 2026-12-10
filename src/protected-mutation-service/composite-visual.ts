@@ -72,7 +72,7 @@ export function createCompositeVisualHandler(deps:{policy:CompositeVisualPolicy;
   const store=deps.store, unifiedAdmission=deps.unifiedAdmission;
   if(unifiedAdmission!==undefined&&(!(unifiedAdmission instanceof UnifiedMutationAdmission)||!unifiedAdmission.matchesCompositeStore(store)))throw Error("unified composite binding mismatch");
   if(unifiedAdmission)store.bindUnifiedAdmission(unifiedAdmission);
-  const client=new Client({auth:deps.credential,retry:false,timeoutMs,logger:()=>{},fetch:async(url,init)=>{
+  const client=new Client({auth:deps.credential,notionVersion:"2026-03-11",retry:false,timeoutMs,logger:()=>{},fetch:async(url,init)=>{
     const target=new URL(url),method=init?.method?.toUpperCase(),route=target.pathname;
     const id="[a-f0-9-]{32,36}";
     const allowed=method==="GET"&&(route==="/v1/users/me"||new RegExp(`^/v1/(file_uploads|blocks|pages)/${id}$`,`i`).test(route)||new RegExp(`^/v1/blocks/${id}/children$`,`i`).test(route))||
@@ -112,6 +112,7 @@ export function createCompositeVisualHandler(deps:{policy:CompositeVisualPolicy;
         const tag=`[nn:dashboard=${request.dashboardId};banner]`;
         const content=`${request.banner.text}\n${tag}`;
         const normalizedColor=request.banner.color;
+        const expectedColor=normalizedColor??"default";
         const calloutText=(b:R|undefined)=>{
           const rich=obj(b?.callout)?.rich_text;
           if(!Array.isArray(rich))return;
@@ -120,7 +121,7 @@ export function createCompositeVisualHandler(deps:{policy:CompositeVisualPolicy;
         const tagged=(b:R)=>b.type==="callout"&&calloutText(b)?.includes(tag)===true;
         if(members.some(tagged)||content.length>1800)return refuse();
         bannerIndex=phases.length;
-        const descriptor=compositeDigest({page,tag,content,color:normalizedColor??null});
+        const descriptor=compositeDigest({page,tag,content,color:expectedColor});
         phases.push({kind:"callout_append",descriptor,
           beforeSend:async()=>!(await scan()).some(tagged),
           send:async()=>{
@@ -134,7 +135,7 @@ export function createCompositeVisualHandler(deps:{policy:CompositeVisualPolicy;
             const block=obj(await client.blocks.retrieve({block_id:id}));
             return same(block?.id,id)&&block?.type==="callout"&&parentMatches(block)&&
               calloutText(block)===content&&
-              (normalizedColor===undefined||obj(block.callout)?.color===normalizedColor);
+              obj(block.callout)?.color===expectedColor;
           }});
       }
       for(const v of request.visuals){
@@ -172,8 +173,8 @@ export function createCompositeVisualHandler(deps:{policy:CompositeVisualPolicy;
     const result=await executeComposite({store,scope,key,operation,fingerprint:fp,phases,timeoutMs,...(unifiedAdmission&&unifiedLease?{active:()=>unifiedAdmission.active(unifiedLease),parent:unifiedLease}:{})});
     if(result.kind!=="verified")return {...envelope,state:"hold",...(result.receiptId?{receipt_id:result.receiptId}:{})};
     if(unifiedAdmission&&(!unifiedLease||!unifiedAdmission.settleComposite(unifiedLease,result.receiptId)))return {...envelope,state:"hold",receipt_id:result.receiptId};
-    const completed=outputs.map(o=>({component_id:o.id,action:o.action,file_upload_id:result.effects[o.index].id,block_id:result.effects[o.index+2].id,metadata:o.metadata,byte_size:o.byte_size}));
-    const bannerDone=bannerIndex===undefined?[]:[{step:"callout",id:"banner",action:"created",block_id:result.effects[bannerIndex].id}];
+    const completed=outputs.map(o=>({type:"html_visual" as const,component_id:o.id,action:o.action,file_upload_id:result.effects[o.index].id,block_id:result.effects[o.index+2].id,metadata:o.metadata,byte_size:o.byte_size}));
+    const bannerDone=bannerIndex===undefined?[]:[{type:"banner_callout" as const,step:"callout",id:"banner",action:"created",block_id:result.effects[bannerIndex].id}];
     const allCompleted=[...bannerDone,...completed];
     return {...envelope,state:"settled",receipt_id:result.receiptId,result:{ok:true,data:operation==="render_visual_component"?{component_type:request.visuals[0].component_type,metadata:completed[0].metadata,byte_size:completed[0].byte_size,upload:{file_upload_id:completed[0].file_upload_id,block_id:completed[0].block_id,block_type:"embed"}}:{dashboard_id:request.dashboardId,non_atomic:true,reconciliation_required:false,completed_count:allCompleted.length,completed:allCompleted,actions:allCompleted,failed:[],failed_count:0}}};
   };

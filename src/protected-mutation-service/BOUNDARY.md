@@ -402,3 +402,14 @@ order, duplicate marker, ambiguous append and readback drift. No direct
 Gateway mutation path or implicit recovery was introduced. The affected
 production service, legacy native-view/tab support and full release gates
 remain separate.
+Banner compatibility contract: The worker sends `Notion-Version: 2026-03-11`
+through the installed @notionhq/client 5.32.0 transport. When the manifest
+omits callout color, the expected native readback is explicitly `default`,
+not any arbitrary returned color. Every explicit supported foreground and
+background color must match the saved native color exactly. A missing,
+non-string or drifted native color leaves the effect unresolved. Banner text
+containing CR/LF/tab/control characters is rejected rather than normalized.
+For consumers, completed actions use a discriminated `type` union:
+`banner_callout` has `step,id,action,block_id`; `html_visual` has
+`component_id,action,file_upload_id,block_id,metadata,byte_size`. Explicit
+Notion-Version 2026-03-11 and all allowed color variants are fixture-tested.
