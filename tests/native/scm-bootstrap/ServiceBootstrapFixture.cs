@@ -25,7 +25,72 @@ internal static class ServiceBootstrapFixture
         if (ready) throw new InvalidOperationException("unprovisioned bootstrap announced ready");
         if (ServiceProgram.Main(Array.Empty<string>()) != 1)
             throw new InvalidOperationException("non-SCM process must be refused");
-        Console.WriteLine("NATIVE_SCM_BOOTSTRAP_FIXTURE_PASS=4");
+        var folder = Path.Combine(Path.GetTempPath(), "pr39-native-pin-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            var source = Path.Combine(folder, "pinned-worker.mjs");
+            var moved = source + ".moved";
+            File.WriteAllText(source, "pinned original bytes");
+            var expected = Convert.ToHexString(
+                System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(source))).ToLowerInvariant();
+            using (var pins = new NativePinnedPaths())
+            {
+                pins.PinFile(source, expected);
+                var moveRefused = false;
+                try { File.Move(source, moved); }
+                catch (IOException) { moveRefused = true; }
+                catch (UnauthorizedAccessException) { moveRefused = true; }
+                if (!moveRefused) throw new InvalidOperationException("pinned worker could be renamed");
+
+                var writeRefused = false;
+                try { File.WriteAllText(source, "replacement bytes"); }
+                catch (IOException) { writeRefused = true; }
+                catch (UnauthorizedAccessException) { writeRefused = true; }
+                if (!writeRefused) throw new InvalidOperationException("pinned worker could be overwritten");
+            }
+            File.Move(source, moved);
+            if (!File.Exists(moved)) throw new InvalidOperationException("released file could not move");
+            using (var invalid = new NativePinnedPaths())
+            {
+                var rejected = false;
+                try { invalid.PinFile(moved, new string('0', 64)); }
+                catch (UnauthorizedAccessException) { rejected = true; }
+                if (!rejected) throw new InvalidOperationException("wrong release hash accepted");
+            }
+        }
+        finally { Directory.Delete(folder, true); }
+        var nodeExe = Environment.GetEnvironmentVariable("SC_NATIVE_FIXTURE_NODE")
+            ?? throw new InvalidOperationException("QA Node executable unavailable");
+        var scriptPath = Path.Combine(Directory.GetCurrentDirectory(),
+            "tests", "native", "scm-bootstrap", "exit-after-reply.mjs");
+        using (var trustedHandles = new NativePinnedPaths())
+        {
+            var nodeHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+                File.ReadAllBytes(nodeExe))).ToLowerInvariant();
+            var scriptHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+                File.ReadAllBytes(scriptPath))).ToLowerInvariant();
+            trustedHandles.PinFile(nodeExe, nodeHash);
+            trustedHandles.PinFile(scriptPath, scriptHash);
+            trustedHandles.PinDirectory(Directory.GetCurrentDirectory());
+            using (var dead = new StdioWorkerChannel(nodeExe, scriptPath, Directory.GetCurrentDirectory()))
+            {
+            var reply = dead.InvokeAsync("S-1-5-80-100-200-300-400-500",
+                System.Text.Encoding.UTF8.GetBytes("{}"), CancellationToken.None)
+                .GetAwaiter().GetResult();
+            if (reply.Length < 3) throw new InvalidOperationException("fake framed reply absent");
+            if (!SpinWait.SpinUntil(() => !dead.CanSend, TimeSpan.FromSeconds(3)))
+                throw new InvalidOperationException("exited worker incorrectly has send authority");
+            var announced = false;
+            var refusedDeadWorker = false;
+            try { ProtectedServiceBootstrap.ConfirmReady(() => dead.CanSend,
+                () => announced = true, CancellationToken.None); }
+            catch (InvalidOperationException) { refusedDeadWorker = true; }
+            if (!refusedDeadWorker || announced)
+                throw new InvalidOperationException("dead worker incorrectly caused SCM readiness");
+            }
+        }
+        Console.WriteLine("NATIVE_SCM_BOOTSTRAP_FIXTURE_PASS=9");
         return 0;
     }
 }

@@ -21,17 +21,19 @@ $helper = Join-Path $workspace 'NativeTestGlobalUsings.cs'
 $base = @(
     'native/protected-mutation-pipe/AuthenticatedPipeHost.cs',
     'native/protected-mutation-pipe/ScmServiceDispatcher.cs',
-    'native/protected-mutation-pipe/SuspendedJobWorker.cs'
+    'native/protected-mutation-pipe/SuspendedJobWorker.cs',
+    'native/protected-mutation-pipe/NativePinnedPaths.cs'
 )
 $cases = @(
     @{ Name = 'NativePipeFixture'; Sources = @('native/protected-mutation-pipe/StdioWorkerChannel.cs', 'tests/native/protected-mutation-pipe/Program.cs'); Marker = 'NATIVE_FIXTURE_PASS=12' },
     @{ Name = 'SuspendedFixture'; Sources = @('tests/native/suspended-custody/SuspendedFixture.cs'); Marker = 'SUSPENDED_FIXTURE_PASS=12' },
-    @{ Name = 'ScmBootstrapFixture'; Sources = @('native/protected-mutation-pipe/ServiceProgram.cs', 'native/protected-mutation-pipe/StdioWorkerChannel.cs', 'tests/native/scm-bootstrap/ServiceBootstrapFixture.cs'); Marker = 'NATIVE_SCM_BOOTSTRAP_FIXTURE_PASS=4'; Main = 'NotionAwkoy.ProtectedMutation.Qa.ServiceBootstrapFixture' }
+    @{ Name = 'ScmBootstrapFixture'; Sources = @('native/protected-mutation-pipe/ServiceProgram.cs', 'native/protected-mutation-pipe/StdioWorkerChannel.cs', 'tests/native/scm-bootstrap/ServiceBootstrapFixture.cs'); Marker = 'NATIVE_SCM_BOOTSTRAP_FIXTURE_PASS=9'; Main = 'NotionAwkoy.ProtectedMutation.Qa.ServiceBootstrapFixture' }
 )
 $runtime = Join-Path $workspace 'Fixture.runtimeconfig.json'
 [IO.File]::WriteAllText($runtime, '{"runtimeOptions":{"tfm":"net9.0","framework":{"name":"Microsoft.NETCore.App","version":"9.0.23"}}}' + "`n", [Text.UTF8Encoding]::new($false))
 $env:DOTNET_CLI_HOME = $workspace
 $env:DOTNET_GENERATE_ASPNET_CERTIFICATE = 'false'
+$env:SC_NATIVE_FIXTURE_NODE = (Get-Command node -ErrorAction Stop).Source
 foreach ($test in $cases) {
     $dll = Join-Path $workspace ($test.Name + '.dll')
     $rsp = Join-Path $workspace ($test.Name + '.rsp')
@@ -53,4 +55,5 @@ foreach ($test in $cases) {
     }
     Write-Output ("SHA256=" + (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash + " " + $test.Name)
 }
-Write-Output 'NATIVE_PROTECTED_ACCEPTANCE_PASS=28'
+Remove-Item Env:SC_NATIVE_FIXTURE_NODE -ErrorAction SilentlyContinue
+Write-Output 'NATIVE_PROTECTED_ACCEPTANCE_PASS=33'

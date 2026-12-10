@@ -47,12 +47,6 @@ internal static class ProtectedServiceBootstrap
         "{\"version\":1,\"operation\":\"native_bootstrap_probe\"}");
     private static bool Hex(string? value, int size) =>
         value is not null && value.Length == size && value.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
-    private static string FileHash(string path)
-    {
-        if (!Path.IsPathFullyQualified(path)) throw new InvalidOperationException("worker path is not absolute");
-        using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-        return Convert.ToHexString(SHA256.HashData(input)).ToLowerInvariant();
-    }
     private static ApprovedWorkerRuntime ReadPinnedOperatorReceipt()
     {
         var pin = typeof(ServiceProgram).Assembly
@@ -83,20 +77,40 @@ internal static class ProtectedServiceBootstrap
             throw new InvalidOperationException("operator receipt scope invalid");
         using var identity = WindowsIdentity.GetCurrent();
         if (identity.User?.Value != config.ServiceSid) throw new UnauthorizedAccessException("incorrect Windows service identity");
-        if (!Directory.Exists(config.WorkingDirectory) ||
-            FileHash(config.NodePath) != config.NodeSha256 ||
-            FileHash(config.ScriptPath) != config.ScriptSha256)
-            throw new InvalidOperationException("pinned worker files unavailable");
+        if (!Path.IsPathFullyQualified(config.WorkingDirectory) ||
+            !Path.IsPathFullyQualified(config.NodePath) ||
+            !Path.IsPathFullyQualified(config.ScriptPath))
+            throw new InvalidOperationException("absolute pinned release paths required");
         // The provider credential, journal migration, service SID ACL and sole
         // mutation authority must be independently verified by the node child
         // and returned in the exact private bootstrap reply. No caller can set
         // these via a pipe request, environment variable or CLI switch.
         return config;
     }
+    // Positive liveness is required immediately on both sides of SCM ready.
+    // A prior successful reply or an unclosed job is never readiness proof.
+    internal static void ConfirmReady(Func<bool> isLive, Action ready, CancellationToken stop)
+    {
+        if (stop.IsCancellationRequested || !isLive())
+            throw new InvalidOperationException("bootstrap worker not live before SCM ready");
+        ready();
+        if (stop.IsCancellationRequested || !isLive())
+            throw new InvalidOperationException("bootstrap worker lost after SCM ready");
+    }
     public static async Task RunAsync(Action ready, CancellationToken stop)
     {
         ArgumentNullException.ThrowIfNull(ready);
         var approved = ReadPinnedOperatorReceipt();
+        var pinnedReceiptSha = typeof(ServiceProgram).Assembly
+            .GetCustomAttributes<AssemblyMetadataAttribute>()
+            .Single(a => a.Key == "NotionAwkoyOperatorReceiptSha256").Value!;
+        // Hold non-replaceable native objects across CreateProcessW and the
+        // entire worker lifetime. Do not hash and close before path execution.
+        using var pinned = new NativePinnedPaths();
+        pinned.PinFile(ReceiptFile, pinnedReceiptSha);
+        pinned.PinFile(approved.NodePath, approved.NodeSha256);
+        pinned.PinFile(approved.ScriptPath, approved.ScriptSha256);
+        pinned.PinDirectory(approved.WorkingDirectory);
         using var child = new StdioWorkerChannel(approved.NodePath, approved.ScriptPath, approved.WorkingDirectory);
         try
         {
@@ -116,15 +130,13 @@ internal static class ProtectedServiceBootstrap
                     exclusive.ValueKind != JsonValueKind.True)
                 throw new InvalidOperationException("native provider and journal bootstrap unverified");
             using var host = new AuthenticatedPipeHost(approved.ServiceSid, approved.GatewaySid);
-            if (!child.VerifiedTreeDrained && !stop.IsCancellationRequested)
+            ConfirmReady(() => child.CanSend, ready, stop);
+            while (!stop.IsCancellationRequested)
             {
-                ready();
-                while (!stop.IsCancellationRequested)
-                {
-                    await host.ServeOneAsync(
-                        (sid, payload, cancellation) => child.InvokeAsync(sid, payload, cancellation),
-                        stop);
-                }
+                if (!child.CanSend) throw new InvalidOperationException("native worker no longer runnable");
+                await host.ServeOneAsync(
+                    (sid, payload, cancellation) => child.InvokeAsync(sid, payload, cancellation),
+                    stop);
             }
         }
         catch
