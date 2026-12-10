@@ -14,7 +14,7 @@ vi.mock("../src/services/auth.js", () => ({
   authProvider: { getToken: native.token },
 }));
 import {
-  beginIdempotentRequest, completeIdempotentRequest, nativePosthistoryViewAdmission,
+  beginIdempotentRequest, completeIdempotentRequest, nativePosthistoryViewAdmission, _internal,
 } from "../src/dispatch/protected-idempotency.js";
 const VIEW = "431e8db4-6926-81d2-a2d5-000c9fe2091a";
 const PARENT = "430e8db4-6926-814f-bd6f-cada9a92b1e9";
@@ -312,7 +312,7 @@ it("fences an expired queued admission before any late ledger write", async () =
   expect(Object.keys(ledger.target_claims)).toHaveLength(1);
 }, 9_000);
 
-it("honors an incumbent live file lock within the absolute deadline", async () => {
+it.skipIf(process.platform === "win32")("honors a live legacy file lock within the absolute deadline", async () => {
   const lockFile = path + ".lock";
   const original = await readFile(path, "utf8");
   await writeFile(lockFile, JSON.stringify({ pid: process.pid, created_at: new Date().toISOString() }));
@@ -331,6 +331,25 @@ it("honors an incumbent live file lock within the absolute deadline", async () =
   await new Promise((resolve) => setTimeout(resolve, 50));
   expect(await readFile(path, "utf8")).toBe(original);
 }, 7_000);
+
+it.runIf(process.platform === "win32")("holds an incumbent Windows kernel mutex until deadline without ledger mutation", async () => {
+  const release = await _internal.acquireFileLock(path);
+  const original = await readFile(path, "utf8");
+  try {
+    vi.stubEnv("NOTION_MCP_ADMISSION_LOCK_BUDGET_MS", "2800");
+    const started = Date.now();
+    await expect(withBoundedAdmission(() =>
+      beginIdempotentRequest("ensure_dashboard_widget", payload(), "kernel-mutex-contended-key")
+    )).rejects.toMatchObject({
+      code: expect.stringMatching(/^(idempotency_admission_deadline_exceeded|idempotency_lock_timeout)$/),
+    });
+    expect(Date.now() - started).toBeLessThan(3600);
+    expect(await readFile(path, "utf8")).toBe(original);
+    expect(native.retrieve).not.toHaveBeenCalled();
+  } finally {
+    await release();
+  }
+}, 9_000);
 
 it("expired admission leaves canonical unchanged after delayed ledger disk read", async () => {
   const original = await readFile(path, "utf8");
@@ -358,6 +377,12 @@ it("expired admission leaves canonical unchanged after delayed ledger disk read"
 }, 8_000);
 
 it("reports indeterminate when canonical rename commits but resolves after deadline", async () => {
+  // Prime the Windows kernel helper before the bounded write. This test
+  // targets a post-commit rename delay, not cold PowerShell startup.
+  if (process.platform === "win32") {
+    const release = await _internal.acquireFileLock(path);
+    await release();
+  }
   const fs = (await import("node:fs")).promises;
   const realRename = fs.rename.bind(fs);
   const spy = vi.spyOn(fs, "rename").mockImplementation(async (...args: any[]) => {

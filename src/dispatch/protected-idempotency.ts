@@ -5,6 +5,7 @@ import { promises as fs, readFileSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { acquireWindowsLedgerMutex } from "./windows-mutex.js";
 import { currentAdmission, assertAdmissionActive, awaitAdmission, markAdmissionCommitStage,
     ADMISSION_HARD_CEILING_MS, ADMISSION_COMMIT_RESERVE_MS } from "./admission-deadline.js";
 
@@ -476,6 +477,11 @@ function isProcessAlive(pid) {
 }
 
 async function acquireFileLock(path, admissionDeadlineAt = 0) {
+    // On Windows, bind exclusion to a kernel mutex rather than a mutable
+    // pathname. This removes the stale-cleanup and predecessor-unlink races.
+    if (process.platform === "win32") {
+        return acquireWindowsLedgerMutex(path, admissionDeadlineAt);
+    }
     const lockPath = `${path}.lock`;
     await fs.mkdir(dirname(path), { recursive: true });
     assertAdmissionDeadline(admissionDeadlineAt);

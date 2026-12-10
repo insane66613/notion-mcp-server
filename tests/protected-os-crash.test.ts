@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { beginIdempotentRequest, markDownstreamAttempt, recordItemOutcome } from "../src/dispatch/protected-idempotency.js";
 
 const sourceModule = fileURLToPath(new URL("../src/dispatch/protected-idempotency.ts", import.meta.url));
+const windowsMutexModule = fileURLToPath(new URL("../src/dispatch/windows-mutex.ts", import.meta.url));
 const deadlineBuildModule = fileURLToPath(new URL("../build/dispatch/admission-deadline.js", import.meta.url));
 const priorPath = process.env.NOTION_MCP_IDEMPOTENCY_STATE_PATH;
 const priorIdentity = process.env.NOTIONNOW_RESUME_DEPLOYMENT_SHA256;
@@ -81,11 +82,13 @@ beforeEach(async () => {
   const typed = "markDownstreamAttempt(context, itemIndex: number | undefined = undefined, itemPayload: unknown = undefined)";
   expect(original).toContain(typed);
   const outputText = original.replace(typed, "markDownstreamAttempt(context, itemIndex = undefined, itemPayload = undefined)")
-    .replace('from "./admission-deadline.js"', 'from "./admission-deadline-child.mjs"');
+    .replace('from "./admission-deadline.js"', 'from "./admission-deadline-child.mjs"')
+    .replace('from "./windows-mutex.js"', 'from "./windows-mutex-child.mjs"');
   expect(outputText).toContain('from "./admission-deadline-child.mjs"');
   // OS workers execute the exact compiled module from this source build.
   const compiledDeadline = await readFile(deadlineBuildModule, "utf8");
   await writeFile(join(dir, "admission-deadline-child.mjs"), compiledDeadline);
+  await writeFile(join(dir, "windows-mutex-child.mjs"), await readFile(windowsMutexModule, "utf8"));
   await writeFile(join(dir, "protected-idempotency-child.mjs"), outputText);
   await writeFile(worker, source);
 });
@@ -112,6 +115,8 @@ describe("native Windows process-boundary crash and fencing", () => {
     await writeFile(modulePath, await readFile(join(dir, "protected-idempotency-child.mjs")));
     await writeFile(join(nested, "admission-deadline-child.mjs"),
       await readFile(join(dir, "admission-deadline-child.mjs")));
+    await writeFile(join(nested, "windows-mutex-child.mjs"),
+      await readFile(join(dir, "windows-mutex-child.mjs")));
     // A caller-supplied test SHA cannot override an existing native manifest.
     process.env.NOTIONNOW_RESUME_DEPLOYMENT_SHA256 = "f".repeat(64);
     const native = await import(pathToFileURL(modulePath).href);
