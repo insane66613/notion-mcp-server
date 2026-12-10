@@ -133,6 +133,25 @@ describe("durable execution owner and recovery fencing",()=>{
     }finally{f.dispose();}
   });
 });
+describe("worker-owned pending Dashboard verification",()=>{
+  it("reports the durable provider acknowledgment without claiming success or replaying CREATE",async()=>{
+    const f=setup();try{
+      const create=vi.fn(async()=>providerId);
+      const verify=vi.fn(async()=>false);
+      const frame=createUnifiedGatewayFrameHandler(f.widgetHandler(f.gate,create,verify),f.compositeHandler(f.gate));
+      const client=createProtectedMutationClient(r=>frame(peer,Buffer.from(JSON.stringify(r))));
+      const key="legacy-pending-widget";
+      const result=await client("create_view",intent,key);
+      expect(result).toMatchObject({ok:false,error:{code:"dashboard_widget_verification_pending",
+        send_state:"sent_outcome_unknown",retryable:false,
+        details:{provider_id:expect.any(String),receipt_fingerprint:fp.fingerprint.sha256}}});
+      expect(f.stores.widgets.inspect(scope,fp.key)).toMatchObject({kind:"observed",receipt:{state:"PROVIDER_ACK",providerId}});
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(await client("create_view",intent,key)).toMatchObject({ok:false,error:{send_state:"sent_outcome_unknown"}});
+      expect(create).toHaveBeenCalledTimes(1);
+    }finally{f.dispose();}
+  });
+});
 describe("strict production transport authority",()=>{
   it("rejects unissued handler objects and excludes source-only factory exports",async()=>{
     const f=setup();try{

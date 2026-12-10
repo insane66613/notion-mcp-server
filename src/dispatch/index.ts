@@ -145,12 +145,16 @@ async function routeProtectedMutation(def: OperationDef, raw: RawPayload): Promi
   catch { return { ok: false, error: { code: "protected_mutation_invalid_payload",
     message: "Mutation payload is not bounded JSON.", send_state: "not_sent" } }; }
   const key = ownIdempotencyKey(payload);
-  if (!key || key.length > 256) return { ok: false, error: {
+  const keyRequired = { ok: false as const, error: {
     code: "dashboard_idempotency_key_required",
     message: "Protected Dashboard and visual publication require a stable idempotency_key before provider mutation.",
     fix: "Preserve one non-secret key of at most 256 characters for this exact request.",
-    send_state: "not_sent",
+    send_state: "not_sent" as const,
   } };
+  const missingKey = !key || key.length > 256;
+  // Explicit primitive denial on a valid manifest is meaningful even before
+  // key admission. This is pure schema/access inspection; no provider call.
+  if (missingKey && def.name !== "apply_dashboard_manifest") return keyRequired;
   const admission = admissionError(payload);
   if (admission) return { ok: false, error: admission };
   const batch = isBatchPayload(payload);
@@ -168,7 +172,7 @@ async function routeProtectedMutation(def: OperationDef, raw: RawPayload): Promi
   const parsedItems: unknown[] = [];
   for (const item of rawItems) {
     const parsed = def.schema.safeParse(item);
-    if (!parsed.success) return { ok: false, error: buildValidationError(def, parsed.error) };
+    if (!parsed.success) return missingKey ? keyRequired : { ok: false, error: buildValidationError(def, parsed.error) };
     const params = parsed.data as Record<string, unknown>;
     const required: string[] = [];
     if (def.name === "create_view" && params.create_database) {
@@ -193,6 +197,7 @@ async function routeProtectedMutation(def: OperationDef, raw: RawPayload): Promi
     if (denied) return { ok: false, error: operationNotAllowedError(denied) };
     parsedItems.push(parsed.data);
   }
+  if (!key || key.length > 256) return keyRequired;
   // The worker owns the complete batch including any compensation. Never
   // run gateway handlers, local idempotency admission or direct rollback.
   const sanitized = batch ? {

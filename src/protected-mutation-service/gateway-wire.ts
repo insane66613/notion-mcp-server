@@ -53,6 +53,13 @@ function createGatewayFrameHandler(handler: ReturnType<typeof createMutationHand
       if (key !== fingerprint && answer.caller_key_bound !== true) return { ...envelope, state: "hold" };
       if (answer.correlation_id === correlation && answer.result.kind === "hold" && answer.result.reason === "preflight_refused" && answer.result.state === "PREPARED")
         return { ...envelope, state: "refused", refusal_code: answer.result.preflightCode };
+      if (answer.correlation_id === correlation && answer.result.kind === "verification_pending" && answer.result.state === "PROVIDER_ACK") {
+        const pendingId = canonicalId(answer.result.providerId);
+        if (!pendingId) return { ...envelope, state: "hold" };
+        return { ...envelope, state: "hold", receipt_fingerprint: fingerprint, pending_provider_id: uuid(pendingId),
+          ...(answer.caller_key_bound ? { caller_key_bound: true as const } : {}),
+          ...(typed ? { resolved_intent: intent, request_fingerprint: typed.requestFingerprint } : {}) };
+      }
       if (answer.correlation_id !== correlation || answer.result.kind !== "verified" || answer.result.state !== "VERIFIED") return { ...envelope, state: "hold" };
       const providerId = canonicalId(answer.result.providerId);
       if (!providerId) return { ...envelope, state: "hold" };

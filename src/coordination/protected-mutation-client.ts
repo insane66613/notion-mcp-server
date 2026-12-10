@@ -23,6 +23,7 @@ export type ProtectedMutationReply = Readonly<{
   receipt_id?: string;
   receipt_fingerprint?: string;
   refusal_code?: string;
+  pending_provider_id?: string;
   resolved_intent?: unknown;
   request_fingerprint?: string;
   caller_key_bound?: true;
@@ -194,6 +195,10 @@ export function createProtectedMutationClient(transport?: ProtectedMutationTrans
           own(response, "idempotency_key") !== idempotency_key)
         return unknownOutcome(correlation_id);
       const receipt = own(response, "receipt_id");
+      // A pending provider acknowledgment cannot coexist with a settled or
+      // refused outcome. Treat contradictory transport evidence as unknown.
+      if (own(response, "pending_provider_id") !== undefined && own(response, "state") !== "hold")
+        return unknownOutcome(correlation_id);
       if (own(response, "state") === "refused" && own(response, "result") === undefined) return { ok: false, error: {
         code: ["not_dashboard", "dashboard_layout_unavailable", "dashboard_full", "invalid_dashboard_row", "dashboard_row_full", "dashboard_widget_conflict", "view_filter_schema_unavailable"].includes(String(own(response, "refusal_code"))) ? String(own(response, "refusal_code")) : "protected_mutation_worker_refused",
         message: "The authenticated mutation service refused admission. Inspect the durable receipt before retrying.",
@@ -205,6 +210,20 @@ export function createProtectedMutationClient(transport?: ProtectedMutationTrans
       const intent = fingerprint === undefined ? undefined : typed ?
         (own(response, "request_fingerprint") === typed.requestFingerprint ? matchResolvedTypedIntent(typed, own(response, "resolved_intent"), fingerprint) : undefined) :
         minimalGatewayWidgetIntent(operation, sanitized, fingerprint);
+      const pendingId = own(response, "pending_provider_id");
+      if ((operation === "create_view" || operation === "ensure_dashboard_widget") &&
+          own(response, "state") === "hold" && result === undefined && receipt === undefined &&
+          fingerprint !== undefined && !!intent && validReceipt(pendingId) &&
+          (typed ? own(response, "caller_key_bound") === true :
+            (fingerprint === idempotency_key || own(response, "caller_key_bound") === true))) {
+        return { ok: false, error: {
+          code: "dashboard_widget_verification_pending",
+          message: "The worker recorded a provider acknowledgment; native Dashboard verification is still pending.",
+          fix: "Reconcile the original worker receipt and native Dashboard membership. Do not replay CREATE.",
+          send_state: "sent_outcome_unknown", retryable: false,
+          details: { correlation_id, provider_id: pendingId, receipt_fingerprint: fingerprint },
+        } };
+      }
       const data = own(result, "data");
       const widget = operation === "ensure_dashboard_widget" ? own(data, "widget") : data;
       const receiptVerified = fingerprint === undefined ? !typed && validReceipt(receipt) :

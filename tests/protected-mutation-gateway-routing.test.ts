@@ -169,6 +169,19 @@ describe("protected mutation transport", () => {
     });
     expect(transport).toHaveBeenCalledTimes(1);
   });
+  it.each(["settled", "refused", "hold"])("holds contradictory or unbound pending metadata (%s)", async state => {
+    const transport = vi.fn(async (request: ProtectedMutationRequest) => {
+      if (state === "settled") return { ...reply(request, { ok: true, data: { id: widgetId } }), pending_provider_id: widgetId };
+      if (state === "refused") return { version: 1, operation: request.operation, idempotency_key: request.idempotency_key,
+        correlation_id: request.correlation_id, state, refusal_code: "not_dashboard", pending_provider_id: widgetId };
+      return { version: 1, operation: request.operation, idempotency_key: request.idempotency_key,
+        correlation_id: request.correlation_id, state, pending_provider_id: widgetId, receipt_fingerprint: "0".repeat(64) };
+    });
+    expect(await createProtectedMutationClient(transport)("create_view", widget, key)).toMatchObject({
+      ok: false, error: { code: "protected_mutation_outcome_unknown", send_state: "sent_outcome_unknown", retryable: false },
+    });
+    expect(transport).toHaveBeenCalledTimes(1);
+  });
   it("rejects accessor, prototype and oversized payloads before transport", async () => {
     const getter = vi.fn(() => "bad");
     const invalid = [Object.defineProperty({}, "x", { get: getter, enumerable: true }),
