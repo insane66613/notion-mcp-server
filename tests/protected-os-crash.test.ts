@@ -66,7 +66,9 @@ function runWorker(mode: string, payload: ReturnType<typeof createPayload>) {
     });
     child.stderr.on("data", (chunk: string) => { stderr += chunk; });
     child.once("error", reject);
-    child.once("exit", (code) => resolvePromise({ code, stdout: stdout.trim(), stderr: stderr.trim() }));
+    // On Windows, exit can precede stdio pipe closure and leave file handles open.
+    // Wait for close before the afterEach fixture deletes its temporary state.
+    child.once("close", (code) => resolvePromise({ code, stdout: stdout.trim(), stderr: stderr.trim() }));
   });
 }
 
@@ -97,7 +99,9 @@ afterEach(async () => {
   else process.env.NOTION_MCP_IDEMPOTENCY_STATE_PATH = priorPath;
   if (priorIdentity === undefined) delete process.env.NOTIONNOW_RESUME_DEPLOYMENT_SHA256;
   else process.env.NOTIONNOW_RESUME_DEPLOYMENT_SHA256 = priorIdentity;
-  await rm(dir, { recursive: true, force: true });
+  // Windows may transiently retain a file handle after the exact child closes.
+  // fs.rm only retries EBUSY/EPERM/ENOTEMPTY; assertions remain unchanged.
+  await rm(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
 });
 
 describe("native Windows process-boundary crash and fencing", () => {

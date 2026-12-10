@@ -381,3 +381,24 @@ The unified mutation admission then settles that exact child receipt.
 it cannot silently adopt an existing object. No retry, provider SDK fallback,
 or gateway-local mutation path has been added. Full worker-owned historical
 Dashboard/manifest/visual parity and deployment gates remain unresolved.
+## Worker-owned Dashboard banner callout publication
+
+`apply_dashboard_manifest` supports an explicit banner-only manifest or an
+approved banner followed by rendered HTML visuals. The banner is a native
+Notion callout, not an arbitrary HTML embed. The worker validates and binds
+the exact Dashboard ID, text and Notion color; all unsupported manifest
+operations (including native views, tabs and navigation) remain refused before
+admission rather than silently dropped. The banner carries an exact bounded
+`[nn:dashboard=...;banner]` ownership marker and is refused if an existing
+page member already has that marker, including after a different caller key.
+
+The worker checks the entire parent page before plan admission and again
+before the banner send. It commits `callout_append` as a distinct durable
+composite phase, obtains the exact returned block UUID, and rereads that block
+and its native parent/type/text/color before verifying. An unknown provider
+response or different native readback leaves the phase unresolved and prevents
+all later visual uploads. Tests cover banner-only success, mixed banner+HTML
+order, duplicate marker, ambiguous append and readback drift. No direct
+Gateway mutation path or implicit recovery was introduced. The affected
+production service, legacy native-view/tab support and full release gates
+remain separate.

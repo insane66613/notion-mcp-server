@@ -16,7 +16,7 @@ const same=(a:unknown,b:unknown)=>!!canonicalId(a)&&canonicalId(a)===canonicalId
 const token=(v:unknown):v is string=>typeof v==="string"&&/^[a-zA-Z0-9._-]{1,120}$/.test(v);
 const text=(v:unknown,max=1000):v is string=>typeof v==="string"&&v.length<=max&&!/\p{C}/u.test(v);
 type Visual={component_type:string;props:R;caption?:string};
-type Request={page:string;visuals:Visual[];dashboardId?:string};
+type Request={page:string;visuals:Visual[];dashboardId?:string;banner?:{text:string;color?:string}};
 const operationOk=(v:unknown):v is CompositeOperation=>v==="render_visual_component"||v==="apply_dashboard_manifest"||v==="reconcile_dashboard";
 function parse(operation:CompositeOperation,payload:unknown):Request|undefined {
   try {
@@ -38,10 +38,17 @@ function parse(operation:CompositeOperation,payload:unknown):Request|undefined {
     // operation before admission rather than dropping fields or falling back.
     if(!exact(raw,["manifest","dry_run"])||(raw.dry_run!==undefined&&raw.dry_run!==false))return;
     const m=obj(raw.manifest)!;
-    if(!exact(m,["schema_version","dashboard_id","title","template","target_page_id","theme","visuals","native_views","tabs","navigation"])||!token(m.dashboard_id)||!text(m.title)||!String(m.title).trim()||
+    if(!exact(m,["schema_version","dashboard_id","title","template","target_page_id","theme","banner_callout","visuals","native_views","tabs","navigation"])||!token(m.dashboard_id)||!text(m.title)||!String(m.title).trim()||
        (m.schema_version!==undefined&&m.schema_version!=="1.0")||(m.template!==undefined&&m.template!=="custom")||
        (m.theme!==undefined&&!(["auto","light","dark"] as unknown[]).includes(m.theme))||
-       [m.native_views,m.tabs,m.navigation].some(x=>x!==undefined&&(!Array.isArray(x)||x.length!==0))||!Array.isArray(m.visuals)||m.visuals.length<1||m.visuals.length>16)return;
+       [m.native_views,m.tabs,m.navigation].some(x=>x!==undefined&&(!Array.isArray(x)||x.length!==0))||!Array.isArray(m.visuals)||m.visuals.length>16)return;
+    const rawBanner=m.banner_callout===undefined?undefined:obj(m.banner_callout);
+    if(m.banner_callout!==undefined&&(!rawBanner||!exact(rawBanner,["text","color"])||
+      !text(rawBanner.text,1500)||!(rawBanner.text as string).trim()||
+      (rawBanner.text as string).includes("[nn:dashboard=")||
+      (rawBanner.color!==undefined&& (typeof rawBanner.color!=="string"||
+       !/^(default|gray|brown|orange|yellow|green|blue|purple|pink|red)(?:_background)?$/.test(rawBanner.color)))))return;
+    if(!m.visuals.length&&!rawBanner)return;
     const visuals:Visual[]=[],seen=new Set<string>();
     for(const item of m.visuals){const v=obj(item);if(!v||!exact(v,["component_id","component_type","version","caption","stale_after_seconds","source_ids","props"])||!token(v.component_id)||seen.has(v.component_id)||
       (v.version!==undefined&&!token(v.version))||(v.source_ids!==undefined&&(!Array.isArray(v.source_ids)||v.source_ids.some(x=>!canonicalId(x))))||
@@ -49,7 +56,7 @@ function parse(operation:CompositeOperation,payload:unknown):Request|undefined {
       seen.add(v.component_id);const parsed=visual(v);if(!parsed)return;
       parsed.props={...parsed.props,component_id:v.component_id,version:v.version??"1.0.0",theme:m.theme??"auto",...(v.source_ids!==undefined?{source_ids:v.source_ids}:{}),...(v.stale_after_seconds!==undefined?{stale_after_seconds:v.stale_after_seconds}:{})};visuals.push(parsed);
     }
-    return {page,visuals,dashboardId:m.dashboard_id};
+    return {page,visuals,dashboardId:m.dashboard_id,...(rawBanner?{banner:{text:rawBanner.text as string,...(rawBanner.color?{color:rawBanner.color as string}:{})}}:{})};
   }catch{return;}
 }
 export function compositeRequestFingerprint(operation:CompositeOperation,payload:unknown):string {return compositeDigest({operation,payload});}
@@ -93,13 +100,43 @@ export function createCompositeVisualHandler(deps:{policy:CompositeVisualPolicy;
     const refuse=()=>({...envelope,state:"refused" as const});
     if(!peer||peer.transport!=="windows_named_pipe"||peer.remote!==false||peer.sid!==gateway)return {...envelope,state:"hold"};
     const request=parse(operation,payload);if(!request||request.page!==page)return refuse();
-    const fp=compositeRequestFingerprint(operation,payload);if(!approved.has(fp)||!primitives.has("upload_file")||!primitives.has("append_blocks")||(operation==="reconcile_dashboard"&&!primitives.has("update_block")))return refuse();
-    let phases:CompositePhase[]=[],scope;
+    const fp=compositeRequestFingerprint(operation,payload);if(!approved.has(fp)||!primitives.has("append_blocks")||(request.visuals.length>0&&!primitives.has("upload_file"))||(operation==="reconcile_dashboard"&&!primitives.has("update_block")))return refuse();
+    let phases:CompositePhase[]=[],scope,bannerIndex:number|undefined;
     const outputs:Array<{id:string;metadata:unknown;byte_size:number;index:number;action:string}>=[];
     try {
       scope=parseWidgetReceiptScope(await client.users.me({}));if(scope.workspaceId!==workspace||scope.principalId!==principal)return refuse();
       const target=obj(await client.pages.retrieve({page_id:page}));if(!same(target?.id,page)||target?.archived===true||target?.in_trash===true)return refuse();
       const members=await scan(), seen=new Set<string>();
+      if(request.banner){
+        if(operation!=="apply_dashboard_manifest"||!request.dashboardId)return refuse();
+        const tag=`[nn:dashboard=${request.dashboardId};banner]`;
+        const content=`${request.banner.text}\n${tag}`;
+        const normalizedColor=request.banner.color;
+        const calloutText=(b:R|undefined)=>{
+          const rich=obj(b?.callout)?.rich_text;
+          if(!Array.isArray(rich))return;
+          return rich.map(x=>String(obj(x)?.plain_text??obj(obj(x)?.text)?.content??"")).join("");
+        };
+        const tagged=(b:R)=>b.type==="callout"&&calloutText(b)?.includes(tag)===true;
+        if(members.some(tagged)||content.length>1800)return refuse();
+        bannerIndex=phases.length;
+        const descriptor=compositeDigest({page,tag,content,color:normalizedColor??null});
+        phases.push({kind:"callout_append",descriptor,
+          beforeSend:async()=>!(await scan()).some(tagged),
+          send:async()=>{
+            const callout={rich_text:[{type:"text",text:{content}}],
+              ...(normalizedColor?{color:normalizedColor}:{})};
+            const added=await client.blocks.children.append(asSdk<AppendBlockBody>({block_id:page,
+              children:[{object:"block",type:"callout",callout}]}));
+            return added.results?.[0]?.id;
+          },
+          verify:async id=>{
+            const block=obj(await client.blocks.retrieve({block_id:id}));
+            return same(block?.id,id)&&block?.type==="callout"&&parentMatches(block)&&
+              calloutText(block)===content&&
+              (normalizedColor===undefined||obj(block.callout)?.color===normalizedColor);
+          }});
+      }
       for(const v of request.visuals){
         const rendered=renderVisualComponent(v.component_type,v.props),m=rendered.metadata;
         if(!rendered.valid||!token(m.component_id)||!token(m.version)||seen.has(m.component_id)||!(/^[a-f0-9]{64}$/i).test(rendered.sha256)||Buffer.byteLength(rendered.html,"utf8")>1024*1024)return refuse();seen.add(m.component_id);
@@ -136,7 +173,9 @@ export function createCompositeVisualHandler(deps:{policy:CompositeVisualPolicy;
     if(result.kind!=="verified")return {...envelope,state:"hold",...(result.receiptId?{receipt_id:result.receiptId}:{})};
     if(unifiedAdmission&&(!unifiedLease||!unifiedAdmission.settleComposite(unifiedLease,result.receiptId)))return {...envelope,state:"hold",receipt_id:result.receiptId};
     const completed=outputs.map(o=>({component_id:o.id,action:o.action,file_upload_id:result.effects[o.index].id,block_id:result.effects[o.index+2].id,metadata:o.metadata,byte_size:o.byte_size}));
-    return {...envelope,state:"settled",receipt_id:result.receiptId,result:{ok:true,data:operation==="render_visual_component"?{component_type:request.visuals[0].component_type,metadata:completed[0].metadata,byte_size:completed[0].byte_size,upload:{file_upload_id:completed[0].file_upload_id,block_id:completed[0].block_id,block_type:"embed"}}:{dashboard_id:request.dashboardId,non_atomic:true,reconciliation_required:false,completed_count:completed.length,completed,actions:completed,failed:[],failed_count:0}}};
+    const bannerDone=bannerIndex===undefined?[]:[{step:"callout",id:"banner",action:"created",block_id:result.effects[bannerIndex].id}];
+    const allCompleted=[...bannerDone,...completed];
+    return {...envelope,state:"settled",receipt_id:result.receiptId,result:{ok:true,data:operation==="render_visual_component"?{component_type:request.visuals[0].component_type,metadata:completed[0].metadata,byte_size:completed[0].byte_size,upload:{file_upload_id:completed[0].file_upload_id,block_id:completed[0].block_id,block_type:"embed"}}:{dashboard_id:request.dashboardId,non_atomic:true,reconciliation_required:false,completed_count:allCompleted.length,completed:allCompleted,actions:allCompleted,failed:[],failed_count:0}}};
   };
   const issued=Object.freeze(Object.assign(handler,{unifiedAdmission}));
   issuedCompositeHandlers.add(issued);
