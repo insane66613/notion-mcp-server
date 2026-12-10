@@ -1,59 +1,77 @@
 import { Client } from "../utils/notion-sdk-runtime.js";
+import { compileWhere, type PropertyTypes } from "../schema/filter-dsl.js";
+import { asSdk, type CreateViewBody } from "../utils/notion-types.js";
 import { canonicalId, type WidgetIntent } from "./protocol.js";
 import type { ServiceProvider } from "./service.js";
+import { inspectDashboardLayout, checkWidgetCapacity, widgetPlacementMatches, widgetSettingsMatch } from "./legacy-widget-readback.js";
 
 const sameId = (a: unknown, b: unknown) => !!canonicalId(a) && canonicalId(a) === canonicalId(b);
 const record = (value: unknown): Record<string, unknown> | undefined =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+const logicalName = (value: string) => value.normalize("NFKC").trim().replace(/\s+/gu, " ").toLowerCase();
+const needsProperties = (intent: WidgetIntent) => intent.filter !== undefined && intent.filter !== null || intent.sorts !== undefined || intent.quick_filters !== undefined || intent.configuration !== undefined;
 
-// Source-only adapter. A future separately attested SCM host must supply the
+// Source-only adapter. The separately attested SCM host must supply the
 // isolated integration credential; do not call with the gateway credential.
-// No global account selection, inherited environment token or generic SDK
-// accessor is exposed. No service startup or credential retrieval here.
+// No global account selection, inherited token or generic SDK accessor.
 export function createServiceOwnedNotionProvider(credential: string): ServiceProvider {
   if (typeof credential !== "string" || !credential.trim()) throw Error("missing service credential");
-  const client = new Client({
-    auth: credential, retry: false, timeoutMs: 15_000, logger: () => {},
+  const client = new Client({ auth: credential, retry: false, timeoutMs: 15_000, logger: () => {},
     fetch: async (url, init) => {
-      const target = new URL(url);
-      const method = init?.method?.toUpperCase();
-      const route = target.pathname;
-      const allowed = (method === "GET" && (route === "/v1/users/me" ||
-        /^\/v1\/views\/[a-f0-9-]{32,36}$/i.test(route))) ||
+      const target = new URL(url), method = init?.method?.toUpperCase(), route = target.pathname;
+      const allowed = (method === "GET" && (route === "/v1/users/me" || /^\/v1\/(views|data_sources)\/[a-f0-9-]{32,36}$/i.test(route))) ||
         (method === "POST" && route === "/v1/views");
-      if (target.origin !== "https://api.notion.com" || target.username || target.password ||
-          target.search || target.hash || !allowed) throw Error("service provider route denied");
-      // No redirect-following, SDK retries or outer retry middleware.
-      return fetch(target, { method, headers: init?.headers, body: init?.body,
-        redirect: "error", signal: AbortSignal.timeout(15_000) });
+      if (target.origin !== "https://api.notion.com" || target.username || target.password || target.search || target.hash || !allowed) throw Error("service provider route denied");
+      return fetch(target, { method, headers: init?.headers, body: init?.body, redirect: "error", signal: AbortSignal.timeout(15_000) });
     },
   });
+  const properties = async (intent: WidgetIntent, force = false): Promise<unknown> => {
+    if (!force && !needsProperties(intent)) return undefined;
+    const source = record(await client.dataSources.retrieve({ data_source_id: intent.data_source_id }));
+    if (!source || !sameId(source.id, intent.data_source_id)) throw Error("source identity mismatch");
+    const props = record(source.properties);
+    if (!props || !Object.keys(props).length || Object.values(props).some(p => typeof record(p)?.id !== "string" || typeof record(p)?.type !== "string")) throw Error("source schema unavailable");
+    return props;
+  };
   return Object.freeze({
     identity: () => client.users.me({}),
+    reconcileVerified: true as const,
+    resolveWhere: async (intent: WidgetIntent, where: Readonly<Record<string, unknown>>) => {
+      // No schema inference or fallback: only authenticated source properties.
+      const raw = await properties(intent, true);
+      const schema = Object.assign(Object.create(null), raw) as PropertyTypes;
+      const filter = compileWhere(where, schema);
+      if (filter === undefined) throw Error("empty typed filter");
+      return { ...intent, filter };
+    },
+    beforeCreate: async (intent: WidgetIntent) => {
+      // READ-ONLY and invoked under the durable per-Dashboard reservation.
+      // Never create from this callback, including after a timed-out read.
+      try {
+        const layout = inspectDashboardLayout(await client.views.retrieve({ view_id: intent.view_id }), intent.view_id);
+        if (!layout.ok) return layout.code;
+        const capacity = checkWidgetCapacity(layout.rows, intent.placement);
+        if (capacity) return capacity;
+        for (const id of layout.rows.flat()) {
+          const widget = record(await client.views.retrieve({ view_id: id }));
+          if (!widget || !sameId(widget.id, id) || !sameId(widget.dashboard_view_id, intent.view_id) || typeof widget.name !== "string") return "dashboard_layout_unavailable";
+          if (logicalName(widget.name) === logicalName(intent.name)) return "dashboard_widget_conflict";
+        }
+        try { await properties(intent); } catch { return "view_filter_schema_unavailable"; }
+      } catch { return "dashboard_layout_unavailable"; }
+      return undefined;
+    },
     createWidget: async (intent: WidgetIntent) => {
-      const created = await client.views.create({ ...intent });
+      const created = await client.views.create(asSdk<CreateViewBody>(intent));
       return created.id;
     },
     verifyWidget: async (id: string, intent: WidgetIntent) => {
-      const [childRaw, parentRaw] = await Promise.all([
-        client.views.retrieve({ view_id: id }),
-        client.views.retrieve({ view_id: intent.view_id }),
-      ]);
-      const child = record(childRaw), parent = record(parentRaw);
-      if (!child || !parent || !sameId(child.id, id) ||
-          !sameId(child.dashboard_view_id, intent.view_id) ||
-          !sameId(child.data_source_id, intent.data_source_id) ||
-          child.name !== intent.name || child.type !== intent.type ||
-          !sameId(parent.id, intent.view_id) || parent.type !== "dashboard") return false;
-      const rows = record(parent.configuration)?.rows;
-      if (!Array.isArray(rows)) return false;
-      let members = 0;
-      for (const row of rows) {
-        const widgets = record(row)?.widgets;
-        if (!Array.isArray(widgets)) return false;
-        for (const widget of widgets) if (sameId(record(widget)?.view_id, id)) members++;
-      }
-      return members === 1;
+      const [childRaw, parentRaw] = await Promise.all([client.views.retrieve({ view_id: id }), client.views.retrieve({ view_id: intent.view_id })]);
+      const child = record(childRaw);
+      if (!child || !sameId(child.id, id) || !sameId(child.dashboard_view_id, intent.view_id) || !sameId(child.data_source_id, intent.data_source_id) || child.name !== intent.name || child.type !== intent.type) return false;
+      const layout = inspectDashboardLayout(parentRaw, intent.view_id);
+      if (!layout.ok || !widgetPlacementMatches(layout.rows, canonicalId(id)!, intent.placement)) return false;
+      try { return widgetSettingsMatch(child, intent, await properties(intent)); } catch { return false; }
     },
   });
 }

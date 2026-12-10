@@ -133,16 +133,17 @@ describe("protected mutation service", () => {
   });
   it("exercises actual SDK adapter against fake HTTPS transport only", async () => {
     const calls: Array<{ method?: string; redirect?: RequestRedirect }> = [];
+    let created = false;
     vi.stubGlobal("fetch", vi.fn(async (input: URL | string, init?: RequestInit) => {
       const route = new URL(input).pathname; calls.push({ method: init?.method, redirect: init?.redirect });
       let data: unknown;
       if (route === "/v1/users/me") data = identity;
       else if (route === "/v1/views" && init?.method === "POST") {
-        expect(JSON.parse(String(init.body))).toEqual(payload); data = { id: providerId };
+        expect(JSON.parse(String(init.body))).toEqual(payload); created = true; data = { id: providerId };
       } else if (route === "/v1/views/" + providerId) data = { id: providerId, dashboard_view_id: dashboard,
         data_source_id: source, name: payload.name, type: payload.type };
       else if (route === "/v1/views/" + dashboard) data = { id: dashboard, type: "dashboard",
-        configuration: { rows: [{ widgets: [{ view_id: providerId }] }] } };
+        configuration: { rows: created ? [{ widgets: [{ view_id: providerId }] }] : [] } };
       else throw Error("unexpected fake route");
       return new Response(JSON.stringify(data), { status: 200, headers: { "content-type": "application/json" } });
     }));
@@ -155,6 +156,7 @@ describe("protected mutation service", () => {
     let posts=0;
     vi.stubGlobal("fetch", vi.fn(async (input: URL | string, init?: RequestInit) => {
       if (new URL(input).pathname === "/v1/users/me") return new Response(JSON.stringify(identity), { status: 200 });
+      if (new URL(input).pathname === "/v1/views/" + dashboard) return new Response(JSON.stringify({ id: dashboard, type: "dashboard", configuration: { rows: [] } }), { status: 200 });
       if (init?.method === "POST") { posts++; return new Response(JSON.stringify({ object: "error", code: "internal_server_error", message: "fake" }), { status: 500 }); }
       throw Error("unexpected fake route");
     }));

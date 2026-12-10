@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { canonicalId, minimalGatewayWidgetIntent } from "../protected-mutation-service/protocol.js";
+import { canonicalId, minimalGatewayWidgetIntent, canonicalTypedGatewayWidgetRequest, matchResolvedTypedIntent } from "../protected-mutation-service/protocol.js";
 import type { BatchResult, OperationResult } from "../operations/types.js";
 
 export const PROTECTED_MUTATION_VERSION = 1 as const;
@@ -22,6 +22,9 @@ export type ProtectedMutationReply = Readonly<{
   state: "settled" | "refused" | "hold";
   receipt_id?: string;
   receipt_fingerprint?: string;
+  refusal_code?: string;
+  resolved_intent?: unknown;
+  request_fingerprint?: string;
   caller_key_bound?: true;
   result?: OperationResult | BatchResult;
 }>;
@@ -192,17 +195,21 @@ export function createProtectedMutationClient(transport?: ProtectedMutationTrans
         return unknownOutcome(correlation_id);
       const receipt = own(response, "receipt_id");
       if (own(response, "state") === "refused" && own(response, "result") === undefined) return { ok: false, error: {
-        code: "protected_mutation_worker_refused", message: "The authenticated mutation service refused admission.",
+        code: ["not_dashboard", "dashboard_layout_unavailable", "dashboard_full", "invalid_dashboard_row", "dashboard_row_full", "dashboard_widget_conflict", "view_filter_schema_unavailable"].includes(String(own(response, "refusal_code"))) ? String(own(response, "refusal_code")) : "protected_mutation_worker_refused",
+        message: "The authenticated mutation service refused admission. Inspect the durable receipt before retrying.",
         send_state: "not_sent", retryable: false,
       } };
       const result = own(response, "result");
       const fingerprint = own(response, "receipt_fingerprint");
-      const intent = fingerprint === undefined ? undefined : minimalGatewayWidgetIntent(operation, sanitized, fingerprint);
+      const typed = canonicalTypedGatewayWidgetRequest(operation, sanitized);
+      const intent = fingerprint === undefined ? undefined : typed ?
+        (own(response, "request_fingerprint") === typed.requestFingerprint ? matchResolvedTypedIntent(typed, own(response, "resolved_intent"), fingerprint) : undefined) :
+        minimalGatewayWidgetIntent(operation, sanitized, fingerprint);
       const data = own(result, "data");
       const widget = operation === "ensure_dashboard_widget" ? own(data, "widget") : data;
-      const receiptVerified = fingerprint === undefined ? validReceipt(receipt) :
-        receipt === undefined && (fingerprint === idempotency_key || own(response, "caller_key_bound") === true) && !!intent && own(result, "ok") === true &&
-        (operation !== "ensure_dashboard_widget" || (own(data, "action") === "created" && own(data, "verified") === true)) &&
+      const receiptVerified = fingerprint === undefined ? !typed && validReceipt(receipt) :
+        receipt === undefined && (typed ? own(response, "caller_key_bound") === true : (fingerprint === idempotency_key || own(response, "caller_key_bound") === true)) && !!intent && own(result, "ok") === true &&
+        (operation !== "ensure_dashboard_widget" || (["created", "existing"].includes(String(own(data, "action"))) && own(data, "verified") === true)) &&
         validReceipt(own(widget, "id")) && own(widget, "name") === intent.name && own(widget, "type") === intent.type &&
         canonicalId(own(widget, "dashboard_view_id")) === intent.view_id && canonicalId(own(widget, "data_source_id")) === intent.data_source_id;
       if (own(response, "state") !== "settled" || !receiptVerified || !validResult(result, operation, sanitized))

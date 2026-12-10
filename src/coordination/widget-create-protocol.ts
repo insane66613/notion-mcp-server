@@ -10,13 +10,13 @@ type Ambiguity = "create_threw" | "create_timeout" | "invalid_provider_id";
 type HoldReason = "invalid_input" | "identity_unavailable" | "ledger_unavailable" | "admission_refused" |
   "existing_receipt" | "fingerprint_conflict" | "call_not_allowed" |
   "provider_outcome_unknown" | "json_checkpoint_not_confirmed" | "ambiguity_not_confirmed" |
-  "ack_not_confirmed" | "verification_not_confirmed";
+  "ack_not_confirmed" | "verification_not_confirmed" | "preflight_refused";
 
 export type WidgetCreateResult =
   | { kind: "hold"; reason: HoldReason; state?: ReceiptState; providerId?: string;
-      observedProviderId?: string; evidence?: Ambiguity }
+      observedProviderId?: string; evidence?: Ambiguity; preflightCode?: string }
   | { kind: "verification_pending"; state: "PROVIDER_ACK"; providerId: string }
-  | { kind: "verified"; state: "VERIFIED"; providerId: string };
+  | { kind: "verified"; state: "VERIFIED"; providerId: string; reused?: true };
 
 export type WidgetCreateOptions<T> = {
   ledger: DashboardWidgetReceipts | undefined;
@@ -27,6 +27,10 @@ export type WidgetCreateOptions<T> = {
   timeoutMs: number;
   // Return only the provider view ID, never a provider response/error object.
   create: (intent: Readonly<T>) => Awaitable<unknown>;
+  // Trusted READ-ONLY check after durable admission, BEFORE the call permit.
+  // A late or failed read cannot initiate CREATE; PREPARED remains fenced.
+  beforeCreate?: (intent: Readonly<T>) => Awaitable<string | undefined>;
+  reconcileVerified?: boolean;
   onProviderAck?: (providerId: string, intent: Readonly<T>) => Awaitable<void>;
   verify: (providerId: string, intent: Readonly<T>) => Awaitable<boolean>;
 };
@@ -65,16 +69,18 @@ export async function executeWidgetCreate<T>(options: WidgetCreateOptions<T>): P
     identity: ReturnType<typeof fingerprintWidgetIntent>, intent: Readonly<T>,
     owner: string, timeoutMs: number, create: WidgetCreateOptions<T>["create"],
     onProviderAck: WidgetCreateOptions<T>["onProviderAck"],
+    beforeCreate: WidgetCreateOptions<T>["beforeCreate"],
+    reconcileVerified: boolean | undefined,
     verify: WidgetCreateOptions<T>["verify"];
   try {
     const input = options.ledger;
     if (!(input instanceof DashboardWidgetReceipts))
       return { kind: "hold", reason: "ledger_unavailable" };
     ledger = input;
-    ({ owner, timeoutMs, create, onProviderAck, verify } = options);
+    ({ owner, timeoutMs, create, onProviderAck, verify, beforeCreate, reconcileVerified } = options);
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647 ||
         typeof create !== "function" || typeof verify !== "function" ||
-        (onProviderAck !== undefined && typeof onProviderAck !== "function"))
+        (onProviderAck !== undefined && typeof onProviderAck !== "function") || (beforeCreate !== undefined && typeof beforeCreate !== "function"))
       return { kind: "hold", reason: "invalid_input" };
     scope = parseWidgetReceiptScope(options.authenticatedIdentity);
     const original = options.intent;
@@ -93,6 +99,12 @@ export async function executeWidgetCreate<T>(options: WidgetCreateOptions<T>): P
     return { kind: "hold", reason: "fingerprint_conflict", state: "CONFLICT" };
   if (admission.kind === "hold" || admission.kind === "verified") {
     const { state, providerId } = admission.receipt;
+    if (admission.kind === "verified" && state === "VERIFIED" && providerId && reconcileVerified === true) {
+      const readback = await bounded(() => verify(providerId, intent), timeoutMs);
+      if (readback.kind === "returned" && readback.value === true)
+        return { kind: "verified", state: "VERIFIED", providerId, reused: true };
+      return { kind: "hold", reason: "verification_not_confirmed", state, providerId };
+    }
     if (state === "PROVIDER_ACK" && providerId)
       return { kind: "verification_pending", state, providerId };
     return { kind: "hold", reason: "existing_receipt", state, ...(providerId ? { providerId } : {}) };
@@ -101,6 +113,13 @@ export async function executeWidgetCreate<T>(options: WidgetCreateOptions<T>): P
     return { kind: "hold", reason: "admission_refused" };
 
   const { lease } = admission;
+  if (beforeCreate) {
+    const checked = await bounded(() => beforeCreate!(intent), timeoutMs);
+    if (checked.kind !== "returned" || checked.value !== undefined) {
+      const code = checked.kind === "returned" && typeof checked.value === "string" && /^[a-z_]{1,80}$/.test(checked.value) ? checked.value : "dashboard_layout_unavailable";
+      return { kind: "hold", reason: "preflight_refused", state: "PREPARED", preflightCode: code };
+    }
+  }
   try {
     if (ledger.markCallStarted(scope, key, fingerprint, lease).kind !== "call_allowed")
       return { kind: "hold", reason: "call_not_allowed" };

@@ -1,5 +1,5 @@
 import type { ProtectedMutationReply, ProtectedMutationOperation } from "../coordination/protected-mutation-client.js";
-import { canonicalId, MAX_MUTATION_FRAME_BYTES, canonicalGatewayWidgetIntent, MUTATION_OPERATION } from "./protocol.js";
+import { canonicalId, MAX_MUTATION_FRAME_BYTES, canonicalGatewayWidgetIntent, canonicalTypedGatewayWidgetRequest, matchResolvedTypedIntent, MUTATION_OPERATION, TYPED_MUTATION_OPERATION } from "./protocol.js";
 import type { AuthenticatedPipePeer, createMutationHandler } from "./service.js";
 import { fingerprintWidgetIntent } from "../coordination/widget-identity.js";
 
@@ -26,22 +26,33 @@ export function createGatewayFrameHandler(handler: ReturnType<typeof createMutat
     const correlation = canonicalId(raw.correlation_id);
     if (raw.version !== 1 || !operations.includes(operation) || typeof key !== "string" || !key.trim() || key.length > 256 || !correlation || typeof raw.correlation_id !== "string") return;
     const envelope = { version: 1 as const, operation, idempotency_key: key, correlation_id: raw.correlation_id };
-    const intent = canonicalGatewayWidgetIntent(operation, raw.payload);
-    if (!intent || (operation !== "create_view" && operation !== "ensure_dashboard_widget")) return { ...envelope, state: "refused" };
-    const fingerprint = fingerprintWidgetIntent(intent).fingerprint.sha256;
-    const workerFrame = Buffer.from(JSON.stringify({ version: 1, operation: MUTATION_OPERATION, payload: intent, idempotency_key: fingerprint, correlation_id: correlation }));
+    const resolvedInput = canonicalGatewayWidgetIntent(operation, raw.payload);
+    const typed = resolvedInput ? undefined : canonicalTypedGatewayWidgetRequest(operation, raw.payload);
+    if ((!resolvedInput && !typed) || (operation !== "create_view" && operation !== "ensure_dashboard_widget")) return { ...envelope, state: "refused" };
+    let intent = resolvedInput;
+    let fingerprint = resolvedInput ? fingerprintWidgetIntent(resolvedInput).fingerprint.sha256 : undefined;
+    const workerFrame = Buffer.from(JSON.stringify({ version: 1, operation: typed ? TYPED_MUTATION_OPERATION : MUTATION_OPERATION,
+      payload: typed ? { ...typed.base, where: typed.where } : intent, idempotency_key: typed ? typed.requestFingerprint : fingerprint, correlation_id: correlation }));
     try {
       const answer = await handler(peer, workerFrame, { operation, key });
-      if (answer.correlation_id === correlation && answer.result.kind === "hold" && answer.result.reason === "caller_key_refused") return { ...envelope, state: "refused" };
+      if (answer.correlation_id === correlation && answer.result.kind === "hold" && (answer.result.reason === "caller_key_refused" || answer.result.reason === "typed_resolution_refused")) return { ...envelope, state: "refused" };
+      if (typed) {
+        if (answer.request_fingerprint !== typed.requestFingerprint || !answer.resolved_intent) return { ...envelope, state: "hold" };
+        fingerprint = fingerprintWidgetIntent(answer.resolved_intent).fingerprint.sha256;
+        intent = matchResolvedTypedIntent(typed, answer.resolved_intent, fingerprint);
+      }
+      if (!intent || !fingerprint) return { ...envelope, state: "hold" };
       if (key !== fingerprint && answer.caller_key_bound !== true) return { ...envelope, state: "hold" };
+      if (answer.correlation_id === correlation && answer.result.kind === "hold" && answer.result.reason === "preflight_refused" && answer.result.state === "PREPARED")
+        return { ...envelope, state: "refused", refusal_code: answer.result.preflightCode };
       if (answer.correlation_id !== correlation || answer.result.kind !== "verified" || answer.result.state !== "VERIFIED") return { ...envelope, state: "hold" };
       const providerId = canonicalId(answer.result.providerId);
       if (!providerId) return { ...envelope, state: "hold" };
       const widget = { id: uuid(providerId), name: intent.name, type: intent.type, dashboard_view_id: intent.view_id, data_source_id: intent.data_source_id };
       // The ledger is keyed by the approved intent fingerprint, not by a
       // synthetic receipt UUID. Arbitrary caller keys require durable binding.
-      return { ...envelope, state: "settled", receipt_fingerprint: fingerprint, ...(answer.caller_key_bound ? { caller_key_bound: true as const } : {}), result: { ok: true,
-        data: operation === "ensure_dashboard_widget" ? { action: "created", verified: true, widget } : widget } };
+      return { ...envelope, state: "settled", receipt_fingerprint: fingerprint, ...(answer.caller_key_bound ? { caller_key_bound: true as const } : {}), ...(typed ? { resolved_intent: intent, request_fingerprint: typed.requestFingerprint } : {}), result: { ok: true,
+        data: operation === "ensure_dashboard_widget" ? { action: answer.result.reused ? "existing" : "created", verified: true, widget } : widget } };
     } catch { return { ...envelope, state: "hold" }; }
   };
 }

@@ -146,3 +146,37 @@ CREATE, but backup/restore and rollback of either store must be coordinated.
 Advanced, composite and batch operations are still unsupported, the production
 transport remains unbound, and the SCM project remains a library. No local
 provider fallback or weakening of old regression assertions is permitted.
+## Worker-owned legacy widget checkpoint
+
+The authenticated worker now accepts bounded resolved single-widget intents
+including raw filters, sorts, quick filters, configuration and placement. Pure
+property-alias/settings comparison helpers were recovered from PR39 parent
+88ce735, not its gateway mutation handlers. Before granting CALL_STARTED, the
+existing durable per-Dashboard reservation protects a read-only layout check:
+strict native membership, 12-widget/four-per-row capacity, placement bounds,
+normalized same-name conflicts, and source schema availability. A failed or
+late read leaves a PREPARED fence; no CREATE permit or automatic retry. This
+conservative refusal still requires operator reconciliation before a new write.
+
+Typed `where` has a distinct raw request fingerprint. Only a verified worker
+identity and approved target may retrieve the source schema; compileWhere
+uses the declared properties. The resolved CREATE fingerprint must be explicitly
+approved, and the caller key binds to the resolved intent in the separate
+store. Recompile under the durable reservation; changed resolution refuses
+admission. Gateway validates raw fingerprint, resolved body fingerprint and
+non-filter target fields against the authenticated worker witness. No gateway
+schema inference or provider CREATE fallback. Typed requests require the
+caller-key store, and the binding defines semantic resolved identity, not a
+permanent ledger of every equivalent raw filter spelling.
+
+Verification compares native provider UUID, target/source, name/type, unique
+membership, requested row placement, filters/sorts/quick filters and requested
+configuration using the authenticated source schema. Existing VERIFIED receipts
+may be returned as existing only through a fresh read-only provider check in
+ensure_dashboard_widget. No automatic adoption of an unreceipted native widget,
+no replay of PROVIDER_ACK/AMBIGUOUS and no automatic fence release. The actual
+provider adapter disables SDK retries and limits native routes to identity,
+view and data-source reads and view CREATE. The legacy composite operations
+(apply_dashboard_manifest, reconcile_dashboard, render_visual_component), batch
+writes, dual JSON phase migration, production service activation, provider
+credential isolation and full acceptance remain HOLD. No live writes tested.

@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { CallerKeyBindings, DashboardWidgetReceipts, validCallerMutationKey, type CallerKeyOperation } from "../coordination/dashboard-widget-receipts.js";
 import { executeWidgetCreate, type WidgetCreateResult } from "../coordination/widget-create-protocol.js";
-import { parseWidgetReceiptScope } from "../coordination/widget-identity.js";
-import { canonicalId, parseMutationFrame, type WidgetIntent } from "./protocol.js";
+import { parseWidgetReceiptScope, fingerprintWidgetIntent } from "../coordination/widget-identity.js";
+import { canonicalId, parseMutationFrame, parseTypedMutationFrame, matchResolvedTypedIntent, type WidgetIntent } from "./protocol.js";
 
 // These are trusted host-side dependencies, NOT serialized IPC fields.
 // No listener/SCM entrypoint is provided until Windows and provider custody
@@ -13,6 +13,9 @@ export type AuthenticatedPipePeer = Readonly<{
 export type ServiceProvider = Readonly<{
   identity: () => Promise<unknown>;
   createWidget: (intent: WidgetIntent) => Promise<unknown>;
+  beforeCreate?: (intent: WidgetIntent) => Promise<string | undefined>;
+  reconcileVerified?: true;
+  resolveWhere?: (intent: WidgetIntent, where: Readonly<Record<string, unknown>>) => Promise<unknown>;
   verifyWidget: (id: string, intent: WidgetIntent) => Promise<boolean>;
 }>;
 export type ServicePolicy = Readonly<{
@@ -21,10 +24,12 @@ export type ServicePolicy = Readonly<{
   approvedIntentFingerprints: readonly string[];
 }>;
 type Denial = "invalid_frame" | "unauthorized_peer" | "policy_denied" |
-  "identity_unavailable" | "identity_mismatch" | "service_unavailable" | "caller_key_refused";
+  "identity_unavailable" | "identity_mismatch" | "service_unavailable" | "caller_key_refused" | "typed_resolution_refused";
 export type MutationResponse = Readonly<{
   correlation_id?: string;
   caller_key_bound?: true;
+  resolved_intent?: WidgetIntent;
+  request_fingerprint?: string;
   result: WidgetCreateResult | { kind: "hold"; reason: Denial };
 }>;
 const sid = /^S-1-5-80-(?:[0-9]{1,10}-){4}[0-9]{1,10}$/;
@@ -51,19 +56,25 @@ export function createMutationHandler(deps: Readonly<{
   // provider identity assertions or provider acknowledgments are accepted.
   const identity = provider.identity.bind(provider);
   const create = provider.createWidget.bind(provider);
+  const beforeCreate = provider.beforeCreate?.bind(provider);
+  const reconcileVerified = provider.reconcileVerified === true;
+  const resolveWhere = provider.resolveWhere?.bind(provider);
   const verify = provider.verifyWidget.bind(provider);
   return async (peer: AuthenticatedPipePeer | undefined, frame: Uint8Array,
     caller?: Readonly<{ key: string; operation: CallerKeyOperation }>): Promise<MutationResponse> => {
     if (!peer || peer.transport !== "windows_named_pipe" || peer.remote !== false || peer.sid !== gatewaySid)
       return { result: { kind: "hold", reason: "unauthorized_peer" } };
-    const request = parseMutationFrame(frame);
-    if (!request) return { result: { kind: "hold", reason: "invalid_frame" } };
-    const { correlation_id, payload, idempotency_key } = request;
+    const request = parseMutationFrame(frame), typed = request ? undefined : parseTypedMutationFrame(frame, caller?.operation);
+    if (!request && !typed) return { result: { kind: "hold", reason: "invalid_frame" } };
+    const correlation_id = request?.correlation_id ?? typed!.correlation_id;
+    let payload = request?.payload ?? typed!.request.base;
+    let idempotency_key = request?.idempotency_key;
     const deny = (reason: Denial): MutationResponse => ({ correlation_id, result: { kind: "hold", reason } });
     if (payload.view_id !== dashboardId || payload.data_source_id !== dataSourceId ||
-        !approved.has(idempotency_key)) return deny("policy_denied");
+        (idempotency_key !== undefined && !approved.has(idempotency_key))) return deny("policy_denied");
     if (!(ledger instanceof DashboardWidgetReceipts)) return deny("service_unavailable");
     if (callerKeys !== undefined && (!(callerKeys instanceof CallerKeyBindings) || !caller)) return deny("caller_key_refused");
+    if (typed && (!callerKeys || !caller || !resolveWhere)) return deny("typed_resolution_refused");
     if (caller && (!validCallerMutationKey(caller.key) || (caller.operation !== "create_view" && caller.operation !== "ensure_dashboard_widget") ||
         (callerKeys === undefined && caller.key !== idempotency_key))) return deny("caller_key_refused");
     let authenticatedIdentity: unknown;
@@ -81,13 +92,33 @@ export function createMutationHandler(deps: Readonly<{
       const scope = parseWidgetReceiptScope(authenticatedIdentity);
       if (scope.workspaceId !== workspaceId || scope.principalId !== principalId)
         return deny("identity_mismatch");
-      if (callerKeys && caller && callerKeys.bind(scope, caller.key, caller.operation, idempotency_key) !== "bound")
-        return deny("caller_key_refused");
+      // Resolve typed requests only after authenticated identity/target checks.
+      if (typed && resolveWhere) {
+        let resolutionTimer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const candidate = await Promise.race([
+            Promise.resolve().then(() => resolveWhere(typed.request.base, typed.request.where)),
+            new Promise<never>((_, reject) => { resolutionTimer = setTimeout(() => reject(Error("schema deadline")), timeoutMs); }),
+          ]);
+          const fp = fingerprintWidgetIntent(candidate).fingerprint.sha256;
+          const resolved = matchResolvedTypedIntent(typed.request, candidate, fp);
+          if (!resolved || !approved.has(fp)) return deny("typed_resolution_refused");
+          payload = resolved; idempotency_key = fp;
+        } catch { return deny("typed_resolution_refused"); }
+        finally { if (resolutionTimer !== undefined) clearTimeout(resolutionTimer); }
+      }
+      if (!idempotency_key || !approved.has(idempotency_key)) return deny("policy_denied");
+      if (callerKeys && caller && callerKeys.bind(scope, caller.key, caller.operation, idempotency_key) !== "bound") return deny("caller_key_refused");
     } catch { return deny("identity_mismatch"); }
     try {
+      const guardedCheck = typed && resolveWhere ? async (intent: WidgetIntent) => {
+        const resolved = await resolveWhere(typed.request.base, typed.request.where);
+        if (!matchResolvedTypedIntent(typed.request, resolved, idempotency_key)) return "view_filter_schema_unavailable";
+        return beforeCreate?.(intent);
+      } : beforeCreate;
       const result = await executeWidgetCreate({ ledger, authenticatedIdentity,
-        intent: payload, owner: randomUUID(), timeoutMs, create, verify });
-      return { correlation_id, result, ...(callerKeys && caller ? { caller_key_bound: true as const } : {}) };
+        intent: payload, owner: randomUUID(), timeoutMs, create, verify, beforeCreate: guardedCheck, reconcileVerified: reconcileVerified && caller?.operation === "ensure_dashboard_widget" });
+      return { correlation_id, result, ...(callerKeys && caller ? { caller_key_bound: true as const } : {}), ...(typed ? { resolved_intent: payload, request_fingerprint: typed.request.requestFingerprint } : {}) };
     } catch { return deny("service_unavailable"); }
   };
 }
