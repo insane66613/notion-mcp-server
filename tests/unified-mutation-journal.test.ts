@@ -10,11 +10,11 @@ import { CommitOutcomeUnknown } from "../src/coordination/unified-mutation-journ
 import { UnifiedMutationJournal, type JournalOptions, type MigrationWitness } from "../src/coordination/unified-mutation-journal.js";
 const id = () => randomUUID().replace(/-/g, "");
 const hash = (s:string) => createHash("sha256").update(s).digest("hex");
-function setup(historical=false) {
+function setup(historical=false, targetClaims:Record<string,string>={}) {
   const dir=realpathSync.native(mkdtempSync(path.join(tmpdir(),"pr39-v4-journal-")));
   const scope={workspaceId:id(),principalId:id()},file=path.join(dir,"journal.sqlite");
   const data={version:1,hash_salt:"operator-evidence-01234567890123456789",
-    entries:historical?{[hash("old")]:{state:"indeterminate",downstream_write_count:118}}:{},target_claims:{}};
+    entries:historical?{[hash("old")]:{state:"indeterminate",downstream_write_count:118}}:{},target_claims:targetClaims};
   const rawLegacy=Buffer.from(JSON.stringify(data,null,2)+"\n");
   const proof:MigrationWitness={rawLegacy,sha256:hash(rawLegacy.toString("utf8")),
     count:historical?1:0,verifyComplete:()=>true};
@@ -317,5 +317,33 @@ it("rejects altered legacy history and does not initialize any successor file",(
     const newFile=path.join(path.dirname(f.file),"tampered.sqlite");
     expect(UnifiedMutationJournal.open({...f.options("initialize",fake),databasePath:newFile})).toMatchObject({kind:"refused"});
     expect(()=>readFileSync(newFile)).toThrow();
+  }finally{f.dispose();}
+});
+
+// Migration provenance must account for reserved targets independently of the
+// recorded operation count; a zero-entry snapshot is not necessarily clear.
+it("fences legacy target claims even when the operation-entry count is zero",()=>{
+  const f=setup(false,{"reserved-target":"historical-claim"});
+  try {
+    expect(f.journal.inspect(f.scope,"alpha")).toMatchObject({legacyBlocked:true});
+    expect(f.journal.admit(f.intent())).toMatchObject({kind:"hold",reason:"unreconciled_legacy_history"});
+    const reopened=f.reopen();
+    try {expect(reopened.admit(f.intent("fresh"))).toMatchObject({kind:"hold",reason:"unreconciled_legacy_history"});}
+    finally {reopened.close();}
+  } finally {f.dispose();}
+});
+it("refuses malformed or absent legacy target-claim inventory before creating a journal",()=>{
+  const f=setup();
+  try {
+    for(const [index,claims] of [undefined,null,[],true] .entries()){
+      const legacy=JSON.parse(f.proof.rawLegacy.toString("utf8"));
+      if(claims===undefined)delete legacy.target_claims;else legacy.target_claims=claims;
+      const rawLegacy=Buffer.from(JSON.stringify(legacy,null,2)+"\n");
+      const file=path.join(path.dirname(f.file),`invalid-claims-${index}.sqlite`);
+      const result=UnifiedMutationJournal.open({...f.options("initialize"),databasePath:file,
+        migration:{...f.proof,rawLegacy,sha256:hash(rawLegacy.toString("utf8"))}});
+      expect(result.kind).toBe("refused");
+      expect(()=>readFileSync(file)).toThrow();
+    }
   }finally{f.dispose();}
 });

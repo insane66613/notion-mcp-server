@@ -60,7 +60,7 @@ function fileWitness(file: string): string {
   for (const suffix of ["-wal", "-shm", "-journal"]) if (existsSync(file + suffix)) throw Error("unexpected SQLite sidecar");
   return String(st.dev) + ":" + String(st.ino);
 }
-function validateLegacy(proof: MigrationWitness | undefined): { sha: string; count: number } {
+function validateLegacy(proof: MigrationWitness | undefined): { sha: string; count: number; fenced: boolean } {
   if (!proof || !Buffer.isBuffer(proof.rawLegacy) || proof.rawLegacy.length > 64 * 1024 * 1024 ||
       !hex(proof.sha256) || hash(proof.rawLegacy) !== proof.sha256 ||
       !Number.isSafeInteger(proof.count) || proof.count < 0 ||
@@ -69,9 +69,13 @@ function validateLegacy(proof: MigrationWitness | undefined): { sha: string; cou
   const raw = JSON.parse(proof.rawLegacy.toString("utf8")) as Record<string, unknown>;
   if (!raw || raw.version !== 1 || !raw.entries || typeof raw.entries !== "object" ||
       Array.isArray(raw.entries) || Object.keys(raw.entries).length !== proof.count ||
+      !raw.target_claims || typeof raw.target_claims !== "object" || Array.isArray(raw.target_claims) ||
       !proof.rawLegacy.equals(Buffer.from(JSON.stringify(raw, null, 2) + "\n")))
     throw Error("legacy history incomplete");
-  return { sha: proof.sha256, count: proof.count };
+  // Target claims can fence a mutation even when no operation entry survives.
+  // The entry count alone is not proof that historical provider effects are clear.
+  return { sha: proof.sha256, count: proof.count,
+    fenced: proof.count > 0 || Object.keys(raw.target_claims).length > 0 };
 }
 export class UnifiedMutationJournal {
   private usable = true;
@@ -96,7 +100,7 @@ export class UnifiedMutationJournal {
         for (const statement of ddl) db.exec(statement);
         db.exec("PRAGMA application_id=" + APP_ID + "; PRAGMA user_version=" + VERSION);
         db.prepare("INSERT INTO mutation_meta VALUES(1,?,?)").run(migration.sha, migration.count);
-        if (migration.count !== 0) db.prepare("INSERT INTO migration_fences VALUES('*','*','*',?,'unreconciled_legacy_history')").run(migration.sha);
+        if (migration.fenced) db.prepare("INSERT INTO migration_fences VALUES('*','*','*',?,'unreconciled_legacy_history')").run(migration.sha);
       }
       const journal = new UnifiedMutationJournal(db, options, file, witness);
       journal.checkSchema();
