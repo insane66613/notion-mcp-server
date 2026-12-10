@@ -36,17 +36,42 @@ function validWindowsName(relativePath) {
       throw Error("Windows filesystem name collision or invalid segment");
   }
 }
+function sameNode(a,b) { return a.dev===b.dev&&a.ino===b.ino&&a.mode===b.mode; }
+function stableFileBytes(file) {
+  const before=lstatSync(file);
+  if(!before.isFile()||before.isSymbolicLink())throw Error("metadata file unavailable");
+  const fd=openSync(file,constants.O_RDONLY|(constants.O_NOFOLLOW??0));
+  try{
+    const opened=fstatSync(fd);
+    if(!opened.isFile()||opened.size>256*1024*1024||!sameNode(before,opened))
+      throw Error("metadata file identity mismatch");
+    const bytes=readFileSync(fd);
+    const after=lstatSync(file);
+    if(!sameNode(opened,after)||bytes.length!==opened.size||after.isSymbolicLink())
+      throw Error("metadata file changed during read");
+    return bytes;
+  }finally{closeSync(fd);}
+}
 export function inventory(directory,maxFiles=10000) {
   const root=checkedPath(directory,"inventory");
   if (!lstatSync(root).isDirectory()) throw Error("not a directory");
   const files=[];
   function visit(dir) {
+    const prior=lstatSync(dir);
+    if(!prior.isDirectory()||prior.isSymbolicLink())throw Error("inventory directory identity changed");
+    const canonical=realpathSync.native(dir);
+    if(!same(canonical,dir))throw Error("inventory directory symlink or junction refused");
     for(const entry of readdirSync(dir,{withFileTypes:true})) {
       const full=join(dir,entry.name);
       if(entry.isSymbolicLink()) throw Error("symbolic-link inventory refused");
       if(entry.isDirectory()) {
-        if(lstatSync(full).isSymbolicLink())throw Error("symbolic-link inventory refused");
-        visit(full);continue;
+        const childStart=lstatSync(full);
+        if(!childStart.isDirectory()||childStart.isSymbolicLink())throw Error("inventory directory identity changed");
+        visit(full);
+        const childEnd=lstatSync(full);
+        if(!sameNode(childStart,childEnd)||!childEnd.isDirectory()||childEnd.isSymbolicLink())
+          throw Error("inventory directory changed during traversal");
+        continue;
       }
       if(!entry.isFile())throw Error("nonregular inventory entry");
       const rel=relative(root,full).replaceAll("\\","/");
@@ -69,6 +94,10 @@ export function inventory(directory,maxFiles=10000) {
       files.push({path:rel,bytes:bytes.length,sha256:digest(bytes)});
       if(files.length>maxFiles)throw Error("inventory limit exceeded");
     }
+    const after=lstatSync(dir);
+    if(!sameNode(prior,after)||!after.isDirectory()||after.isSymbolicLink()||
+       !same(realpathSync.native(dir),canonical))
+      throw Error("inventory directory changed during traversal");
   }
   visit(root);
   files.sort((a,b)=>a.path<b.path?-1:a.path>b.path?1:0);
@@ -88,8 +117,10 @@ export function composeFullCandidate({repo,build,native,output,head}) {
   if(!SHA.test(tree))throw Error("source tree unavailable");
   const packageFile=join(sourceRoot,"package.json");
   const serviceFile=join(sourceRoot,"native/protected-mutation-pipe/ScmServiceDispatcher.cs");
-  const packageVersion=JSON.parse(readFileSync(packageFile,"utf8")).version;
-  const serviceCode=readFileSync(serviceFile,"utf8");
+  const packageBytes=stableFileBytes(packageFile);
+  const serviceBytes=stableFileBytes(serviceFile);
+  const packageVersion=JSON.parse(packageBytes.toString("utf8")).version;
+  const serviceCode=serviceBytes.toString("utf8");
   const serviceMatch=/public const string ServiceName = "([A-Za-z0-9._-]+)";/.exec(serviceCode);
   if(packageVersion!=="3.6.1"||serviceMatch?.[1]!=="NotionAwkoyDashboardMutation")
     throw Error("source metadata not supported by this preflight");
@@ -99,15 +130,19 @@ export function composeFullCandidate({repo,build,native,output,head}) {
   const nativeFilenamePresent=nativeFiles.some(f=>f.path==="NotionAwkoyDashboardMutation.exe");
   const target=resolve(output);
   const parent=checkedPath(dirname(target),"manifest output");
-  if(existsSync(target)||same(parent,sourceRoot)||childOf(sourceRoot,parent))
+  const parentWitness=lstatSync(parent);
+  if(!parentWitness.isDirectory()||parentWitness.isSymbolicLink()||
+     existsSync(target)||same(parent,sourceRoot)||childOf(sourceRoot,parent))
     throw Error("manifest output must be new and outside source");
-  validWindowsName(target.substring(target.lastIndexOf(sep)+1));
+  const filename=target.substring(target.lastIndexOf(sep)+1);
+  validWindowsName(filename);
+  const canonicalTarget=join(parent,filename);
   const report={
     schema:"notionawkoy-pr39-worker-candidate-inventory-v2",
     status:"SOURCE_CANDIDATE_ONLY",
     source_sha:head,source_tree:tree,
-    source_metadata_sha256:{package_json:digest(readFileSync(packageFile)),
-      scm_service_source:digest(readFileSync(serviceFile))},
+    source_metadata_sha256:{package_json:digest(packageBytes),
+      scm_service_source:digest(serviceBytes)},
     package_version:packageVersion,service_name:serviceMatch[1],
     compiled_build:compiled,native_artifacts:nativeFiles,
     compiled_count:compiled.length,native_count:nativeFiles.length,
@@ -125,8 +160,22 @@ export function composeFullCandidate({repo,build,native,output,head}) {
     ]
   };
   const payload=Buffer.from(JSON.stringify(report,null,2)+"\n");
-  const fd=openSync(target,constants.O_CREAT|constants.O_EXCL|constants.O_WRONLY,0o600);
-  try {writeSync(fd,payload);fsyncSync(fd);}finally {closeSync(fd);}
+  if(!sameNode(parentWitness,lstatSync(parent))||
+     !same(checkedPath(parent,"manifest output"),parent))
+     throw Error("manifest parent identity changed");
+  const fd=openSync(canonicalTarget,constants.O_CREAT|constants.O_EXCL|constants.O_WRONLY,0o600);
+  try {
+    let written=0;
+    while(written<payload.length) {
+      const count=writeSync(fd,payload,written,payload.length-written);
+      if(count<=0)throw Error("manifest write failed");
+      written+=count;
+    }
+    fsyncSync(fd);
+  }finally {closeSync(fd);}
+  if(!sameNode(parentWitness,lstatSync(parent))||
+     !same(checkedPath(parent,"manifest output"),parent))
+     throw Error("manifest parent identity changed after write");
   return {report,sha256:digest(payload)};
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href) {

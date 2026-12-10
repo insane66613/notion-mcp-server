@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
 import { composeFullCandidate, inventory } from "../scripts/compose-full-native-release.mjs";
 
 const head=execFileSync("git",["rev-parse","HEAD"],{encoding:"utf8"}).trim();
@@ -101,6 +102,35 @@ describe("PR39 worker candidate inventory is never release approval",()=>{
       expect(result.report.build_source_verified).toBe(false);
       expect(result.report.activation_authorized).toBe(false);
     }finally{rmSync(build,{recursive:true,force:true});f.dispose();}
+  });
+  it("rejects reserved Windows output names before opening any file",()=>{
+    const f=temp();try{
+      for(const bad of ["CON.txt","NUL","COM1.log","LPT9","trailing.","name?.json"]) {
+        expect(()=>composeFullCandidate({
+          repo:process.cwd(),build:resolve("build"),native:"-",
+          output:join(f.root,bad),head
+        })).toThrow("Windows filesystem name collision");
+      }
+    }finally{f.dispose();}
+  });
+  it("refuses a directory swapped for a junction between traversal checks",async()=>{
+    const f=temp();
+    const native=join(f.root,"native"),sub=join(native,"sub");
+    const outside=join(f.root,"outside");
+    const injectedFile=join(process.cwd(),".pr39-race-test-"+randomUUID()+".mjs");
+    try {
+      mkdirSync(native);mkdirSync(sub);mkdirSync(outside);
+      writeFileSync(join(sub,"real.dll"),"original");
+      writeFileSync(join(outside,"foreign.dll"),"foreign");
+      const source=readFileSync(resolve("scripts/compose-full-native-release.mjs"),"utf8");
+      const targetLine="        visit(full);";
+      expect(source.split(targetLine)).toHaveLength(2);
+      const replacement="        renameSync(full,full+'.original'); symlinkSync("+JSON.stringify(outside)+",full,'junction');\n"+targetLine;
+      const injected="import {renameSync,symlinkSync} from 'node:fs';\n"+source.replace(targetLine,replacement);
+      writeFileSync(injectedFile,injected);
+      const loaded=await import(pathToFileURL(injectedFile).href);
+      expect(()=>loaded.inventory(native)).toThrow(/identity changed|symlink|junction/);
+    }finally{rmSync(injectedFile,{force:true});f.dispose();}
   });
   it("rejects a non-NFC filename on the Windows target",()=>{
     const f=temp();try{
