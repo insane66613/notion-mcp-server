@@ -1,6 +1,7 @@
 import type { ProtectedMutationReply, ProtectedMutationOperation } from "../coordination/protected-mutation-client.js";
-import { canonicalId, MAX_MUTATION_FRAME_BYTES, minimalGatewayWidgetIntent, MUTATION_OPERATION } from "./protocol.js";
+import { canonicalId, MAX_MUTATION_FRAME_BYTES, canonicalGatewayWidgetIntent, MUTATION_OPERATION } from "./protocol.js";
 import type { AuthenticatedPipePeer, createMutationHandler } from "./service.js";
+import { fingerprintWidgetIntent } from "../coordination/widget-identity.js";
 
 const operations: readonly ProtectedMutationOperation[] = ["create_view", "ensure_dashboard_widget", "apply_dashboard_manifest", "reconcile_dashboard", "render_visual_component"];
 const uuid = (id: string) => `${id.slice(0, 8)}-${id.slice(8, 12)}-${id.slice(12, 16)}-${id.slice(16, 20)}-${id.slice(20)}`;
@@ -25,18 +26,21 @@ export function createGatewayFrameHandler(handler: ReturnType<typeof createMutat
     const correlation = canonicalId(raw.correlation_id);
     if (raw.version !== 1 || !operations.includes(operation) || typeof key !== "string" || !key.trim() || key.length > 256 || !correlation || typeof raw.correlation_id !== "string") return;
     const envelope = { version: 1 as const, operation, idempotency_key: key, correlation_id: raw.correlation_id };
-    const intent = minimalGatewayWidgetIntent(operation, raw.payload, key);
-    if (!intent) return { ...envelope, state: "refused" };
-    const workerFrame = Buffer.from(JSON.stringify({ version: 1, operation: MUTATION_OPERATION, payload: intent, idempotency_key: key, correlation_id: correlation }));
+    const intent = canonicalGatewayWidgetIntent(operation, raw.payload);
+    if (!intent || (operation !== "create_view" && operation !== "ensure_dashboard_widget")) return { ...envelope, state: "refused" };
+    const fingerprint = fingerprintWidgetIntent(intent).fingerprint.sha256;
+    const workerFrame = Buffer.from(JSON.stringify({ version: 1, operation: MUTATION_OPERATION, payload: intent, idempotency_key: fingerprint, correlation_id: correlation }));
     try {
-      const answer = await handler(peer, workerFrame);
+      const answer = await handler(peer, workerFrame, { operation, key });
+      if (answer.correlation_id === correlation && answer.result.kind === "hold" && answer.result.reason === "caller_key_refused") return { ...envelope, state: "refused" };
+      if (key !== fingerprint && answer.caller_key_bound !== true) return { ...envelope, state: "hold" };
       if (answer.correlation_id !== correlation || answer.result.kind !== "verified" || answer.result.state !== "VERIFIED") return { ...envelope, state: "hold" };
       const providerId = canonicalId(answer.result.providerId);
       if (!providerId) return { ...envelope, state: "hold" };
       const widget = { id: uuid(providerId), name: intent.name, type: intent.type, dashboard_view_id: intent.view_id, data_source_id: intent.data_source_id };
       // The ledger is keyed by the approved intent fingerprint, not by a
-      // synthetic receipt UUID. The original caller key is exactly that hash.
-      return { ...envelope, state: "settled", receipt_fingerprint: key, result: { ok: true,
+      // synthetic receipt UUID. Arbitrary caller keys require durable binding.
+      return { ...envelope, state: "settled", receipt_fingerprint: fingerprint, ...(answer.caller_key_bound ? { caller_key_bound: true as const } : {}), result: { ok: true,
         data: operation === "ensure_dashboard_widget" ? { action: "created", verified: true, widget } : widget } };
     } catch { return { ...envelope, state: "hold" }; }
   };

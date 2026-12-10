@@ -438,3 +438,95 @@ export class DashboardWidgetReceipts {
     return this.transition(scope, key, fp, held, "CALL_STARTED", "AMBIGUOUS");
   }
 }
+
+// Separate, explicitly provisioned store. Do not change or implicitly upgrade
+// the existing v2 receipt database. An immutable binding is committed BEFORE
+// receipt admission; a crash between stores cannot authorize a second CREATE.
+// Production provisioning must reconcile historical caller keys and pin BOTH
+// database identities. Missing/replaced/ambiguous storage fails closed.
+const BINDING_APP_ID = 0x574b4231;
+const bindingDDL = `CREATE TABLE caller_key_bindings (
+  workspace TEXT NOT NULL, principal TEXT NOT NULL, key_digest TEXT NOT NULL,
+  operation TEXT NOT NULL CHECK(operation IN ('create_view','ensure_dashboard_widget')),
+  fingerprint TEXT NOT NULL, PRIMARY KEY(workspace,principal,key_digest)
+) WITHOUT ROWID`;
+export type CallerKeyOperation = "create_view" | "ensure_dashboard_widget";
+export type CallerKeyBindingResult = "bound" | "conflict" | "unavailable";
+export function validCallerMutationKey(key: unknown): key is string {
+  return typeof key === "string" && key.length <= 256 && !!key.trim() &&
+    !/\p{C}/u.test(key) && Buffer.from(key, "utf8").toString("utf8") === key;
+}
+export class CallerKeyBindings {
+  private usable = true;
+  private readonly db: DatabaseSync;
+  private readonly options: LedgerOptions;
+  private readonly fileId: string;
+  private constructor(db: DatabaseSync, options: LedgerOptions, fileId: string) {
+    this.db = db; this.options = options; this.fileId = fileId;
+  }
+  static open(options: LedgerOptions): { kind: "opened"; store: CallerKeyBindings } | Refusal {
+    const SQLite = loadSQLite();
+    if (!SQLite) return refused("unsupported_runtime");
+    let db: DatabaseSync | undefined;
+    try {
+      if (!options || typeof options.verifyScope !== "function" || typeof options.verifyLocalPath !== "function" ||
+          (options.mode !== undefined && options.mode !== "open" && options.mode !== "initialize")) return refused("invalid_input_or_scope");
+      const fixed = { ...options };
+      const file = canonicalPath(fixed.databasePath, fixed.verifyLocalPath);
+      checkSidecars(file);
+      // Explicit offline initialization only; runtime open never creates a file.
+      if (fixed.mode === "initialize") closeSync(openSync(file, "wx", 0o600));
+      const fileId = fileIdentity(file);
+      db = new SQLite(file);
+      db.exec("PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF; BEGIN IMMEDIATE");
+      if (fixed.mode === "initialize") db.exec(bindingDDL + `; PRAGMA application_id=${BINDING_APP_ID}; PRAGMA user_version=1`);
+      const store = new CallerKeyBindings(db, fixed, fileId);
+      store.checkSchema();
+      if (db.prepare("PRAGMA quick_check").get()?.quick_check !== "ok") throw Error("binding integrity check failed");
+      db.exec("COMMIT"); store.checkBackend();
+      return { kind: "opened", store };
+    } catch { try { db?.close(); } catch {} return refused("backend_unavailable"); }
+  }
+  private checkBackend(): void {
+    const file = canonicalPath(this.options.databasePath, this.options.verifyLocalPath);
+    if (fileIdentity(file) !== this.fileId) throw Error("binding store replaced");
+    checkSidecars(file);
+  }
+  private checkSchema(): void {
+    const db = this.db;
+    const rows = db.prepare("SELECT name,type,sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name").all();
+    if (db.prepare("PRAGMA application_id").get()?.application_id !== BINDING_APP_ID ||
+        db.prepare("PRAGMA user_version").get()?.user_version !== 1 ||
+        db.prepare("PRAGMA journal_mode").get()?.journal_mode !== "delete" ||
+        db.prepare("PRAGMA synchronous").get()?.synchronous !== 2 ||
+        rows.length !== 1 || rows[0].name !== "caller_key_bindings" || rows[0].type !== "table" || rows[0].sql !== bindingDDL)
+      throw Error("invalid caller-key store schema");
+  }
+  bind(scope: ReceiptScope, key: unknown, operation: CallerKeyOperation, fingerprint: string): CallerKeyBindingResult {
+    let workspace: string, principal: string, keyDigest: string;
+    try {
+      workspace = uuid(scope.workspaceId); principal = uuid(scope.principalId);
+      if (/^0{32}$/.test(workspace) || /^0{32}$/.test(principal) || this.options.verifyScope(Object.freeze({ workspaceId: workspace, principalId: principal })) !== true ||
+          !validCallerMutationKey(key) || (operation !== "create_view" && operation !== "ensure_dashboard_widget") || !/^[a-f0-9]{64}$/.test(fingerprint)) return "unavailable";
+      keyDigest = digest("notionawkoy:caller-mutation-key:v1\0" + key);
+    } catch { return "unavailable"; }
+    if (!this.usable) return "unavailable";
+    try {
+      this.checkBackend(); this.db.exec("BEGIN IMMEDIATE"); this.checkSchema();
+      const row = this.db.prepare("SELECT operation,fingerprint FROM caller_key_bindings WHERE workspace=? AND principal=? AND key_digest=?").get(workspace, principal, keyDigest);
+      let result: CallerKeyBindingResult;
+      if (row) result = row.operation === operation && row.fingerprint === fingerprint ? "bound" : "conflict";
+      else {
+        const inserted = this.db.prepare("INSERT INTO caller_key_bindings (workspace,principal,key_digest,operation,fingerprint) VALUES (?,?,?,?,?)").run(workspace, principal, keyDigest, operation, fingerprint);
+        if (Number(inserted.changes) !== 1) throw Error("binding write unconfirmed");
+        result = "bound";
+      }
+      this.db.exec("COMMIT"); this.checkBackend(); return result;
+    } catch {
+      try { this.db.exec("ROLLBACK"); } catch {}
+      try { this.close(); } catch {}
+      return "unavailable";
+    }
+  }
+  close(): void { if (this.usable) { this.usable = false; this.db.close(); } }
+}

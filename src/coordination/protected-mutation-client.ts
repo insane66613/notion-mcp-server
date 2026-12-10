@@ -22,6 +22,7 @@ export type ProtectedMutationReply = Readonly<{
   state: "settled" | "refused" | "hold";
   receipt_id?: string;
   receipt_fingerprint?: string;
+  caller_key_bound?: true;
   result?: OperationResult | BatchResult;
 }>;
 
@@ -200,7 +201,7 @@ export function createProtectedMutationClient(transport?: ProtectedMutationTrans
       const data = own(result, "data");
       const widget = operation === "ensure_dashboard_widget" ? own(data, "widget") : data;
       const receiptVerified = fingerprint === undefined ? validReceipt(receipt) :
-        receipt === undefined && fingerprint === idempotency_key && !!intent && own(result, "ok") === true &&
+        receipt === undefined && (fingerprint === idempotency_key || own(response, "caller_key_bound") === true) && !!intent && own(result, "ok") === true &&
         (operation !== "ensure_dashboard_widget" || (own(data, "action") === "created" && own(data, "verified") === true)) &&
         validReceipt(own(widget, "id")) && own(widget, "name") === intent.name && own(widget, "type") === intent.type &&
         canonicalId(own(widget, "dashboard_view_id")) === intent.view_id && canonicalId(own(widget, "data_source_id")) === intent.data_source_id;

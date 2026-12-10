@@ -54,7 +54,7 @@ export function parseMutationFrame(frame: Uint8Array): MutationRequest | undefin
 
 // Shared narrow gateway contract. Never discard fields affecting provider intent.
 // False presentation/dry-run flags may be omitted from the mutation intent.
-export function minimalGatewayWidgetIntent(operation: unknown, value: unknown, key: unknown): WidgetIntent | undefined {
+export function canonicalGatewayWidgetIntent(operation: unknown, value: unknown): WidgetIntent | undefined {
   if (operation !== "create_view" && operation !== "ensure_dashboard_widget") return;
   if (!value || typeof value !== "object" || Array.isArray(value)) return;
   const proto = Object.getPrototypeOf(value);
@@ -73,7 +73,11 @@ export function minimalGatewayWidgetIntent(operation: unknown, value: unknown, k
   const name = fields.name;
   if (!view_id || !data_source_id || typeof name !== "string" || !name.trim() || name.length > 256 || /\p{C}/u.test(name) || fields.type !== "table") return;
   const intent = Object.freeze({ view_id, data_source_id, name, type: "table" as const });
-  try { if (key !== fingerprintWidgetIntent(intent).fingerprint.sha256) return; }
+  try { fingerprintWidgetIntent(intent); }
   catch { return; }
   return intent;
+}
+export function minimalGatewayWidgetIntent(operation: unknown, value: unknown, key: unknown): WidgetIntent | undefined {
+  const intent = canonicalGatewayWidgetIntent(operation, value);
+  return intent && key === fingerprintWidgetIntent(intent).fingerprint.sha256 ? intent : undefined;
 }

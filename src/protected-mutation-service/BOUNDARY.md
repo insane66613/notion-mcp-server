@@ -125,3 +125,24 @@ installed .NET 9 reference assemblies and native fixture passed, which does not
 substitute for a reproducible protected release build. Full historical operation
 regressions remain a release blocker; do not weaken legacy assertions to enable
 this partial implementation.
+## Caller-key compatibility checkpoint
+
+An optional, separately provisioned `CallerKeyBindings` store binds the original
+caller key (persisted as a domain-separated hash), authenticated workspace/bot,
+operation and canonical widget intent before the service can admit CREATE.
+Conflicting operation or intent reuse is refused. The schema-v2 mutation ledger
+is unchanged and remains responsible for single-attempt CREATE and ambiguity.
+Both databases must be independently pinned and protected; a missing store is
+never initialized at runtime. Without the explicitly supplied binding store,
+only the original canonical-fingerprint keys are accepted. The worker verifies
+identity and policy before binding, and the gateway checks the correlated
+canonical fingerprint and binding witness from the authenticated service.
+
+The new store is not provisioned in production. Historical JSON keys are salted
+under a different digest contract and cannot be silently converted or discarded;
+operator-reviewed migration and preservation of the original fences remain
+mandatory. A crash between binding and receipt admission cannot grant a second
+CREATE, but backup/restore and rollback of either store must be coordinated.
+Advanced, composite and batch operations are still unsupported, the production
+transport remains unbound, and the SCM project remains a library. No local
+provider fallback or weakening of old regression assertions is permitted.
