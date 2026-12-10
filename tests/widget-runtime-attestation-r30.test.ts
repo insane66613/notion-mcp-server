@@ -3,7 +3,9 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DashboardWidgetReceipts } from "../src/coordination/dashboard-widget-receipts.js";
-import { parseWidgetReceiptScope } from "../src/coordination/widget-identity.js";
+import { fingerprintWidgetIntent, parseWidgetReceiptScope } from "../src/coordination/widget-identity.js";
+import { createMutationHandler } from "../src/protected-mutation-service/service.js";
+import { MUTATION_OPERATION } from "../src/protected-mutation-service/protocol.js";
 import { describe, expect, it, vi } from "vitest";
 import {
   getProtectedDashboardWidgetLedger,
@@ -35,25 +37,34 @@ describe("R30 protected widget runtime admission", () => {
     });
     try {
       if (opened.kind !== "opened") throw new Error("fixture ledger failed to open");
-      const widgetId = randomUUID();
+      const widgetId = randomUUID().replace(/-/g, "");
       let resolve!: (value: typeof principal) => void;
       const me = vi.fn(() => new Promise<typeof principal>(done => { resolve = done; }));
-      const create = vi.fn(async () => widgetId);
+      const create = vi.fn(async (_intent?: unknown) => widgetId);
       const verify = vi.fn(async () => true);
-      const replacement = vi.fn(async () => randomUUID());
-      const initial = { view_id: randomUUID(), data_source_id: randomUUID(), type: "table",
-        name: "Original", filter: { property: "Status", value: "Open" } };
+      const replacement = vi.fn(async (_intent?: unknown) => randomUUID());
+      const initial = { view_id: randomUUID().replace(/-/g, ""),
+        data_source_id: randomUUID().replace(/-/g, ""), type: "table" as const,
+        name: "Original", filter: { property: "Status", status: { equals: "Open" } } };
       const original = structuredClone(initial);
-      const request = { client: { users: { me } } as never, ledger: opened.ledger,
-        intent: initial, create, verify };
-      const pending = guardedDashboardWidgetCreate(request);
-      expect(me).toHaveBeenCalledTimes(1);
+      const fingerprint = fingerprintWidgetIntent(original).fingerprint.sha256;
+      const peer = { transport: "windows_named_pipe" as const, remote: false,
+        sid: "S-1-5-80-100-200-300-400-500" };
+      const provider = { identity: me, createWidget: create, verifyWidget: verify };
+      const worker = createMutationHandler({ ledger: opened.ledger, provider,
+        policy: { gatewaySid: peer.sid, workspaceId: scope.workspaceId,
+          principalId: scope.principalId, dashboardId: original.view_id,
+          dataSourceId: original.data_source_id, approvedIntentFingerprints: [fingerprint] } });
+      const frame = Buffer.from(JSON.stringify({ version: 1, operation: MUTATION_OPERATION,
+        payload: initial, idempotency_key: fingerprint, correlation_id: randomUUID() }));
+      const pending = worker(peer, frame);
+      await vi.waitFor(() => expect(me).toHaveBeenCalledTimes(1));
       initial.name = "Retargeted";
-      initial.filter.value = "Closed";
-      request.create = replacement;
+      initial.filter.status.equals = "Closed";
+      provider.createWidget = replacement;
       resolve(principal);
-      expect(await pending).toMatchObject({ kind: "verified" });
-      expect(create).toHaveBeenCalledExactlyOnceWith(request.client, original);
+      expect(await pending).toMatchObject({ result: { kind: "verified", providerId: widgetId } });
+      expect(create).toHaveBeenCalledExactlyOnceWith(original);
       expect(verify).toHaveBeenCalledTimes(1);
       expect(replacement).not.toHaveBeenCalled();
     } finally {
