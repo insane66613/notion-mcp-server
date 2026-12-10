@@ -22,7 +22,10 @@ export type JournalOptions = Readonly<{
   migration?: MigrationWitness;
 }>;
 export type JournalOpen = { kind: "opened"; journal: UnifiedMutationJournal } |
-  { kind: "refused"; reason: string };
+  { kind: "refused"; reason: string } | { kind: "committed_unknown"; reason: string };
+export class CommitOutcomeUnknown extends Error {
+  constructor() { super("commit_outcome_unknown_requires_reconciliation; do not retry or resend"); this.name = "CommitOutcomeUnknown"; }
+}
 type JobRow = { job_id: string; token: string; state: string; phase_cursor: number;
   phase_count: number; operation: string; fingerprint: string; effect_id: string | null };
 type PhaseRow = { state: string; effect_id: string | null; phase_digest: string };
@@ -37,9 +40,9 @@ const hex = (v: unknown): v is string => typeof v === "string" && /^[a-f0-9]{64}
 const hash = (v: string | Buffer): string => createHash("sha256").update(v).digest("hex");
 const ddl = [
   "CREATE TABLE mutation_meta (id INTEGER PRIMARY KEY CHECK(id=1), legacy_sha TEXT NOT NULL, legacy_count INTEGER NOT NULL CHECK(legacy_count>=0)) STRICT",
-  "CREATE TABLE mutation_jobs (workspace TEXT NOT NULL, principal TEXT NOT NULL, key_digest TEXT NOT NULL, job_id TEXT NOT NULL UNIQUE, token TEXT NOT NULL, operation TEXT NOT NULL, fingerprint TEXT NOT NULL, phase_cursor INTEGER NOT NULL DEFAULT 0, phase_count INTEGER NOT NULL CHECK(phase_count BETWEEN 1 AND 64), state TEXT NOT NULL CHECK(state IN ('PREPARED','CALL_STARTED','VERIFIED','NO_WRITE')), effect_id TEXT, PRIMARY KEY(workspace,key_digest), CHECK((state='VERIFIED' AND effect_id IS NOT NULL) OR (state<>'VERIFIED' AND effect_id IS NULL))) STRICT",
-  "CREATE TABLE mutation_phases (workspace TEXT NOT NULL, key_digest TEXT NOT NULL, phase_index INTEGER NOT NULL CHECK(phase_index BETWEEN 0 AND 63), kind TEXT NOT NULL, phase_digest TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('PREPARED','CALL_STARTED','PROVIDER_ACK','VERIFIED')), effect_id TEXT, PRIMARY KEY(workspace,key_digest,phase_index), FOREIGN KEY(workspace,key_digest) REFERENCES mutation_jobs(workspace,key_digest), CHECK((state IN ('PROVIDER_ACK','VERIFIED') AND effect_id IS NOT NULL) OR (state IN ('PREPARED','CALL_STARTED') AND effect_id IS NULL))) STRICT",
-  "CREATE TABLE migration_fences (workspace TEXT NOT NULL, key_digest TEXT NOT NULL, legacy_sha TEXT NOT NULL, reason TEXT NOT NULL, PRIMARY KEY(workspace,key_digest)) STRICT"
+  "CREATE TABLE mutation_jobs (workspace TEXT NOT NULL, principal TEXT NOT NULL, key_digest TEXT NOT NULL, job_id TEXT NOT NULL UNIQUE, token TEXT NOT NULL, operation TEXT NOT NULL, fingerprint TEXT NOT NULL, phase_cursor INTEGER NOT NULL DEFAULT 0, phase_count INTEGER NOT NULL CHECK(phase_count BETWEEN 1 AND 64), state TEXT NOT NULL CHECK(state IN ('PREPARED','CALL_STARTED','VERIFIED','NO_WRITE')), effect_id TEXT, PRIMARY KEY(workspace,principal,key_digest), CHECK((state='VERIFIED' AND effect_id IS NOT NULL) OR (state<>'VERIFIED' AND effect_id IS NULL))) STRICT",
+  "CREATE TABLE mutation_phases (workspace TEXT NOT NULL, principal TEXT NOT NULL, key_digest TEXT NOT NULL, phase_index INTEGER NOT NULL CHECK(phase_index BETWEEN 0 AND 63), kind TEXT NOT NULL, phase_digest TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('PREPARED','CALL_STARTED','PROVIDER_ACK','VERIFIED')), effect_id TEXT, PRIMARY KEY(workspace,principal,key_digest,phase_index), FOREIGN KEY(workspace,principal,key_digest) REFERENCES mutation_jobs(workspace,principal,key_digest), CHECK((state IN ('PROVIDER_ACK','VERIFIED') AND effect_id IS NOT NULL) OR (state IN ('PREPARED','CALL_STARTED') AND effect_id IS NULL))) STRICT",
+  "CREATE TABLE migration_fences (workspace TEXT NOT NULL, principal TEXT NOT NULL, key_digest TEXT NOT NULL, legacy_sha TEXT NOT NULL, reason TEXT NOT NULL, PRIMARY KEY(workspace,principal,key_digest)) STRICT"
 ] as const;
 
 function validatedPath(o: JournalOptions): string {
@@ -76,6 +79,8 @@ export class UnifiedMutationJournal {
     private readonly file: string, private readonly witness: string) {}
   static open(options: JournalOptions): JournalOpen {
     let db: DatabaseSync | undefined;
+    let commitAttempted = false;
+    let committed = false;
     try {
       const file = validatedPath(options);
       const migration = options.mode === "initialize" ? validateLegacy(options.migration) : undefined;
@@ -91,17 +96,20 @@ export class UnifiedMutationJournal {
         for (const statement of ddl) db.exec(statement);
         db.exec("PRAGMA application_id=" + APP_ID + "; PRAGMA user_version=" + VERSION);
         db.prepare("INSERT INTO mutation_meta VALUES(1,?,?)").run(migration.sha, migration.count);
-        if (migration.count !== 0) db.prepare("INSERT INTO migration_fences VALUES('*','*',?,'unreconciled_legacy_history')").run(migration.sha);
+        if (migration.count !== 0) db.prepare("INSERT INTO migration_fences VALUES('*','*','*',?,'unreconciled_legacy_history')").run(migration.sha);
       }
       const journal = new UnifiedMutationJournal(db, options, file, witness);
       journal.checkSchema();
       if (db.prepare("PRAGMA quick_check").get()?.quick_check !== "ok") throw Error("sqlite integrity check");
+      commitAttempted = true;
       db.exec("COMMIT");
+      committed = true;
       journal.checkBackend();
       return { kind: "opened", journal };
     } catch (error) {
-      try { db?.exec("ROLLBACK"); } catch {}
+      if (!commitAttempted) { try { db?.exec("ROLLBACK"); } catch {} }
       try { db?.close(); } catch {}
+      if (commitAttempted) return { kind: "committed_unknown", reason: committed ? "post_commit_identity_unverified" : "commit_outcome_unknown" };
       return { kind: "refused", reason: error instanceof Error ? error.message : "backend_unavailable" };
     }
   }
@@ -125,16 +133,28 @@ export class UnifiedMutationJournal {
   private tx<T>(work: () => T): T {
     this.checkBackend();
     this.db.exec("BEGIN IMMEDIATE");
+    let commitAttempted = false;
+    let committed = false;
     try {
       this.checkSchema();
       const value = work();
+      commitAttempted = true;
       this.db.exec("COMMIT");
+      committed = true;
       this.checkBackend();
       return value;
     } catch (error) {
+      if (commitAttempted) {
+        this.usable = false;
+        try { this.db.close(); } catch {}
+        throw new CommitOutcomeUnknown();
+      }
       try { this.db.exec("ROLLBACK"); } catch {}
       throw error;
     }
+  }
+  private propagateCommitted(error: unknown): void {
+    if (error instanceof CommitOutcomeUnknown) throw error;
   }
   private scope(scope: MutationScope): MutationScope {
     const normalized = Object.freeze({ workspaceId: uuid(scope.workspaceId), principalId: uuid(scope.principalId) });
@@ -156,20 +176,20 @@ export class UnifiedMutationJournal {
           intent.phases.some(p => !p || typeof p.kind !== "string" || !/^[a-z_]{2,64}$/.test(p.kind) || !hex(p.digest)))
         throw Error("invalid mutation intent");
       return this.tx(() => {
-        if (this.db.prepare("SELECT 1 FROM migration_fences WHERE workspace IN ('*',?) AND key_digest IN ('*',?) LIMIT 1").get(scope.workspaceId,keyDigest))
+        if (this.db.prepare("SELECT 1 FROM migration_fences WHERE workspace IN ('*',?) AND principal IN ('*',?) AND key_digest IN ('*',?) LIMIT 1").get(scope.workspaceId,scope.principalId,keyDigest))
           return { kind:"hold" as const, reason:"unreconciled_legacy_history" };
-        if (this.db.prepare("SELECT 1 FROM mutation_jobs WHERE workspace=? AND key_digest=?").get(scope.workspaceId,keyDigest))
+        if (this.db.prepare("SELECT 1 FROM mutation_jobs WHERE workspace=? AND principal=? AND key_digest=?").get(scope.workspaceId,scope.principalId,keyDigest))
           return { kind:"hold" as const, reason:"immutable_caller_key_already_used" };
         if (this.db.prepare("SELECT 1 FROM mutation_jobs WHERE workspace=? AND state NOT IN ('VERIFIED','NO_WRITE') LIMIT 1").get(scope.workspaceId))
           return { kind:"hold" as const, reason:"prior_mutation_unresolved" };
         const permit: MutationPermit = Object.freeze({ scope, keyDigest, jobId: randomUUID(), token: randomUUID() });
         this.db.prepare("INSERT INTO mutation_jobs (workspace,principal,key_digest,job_id,token,operation,fingerprint,phase_count,state) VALUES (?,?,?,?,?,?,?,?,'PREPARED')")
           .run(scope.workspaceId,scope.principalId,keyDigest,permit.jobId,permit.token,intent.operation,intent.fingerprint,intent.phases.length);
-        const insert = this.db.prepare("INSERT INTO mutation_phases VALUES(?,?,?,?,?,'PREPARED',NULL)");
-        intent.phases.forEach((p,i) => insert.run(scope.workspaceId,keyDigest,i,p.kind,p.digest));
+        const insert = this.db.prepare("INSERT INTO mutation_phases VALUES(?,?,?,?,?,?,'PREPARED',NULL)");
+        intent.phases.forEach((p,i) => insert.run(scope.workspaceId,scope.principalId,keyDigest,i,p.kind,p.digest));
         return { kind:"admitted" as const, permit };
       });
-    } catch { return { kind:"hold", reason:"journal_unavailable_or_invalid" }; }
+    } catch (error) { this.propagateCommitted(error); return { kind:"hold", reason:"journal_unavailable_or_invalid" }; }
   }
   private job(permit: MutationPermit): JobRow | undefined {
     const scope = this.scope(permit.scope);
@@ -177,8 +197,8 @@ export class UnifiedMutationJournal {
       .get(scope.workspaceId,scope.principalId,permit.keyDigest) as JobRow | undefined;
   }
   private phase(permit: MutationPermit,index: number): PhaseRow | undefined {
-    return this.db.prepare("SELECT state,effect_id,phase_digest FROM mutation_phases WHERE workspace=? AND key_digest=? AND phase_index=?")
-      .get(permit.scope.workspaceId,permit.keyDigest,index) as PhaseRow | undefined;
+    return this.db.prepare("SELECT state,effect_id,phase_digest FROM mutation_phases WHERE workspace=? AND principal=? AND key_digest=? AND phase_index=?")
+      .get(permit.scope.workspaceId,permit.scope.principalId,permit.keyDigest,index) as PhaseRow | undefined;
   }
   private valid(permit: MutationPermit, job: JobRow | undefined, index: number): job is JobRow {
     return !!job && job.job_id === permit.jobId && job.token === permit.token &&
@@ -189,51 +209,94 @@ export class UnifiedMutationJournal {
       const job = this.job(permit), phase = this.phase(permit,index);
       if (!this.valid(permit,job,index) || !phase || phase.state !== "PREPARED" ||
           !["PREPARED","CALL_STARTED"].includes(job.state)) return false;
-      this.db.prepare("UPDATE mutation_phases SET state='CALL_STARTED' WHERE workspace=? AND key_digest=? AND phase_index=?")
-        .run(permit.scope.workspaceId,permit.keyDigest,index);
-      this.db.prepare("UPDATE mutation_jobs SET state='CALL_STARTED' WHERE workspace=? AND key_digest=?")
-        .run(permit.scope.workspaceId,permit.keyDigest);
+      this.db.prepare("UPDATE mutation_phases SET state='CALL_STARTED' WHERE workspace=? AND principal=? AND key_digest=? AND phase_index=?")
+        .run(permit.scope.workspaceId,permit.scope.principalId,permit.keyDigest,index);
+      this.db.prepare("UPDATE mutation_jobs SET state='CALL_STARTED' WHERE workspace=? AND principal=? AND key_digest=?")
+        .run(permit.scope.workspaceId,permit.scope.principalId,permit.keyDigest);
       return true;
-    }); } catch { return false; }
+    }); } catch (error) { this.propagateCommitted(error); return false; }
   }
   acknowledgePhase(permit: MutationPermit,index: number, effectId: string): boolean {
     try { const effect=uuid(effectId); return this.tx(() => {
       const job=this.job(permit),phase=this.phase(permit,index);
       if (!this.valid(permit,job,index) || !phase || phase.state !== "CALL_STARTED" || job.state !== "CALL_STARTED") return false;
-      this.db.prepare("UPDATE mutation_phases SET state='PROVIDER_ACK',effect_id=? WHERE workspace=? AND key_digest=? AND phase_index=?")
-        .run(effect,permit.scope.workspaceId,permit.keyDigest,index);
+      this.db.prepare("UPDATE mutation_phases SET state='PROVIDER_ACK',effect_id=? WHERE workspace=? AND principal=? AND key_digest=? AND phase_index=?")
+        .run(effect,permit.scope.workspaceId,permit.scope.principalId,permit.keyDigest,index);
       return true;
-    }); } catch { return false; }
+    }); } catch (error) { this.propagateCommitted(error); return false; }
   }
-  verifyNativePhase(permit: MutationPermit,index: number,effectId:string,verified:boolean): boolean {
-    if (verified !== true) return false;
-    try { const effect=uuid(effectId); return this.tx(() => {
-      const job=this.job(permit),phase=this.phase(permit,index);
-      if (!this.valid(permit,job,index) || !phase || phase.state !== "PROVIDER_ACK" ||
-          phase.effect_id !== effect || job.state !== "CALL_STARTED") return false;
-      this.db.prepare("UPDATE mutation_phases SET state='VERIFIED' WHERE workspace=? AND key_digest=? AND phase_index=?")
-        .run(permit.scope.workspaceId,permit.keyDigest,index);
+  // Native verification happens OUTSIDE this transaction. Only the worker
+  // can invoke this method; neither the IPC caller nor ledger data is an ACK.
+  private settleAck(scope: MutationScope, keyDigest: string, operation: string, fingerprint: string,
+    index: number, effect: string, permit?: MutationPermit): boolean {
+    return this.tx(() => {
+      const job=this.db.prepare("SELECT job_id,token,state,phase_cursor,phase_count,operation,fingerprint FROM mutation_jobs WHERE workspace=? AND principal=? AND key_digest=?")
+        .get(scope.workspaceId,scope.principalId,keyDigest) as JobRow | undefined;
+      const phase=this.db.prepare("SELECT state,effect_id FROM mutation_phases WHERE workspace=? AND principal=? AND key_digest=? AND phase_index=?")
+        .get(scope.workspaceId,scope.principalId,keyDigest,index) as PhaseRow | undefined;
+      if (!job || !phase || job.operation!==operation || job.fingerprint!==fingerprint ||
+          !Number.isSafeInteger(index) || index!==job.phase_cursor || index>=job.phase_count ||
+          job.state!=="CALL_STARTED" || phase.state!=="PROVIDER_ACK" || phase.effect_id!==effect ||
+          (permit!==undefined && (job.job_id!==permit.jobId || job.token!==permit.token))) return false;
+      const advanced=this.db.prepare("UPDATE mutation_phases SET state='VERIFIED' WHERE workspace=? AND principal=? AND key_digest=? AND phase_index=? AND state='PROVIDER_ACK' AND effect_id=?")
+        .run(scope.workspaceId,scope.principalId,keyDigest,index,effect);
+      if (Number(advanced.changes)!==1) throw Error("ACK phase transition mismatch");
       const last=index+1===job.phase_count;
-      this.db.prepare("UPDATE mutation_jobs SET phase_cursor=?,state=?,effect_id=? WHERE workspace=? AND key_digest=?")
-        .run(index+1,last?"VERIFIED":"CALL_STARTED",last?effect:null,permit.scope.workspaceId,permit.keyDigest);
+      const updated=this.db.prepare("UPDATE mutation_jobs SET phase_cursor=?,state=?,effect_id=? WHERE workspace=? AND principal=? AND key_digest=? AND state='CALL_STARTED' AND phase_cursor=?")
+        .run(index+1,last?"VERIFIED":"CALL_STARTED",last?effect:null,scope.workspaceId,scope.principalId,keyDigest,index);
+      if(Number(updated.changes)!==1) throw Error("ACK parent transition mismatch");
       return true;
-    }); } catch { return false; }
+    });
+  }
+  verifyNativePhase(permit: MutationPermit,index:number,effectId:string,verified:boolean):boolean {
+    if (verified!==true) return false;
+    try {
+      const effect=uuid(effectId),scope=this.scope(permit.scope);
+      const job=this.job(permit);
+      if(!this.valid(permit,job,index)) return false;
+      return this.settleAck(scope,permit.keyDigest,job.operation,job.fingerprint,index,effect,permit);
+    } catch(error) { this.propagateCommitted(error);return false; }
+  }
+  async reconcileAcknowledgedPhase(input: Readonly<{
+    scope:MutationScope; callerKey:string; operation:string; fingerprint:string; index:number;
+    effectId:string; verifyNative:(effectId:string)=>Promise<boolean>;
+  }>):Promise<boolean> {
+    // Trusted service-only path. Never send/create, never infer ACK from a name.
+    // An unresolved historical migration always blocks settlement.
+    try {
+      if(typeof input.verifyNative!=="function" || !hex(input.fingerprint)) return false;
+      const scope=this.scope(input.scope),keyDigest=this.key(input.callerKey),effect=uuid(input.effectId);
+      if(!Number.isSafeInteger(input.index)||input.index<0||input.index>63) return false;
+      const eligible=this.tx(()=>{
+        if(this.db.prepare("SELECT 1 FROM migration_fences WHERE workspace IN ('*',?) AND principal IN ('*',?) AND key_digest IN ('*',?) LIMIT 1")
+          .get(scope.workspaceId,scope.principalId,keyDigest))return false;
+        const job=this.db.prepare("SELECT state,operation,fingerprint,phase_cursor,phase_count FROM mutation_jobs WHERE workspace=? AND principal=? AND key_digest=?")
+          .get(scope.workspaceId,scope.principalId,keyDigest) as JobRow|undefined;
+        const phase=this.db.prepare("SELECT state,effect_id FROM mutation_phases WHERE workspace=? AND principal=? AND key_digest=? AND phase_index=?")
+          .get(scope.workspaceId,scope.principalId,keyDigest,input.index) as PhaseRow|undefined;
+        return !!job&&!!phase&&job.state==="CALL_STARTED"&&job.operation===input.operation&&
+          job.fingerprint===input.fingerprint&&job.phase_cursor===input.index&&
+          phase.state==="PROVIDER_ACK"&&phase.effect_id===effect;
+      });
+      if(!eligible || await input.verifyNative(effect)!==true) return false;
+      return this.settleAck(scope,keyDigest,input.operation,input.fingerprint,input.index,effect);
+    }catch(error){this.propagateCommitted(error);return false;}
   }
   markNoWriteBeforeSend(permit:MutationPermit):boolean {
     try { return this.tx(() => {
       const job=this.job(permit);
       if (!job || job.job_id!==permit.jobId || job.token!==permit.token ||
           job.state!=="PREPARED" || job.phase_cursor!==0) return false;
-      this.db.prepare("UPDATE mutation_jobs SET state='NO_WRITE' WHERE workspace=? AND key_digest=?")
-        .run(permit.scope.workspaceId,permit.keyDigest);
+      this.db.prepare("UPDATE mutation_jobs SET state='NO_WRITE' WHERE workspace=? AND principal=? AND key_digest=?")
+        .run(permit.scope.workspaceId,permit.scope.principalId,permit.keyDigest);
       return true;
-    }); } catch { return false; }
+    }); } catch (error) { this.propagateCommitted(error); return false; }
   }
   inspect(scope:MutationScope,key:string):unknown {
     try { const s=this.scope(scope),d=this.key(key);this.checkBackend();this.checkSchema();
-      return { job:this.db.prepare("SELECT operation,fingerprint,state,phase_cursor,phase_count,effect_id FROM mutation_jobs WHERE workspace=? AND key_digest=?").get(s.workspaceId,d)??null,
-        phases:this.db.prepare("SELECT phase_index,kind,phase_digest,state,effect_id FROM mutation_phases WHERE workspace=? AND key_digest=? ORDER BY phase_index").all(s.workspaceId,d),
-        legacyBlocked:!!this.db.prepare("SELECT 1 FROM migration_fences WHERE workspace IN ('*',?) AND key_digest IN ('*',?) LIMIT 1").get(s.workspaceId,d) };
+      return { job:this.db.prepare("SELECT operation,fingerprint,state,phase_cursor,phase_count,effect_id FROM mutation_jobs WHERE workspace=? AND principal=? AND key_digest=?").get(s.workspaceId,s.principalId,d)??null,
+        phases:this.db.prepare("SELECT phase_index,kind,phase_digest,state,effect_id FROM mutation_phases WHERE workspace=? AND principal=? AND key_digest=? ORDER BY phase_index").all(s.workspaceId,s.principalId,d),
+        legacyBlocked:!!this.db.prepare("SELECT 1 FROM migration_fences WHERE workspace IN ('*',?) AND principal IN ('*',?) AND key_digest IN ('*',?) LIMIT 1").get(s.workspaceId,s.principalId,d) };
     } catch { return undefined; }
   }
   close():void { if(this.usable){this.usable=false;this.db.close();} }

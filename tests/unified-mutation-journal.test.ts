@@ -5,7 +5,8 @@ import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { CommitOutcomeUnknown } from "../src/coordination/unified-mutation-journal.js";
 import { UnifiedMutationJournal, type JournalOptions, type MigrationWitness } from "../src/coordination/unified-mutation-journal.js";
 const id = () => randomUUID().replace(/-/g, "");
 const hash = (s:string) => createHash("sha256").update(s).digest("hex");
@@ -148,4 +149,173 @@ it("actual child process exit after CALL_STARTED cannot grant another CREATE",()
     expect(reopened.inspect(f.scope,"child")).toMatchObject({job:{state:"CALL_STARTED"},phases:[{state:"CALL_STARTED"}]});
     expect(reopened.admit(f.intent("unrelated"))).toMatchObject({kind:"hold",reason:"prior_mutation_unresolved"});
   } finally {reopened?.close();f.dispose();}
+});
+
+describe("review repair: transaction and identity boundaries",()=>{
+  it("never converts a post-COMMIT identity loss into an ordinary refusal",()=>{
+    const f=setup();let reopened:UnifiedMutationJournal|undefined;
+    try{
+      const original=(f.journal as any).checkBackend.bind(f.journal);
+      let checks=0;
+      const spy=vi.spyOn(f.journal as any,"checkBackend").mockImplementation(()=>{
+        if(++checks===2)throw Error("simulated post-commit identity replacement");
+        original();
+      });
+      expect(()=>f.journal.admit(f.intent())).toThrow(CommitOutcomeUnknown);
+      spy.mockRestore();
+      reopened=f.reopen();
+      expect(reopened.inspect(f.scope,"alpha")).toMatchObject({job:{state:"PREPARED"}});
+      expect(reopened.admit(f.intent())).toMatchObject({kind:"hold"});
+      expect(f.journal.admit(f.intent("other"))).toMatchObject({kind:"hold"});
+    }finally{reopened?.close();vi.restoreAllMocks();f.dispose();}
+  });
+  it("reports initialization post-commit identity loss as committed-unknown",()=>{
+    const f=setup();
+    try{
+      const file=path.join(path.dirname(f.file),"postcommit.sqlite");
+      const original=(UnifiedMutationJournal.prototype as any).checkBackend;
+      const spy=vi.spyOn(UnifiedMutationJournal.prototype as any,"checkBackend")
+        .mockImplementation(()=>{throw Error("synthetic post-commit path replacement");});
+      const result=UnifiedMutationJournal.open({...f.options("initialize",f.proof),databasePath:file});
+      expect(result).toMatchObject({kind:"committed_unknown",reason:"post_commit_identity_unverified"});
+      spy.mockRestore();
+      const opened=UnifiedMutationJournal.open({...f.options("open"),databasePath:file});
+      expect(opened.kind).toBe("opened");
+      if(opened.kind==="opened")opened.journal.close();
+      (UnifiedMutationJournal.prototype as any).checkBackend=original;
+    }finally{vi.restoreAllMocks();f.dispose();}
+  });
+  it("schemas bind phases to full principal identity, not just workspace and key",()=>{
+    const f=setup();let second:UnifiedMutationJournal|undefined;
+    try{
+      const first=f.journal.admit(f.intent("same"));if(first.kind!=="admitted")throw Error("permit missing");
+      const otherPrincipal=id();
+      const db=new DatabaseSync(f.file);
+      try{
+        db.exec("PRAGMA foreign_keys=ON");
+        expect(()=>db.prepare("INSERT INTO mutation_phases VALUES(?,?,?,?,?,?,'PREPARED',NULL)")
+          .run(f.scope.workspaceId,otherPrincipal,first.permit.keyDigest,2,"forged_phase",hash("forged"))).toThrow();
+      }finally{db.close();}
+      expect(f.journal.markNoWriteBeforeSend(first.permit)).toBe(true);
+      const options={...f.options("open"),verifyScope:(s:typeof f.scope)=>s.workspaceId===f.scope.workspaceId&&s.principalId===otherPrincipal};
+      const opened=UnifiedMutationJournal.open(options);if(opened.kind!=="opened")throw Error("second principal open");
+      second=opened.journal;
+      const own=second.admit({...f.intent("same"),scope:{workspaceId:f.scope.workspaceId,principalId:otherPrincipal}});
+      expect(own.kind).toBe("admitted");
+      expect(second.inspect({workspaceId:f.scope.workspaceId,principalId:otherPrincipal},"same")).toMatchObject({job:{state:"PREPARED"}});
+      expect(f.journal.inspect(f.scope,"same")).toMatchObject({job:{state:"NO_WRITE"}});
+    }finally{second?.close();f.dispose();}
+  });
+  it("reconciles an exact durable ACK without a prior permit and never resends CREATE",async()=>{
+    const f=setup();let reopened:UnifiedMutationJournal|undefined;
+    try{
+      const request=f.intent(),effect=id(),admitted=f.journal.admit(request);
+      if(admitted.kind!=="admitted")throw Error("permit missing");
+      expect(f.journal.startPhase(admitted.permit,0)).toBe(true);
+      expect(f.journal.acknowledgePhase(admitted.permit,0,effect)).toBe(true);
+      reopened=f.reopen();
+      const verify=vi.fn(async(id:string)=>id===effect);
+      const witness={scope:f.scope,callerKey:"alpha",operation:"create_view",fingerprint:request.fingerprint,
+        index:0,effectId:effect,verifyNative:verify};
+      expect(await reopened.reconcileAcknowledgedPhase({...witness,effectId:id()})).toBe(false);
+      expect(await reopened.reconcileAcknowledgedPhase({...witness,verifyNative:async()=>false})).toBe(false);
+      expect(await reopened.reconcileAcknowledgedPhase(witness)).toBe(true);
+      expect(verify).toHaveBeenCalledTimes(1);
+      expect(await reopened.reconcileAcknowledgedPhase(witness)).toBe(false);
+      expect(reopened.inspect(f.scope,"alpha")).toMatchObject({job:{state:"VERIFIED",effect_id:effect}});
+      expect(reopened.admit(f.intent())).toMatchObject({kind:"hold"});
+    }finally{reopened?.close();f.dispose();}
+  });
+  it("settles phased ACKs atomically, and refuses concurrent duplicate reconciliation",async()=>{
+    const f=setup();let second:UnifiedMutationJournal|undefined;
+    try{
+      const request=f.intent("comp","apply_dashboard_manifest",["banner","widget"]);
+      const admitted=f.journal.admit(request);if(admitted.kind!=="admitted")throw Error("permit missing");
+      expect(f.journal.startPhase(admitted.permit,0)).toBe(true);
+      const effect=id();
+      expect(f.journal.acknowledgePhase(admitted.permit,0,effect)).toBe(true);
+      second=f.reopen();
+      const witness={scope:f.scope,callerKey:"comp",operation:request.operation,fingerprint:request.fingerprint,
+        index:0,effectId:effect,verifyNative:async()=>true};
+      const results=await Promise.all([f.journal.reconcileAcknowledgedPhase(witness),second.reconcileAcknowledgedPhase(witness)]);
+      expect(results.filter(Boolean)).toHaveLength(1);
+      expect(second.inspect(f.scope,"comp")).toMatchObject({job:{state:"CALL_STARTED",phase_cursor:1},phases:[{state:"VERIFIED"},{state:"PREPARED"}]});
+      expect(second.startPhase(admitted.permit,1)).toBe(true);
+      const last=id();expect(second.acknowledgePhase(admitted.permit,1,last)).toBe(true);
+      expect(await second.reconcileAcknowledgedPhase({...witness,index:1,effectId:last})).toBe(true);
+      expect(second.inspect(f.scope,"comp")).toMatchObject({job:{state:"VERIFIED",phase_cursor:2,effect_id:last}});
+    }finally{second?.close();f.dispose();}
+  });
+});
+
+it("actual child process exits after committed provider ACK; fresh process settles without its permit",async()=>{
+  const f=setup();let reopened:UnifiedMutationJournal|undefined;
+  try{
+    const moduleUrl=pathToFileURL(path.resolve("src/coordination/unified-mutation-journal.ts")).href;
+    const effect=id(),request=f.intent("post-crash");
+    const code=[
+      "import {UnifiedMutationJournal} from "+JSON.stringify(moduleUrl)+";",
+      "const scope="+JSON.stringify(f.scope)+",file="+JSON.stringify(f.file)+";",
+      "const o={databasePath:file,mode:'open',verifyLocalPath:p=>p===file,verifyScope:s=>s.workspaceId===scope.workspaceId&&s.principalId===scope.principalId};",
+      "const r=UnifiedMutationJournal.open(o);if(r.kind!=='opened')process.exit(11);",
+      "const p=r.journal.admit("+JSON.stringify(request)+");if(p.kind!=='admitted')process.exit(12);",
+      "if(!r.journal.startPhase(p.permit,0))process.exit(13);",
+      "if(!r.journal.acknowledgePhase(p.permit,0,"+JSON.stringify(effect)+"))process.exit(14);",
+      "process.exit(24);"
+    ].join("\n");
+    const child=spawnSync(process.execPath,["--experimental-transform-types","--input-type=module","-e",code],
+      {encoding:"utf8",timeout:10000});
+    expect(child.status,child.stderr).toBe(24);
+    reopened=f.reopen();
+    expect(reopened.inspect(f.scope,"post-crash")).toMatchObject({job:{state:"CALL_STARTED"},phases:[{state:"PROVIDER_ACK",effect_id:effect}]});
+    const verify=vi.fn(async(value:string)=>value===effect);
+    const reconciliation={scope:f.scope,callerKey:"post-crash",operation:request.operation,
+      fingerprint:request.fingerprint,index:0,effectId:effect,verifyNative:verify};
+    expect(await reopened.reconcileAcknowledgedPhase({...reconciliation,verifyNative:async()=>false})).toBe(false);
+    expect(await reopened.reconcileAcknowledgedPhase(reconciliation)).toBe(true);
+    expect(verify).toHaveBeenCalledOnce();
+    expect(reopened.inspect(f.scope,"post-crash")).toMatchObject({job:{state:"VERIFIED",effect_id:effect}});
+  }finally{reopened?.close();f.dispose();}
+});
+it("historical indeterminate evidence never becomes eligible through ACK reconciliation",async()=>{
+  const f=setup(true);
+  try{
+    const verify=vi.fn(async()=>true);
+    expect(await f.journal.reconcileAcknowledgedPhase({scope:f.scope,callerKey:"alpha",operation:"create_view",
+      fingerprint:f.intent().fingerprint,index:0,effectId:id(),verifyNative:verify})).toBe(false);
+    expect(verify).not.toHaveBeenCalled();
+    expect(f.journal.admit(f.intent())).toMatchObject({kind:"hold",reason:"unreconciled_legacy_history"});
+  }finally{f.dispose();}
+});
+
+it("ACK post-commit identity loss remains recoverable, never a false rejected send",async()=>{
+  const f=setup();let reopened:UnifiedMutationJournal|undefined;
+  try{
+    const intent=f.intent("ack-identity"),admitted=f.journal.admit(intent),effect=id();
+    if(admitted.kind!=="admitted")throw Error("permit missing");
+    expect(f.journal.startPhase(admitted.permit,0)).toBe(true);
+    const original=(f.journal as any).checkBackend.bind(f.journal);
+    let count=0;const spy=vi.spyOn(f.journal as any,"checkBackend").mockImplementation(()=>{
+      if(++count===2)throw Error("synthetic identity lost after ACK COMMIT");
+      original();
+    });
+    expect(()=>f.journal.acknowledgePhase(admitted.permit,0,effect)).toThrow(CommitOutcomeUnknown);
+    spy.mockRestore();
+    reopened=f.reopen();
+    expect(reopened.inspect(f.scope,"ack-identity")).toMatchObject({phases:[{state:"PROVIDER_ACK",effect_id:effect}]});
+    expect(await reopened.reconcileAcknowledgedPhase({scope:f.scope,callerKey:"ack-identity",
+      operation:intent.operation,fingerprint:intent.fingerprint,index:0,effectId:effect,
+      verifyNative:async value=>value===effect})).toBe(true);
+  }finally{reopened?.close();vi.restoreAllMocks();f.dispose();}
+});
+it("rejects altered legacy history and does not initialize any successor file",()=>{
+  const f=setup(true);
+  try{
+    const old=f.proof.rawLegacy,altered=Buffer.from(old.toString("utf8").replace("118","119"));
+    expect(altered.equals(old)).toBe(false);
+    const fake={...f.proof,rawLegacy:altered};
+    const newFile=path.join(path.dirname(f.file),"tampered.sqlite");
+    expect(UnifiedMutationJournal.open({...f.options("initialize",fake),databasePath:newFile})).toMatchObject({kind:"refused"});
+    expect(()=>readFileSync(newFile)).toThrow();
+  }finally{f.dispose();}
 });
