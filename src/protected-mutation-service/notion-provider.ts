@@ -1,9 +1,9 @@
 import { Client } from "../utils/notion-sdk-runtime.js";
 import { compileWhere, type PropertyTypes } from "../schema/filter-dsl.js";
 import { asSdk, type CreateViewBody } from "../utils/notion-types.js";
-import { canonicalId, type WidgetIntent } from "./protocol.js";
+import { canonicalId, WidgetWhereResolutionError, type WidgetIntent } from "./protocol.js";
 import type { ServiceProvider } from "./service.js";
-import { inspectDashboardLayout, checkWidgetCapacity, widgetPlacementMatches, widgetSettingsMatch } from "./legacy-widget-readback.js";
+import { inspectDashboardLayout, checkWidgetCapacity, widgetPlacementMatches, widgetSettingsMatch, widgetSettingsRefusal } from "./legacy-widget-readback.js";
 
 const sameId = (a: unknown, b: unknown) => !!canonicalId(a) && canonicalId(a) === canonicalId(b);
 const record = (value: unknown): Record<string, unknown> | undefined =>
@@ -38,11 +38,15 @@ export function createServiceOwnedNotionProvider(credential: string): ServicePro
     reconcileVerified: true as const,
     resolveWhere: async (intent: WidgetIntent, where: Readonly<Record<string, unknown>>) => {
       // No schema inference or fallback: only authenticated source properties.
-      const raw = await properties(intent, true);
-      const schema = Object.assign(Object.create(null), raw) as PropertyTypes;
-      const filter = compileWhere(where, schema);
-      if (filter === undefined) throw Error("empty typed filter");
-      return { ...intent, filter };
+      let raw: unknown;
+      try { raw = await properties(intent, true); }
+      catch { throw new WidgetWhereResolutionError("view_filter_schema_unavailable"); }
+      try {
+        const schema = Object.assign(Object.create(null), raw) as PropertyTypes;
+        const filter = compileWhere(where, schema);
+        if (filter === undefined) throw Error("empty typed filter");
+        return { ...intent, filter };
+      } catch { throw new WidgetWhereResolutionError("where_compile_error"); }
     },
     beforeCreate: async (intent: WidgetIntent) => {
       // READ-ONLY and invoked under the durable per-Dashboard reservation.
@@ -65,7 +69,8 @@ export function createServiceOwnedNotionProvider(credential: string): ServicePro
               !widgetPlacementMatches(layout.rows, id, intent.placement)) return "dashboard_widget_conflict";
           let schema: unknown;
           try { schema = await properties(intent); } catch { return "view_filter_schema_unavailable"; }
-          if (!widgetSettingsMatch(widget, intent, schema)) return "dashboard_widget_conflict";
+          const refusal = widgetSettingsRefusal(widget, intent, schema);
+          if (refusal) return refusal;
           matchingId = id;
         }
         // A verified existing membership does not consume Dashboard capacity

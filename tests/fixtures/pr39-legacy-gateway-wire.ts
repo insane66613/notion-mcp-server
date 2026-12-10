@@ -44,7 +44,10 @@ export function createGatewayFrameHandler(handler: ReturnType<typeof createMutat
       payload: typed ? { ...typed.base, where: typed.where } : intent, idempotency_key: typed ? typed.requestFingerprint : fingerprint, correlation_id: correlation }));
     try {
       const answer = await handler(peer, workerFrame, { operation, key });
-      if (answer.correlation_id === correlation && answer.result.kind === "hold" && (answer.result.reason === "caller_key_refused" || answer.result.reason === "typed_resolution_refused" || answer.result.reason === "unified_admission_refused")) return { ...envelope, state: "refused" };
+      if (answer.correlation_id === correlation && answer.result.kind === "hold" && (answer.result.reason === "caller_key_refused" || answer.result.reason === "typed_resolution_refused" || answer.result.reason === "unified_admission_refused")) {
+        const code = answer.result.reason === "typed_resolution_refused" ? answer.result.refusalCode : undefined;
+        return { ...envelope, state: "refused", ...(code === "view_filter_schema_unavailable" || code === "where_compile_error" ? { refusal_code: code } : {}) };
+      }
       if (typed) {
         if (answer.request_fingerprint !== typed.requestFingerprint || !answer.resolved_intent) return { ...envelope, state: "hold" };
         fingerprint = fingerprintWidgetIntent(answer.resolved_intent).fingerprint.sha256;

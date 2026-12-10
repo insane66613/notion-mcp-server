@@ -1,4 +1,4 @@
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { initOperations } from "../src/operations/index.js";
 import { dispatch } from "../src/dispatch/index.js";
 // Test-only injection: exercise legacy queue/readback logic with a synthetic
@@ -11,6 +11,33 @@ vi.mock("../src/coordination/widget-runtime-attestation.js", async () => {
   };
 });
 
+
+
+import { strictLegacyWidgetFixture } from "./fixtures/strict-legacy-widget.js";
+import type { WidgetIntent } from "../src/protected-mutation-service/protocol.js";
+const workerRoute = vi.hoisted(() => ({ current: undefined as ReturnType<typeof import("../src/coordination/protected-mutation-client.js").createProtectedMutationClient> | undefined }));
+vi.mock("../src/coordination/protected-mutation-client.js", async original => {
+  const real = await original<typeof import("../src/coordination/protected-mutation-client.js")>();
+  return {...real,gatewayProtectedMutationClient:(...args:Parameters<typeof real.gatewayProtectedMutationClient>)=>
+    (workerRoute.current??real.gatewayProtectedMutationClient)(...args)};
+});
+const workerWidget={view_id:"11111111111141118111111111111111",data_source_id:"22222222222242228222222222222222",name:"Open Items",type:"table" as const};
+const workerChild="33333333333343338333333333333333";
+const statusFilter={property:"Status",status:{equals:"Open"}};
+const workerDashboard=()=>({id:workerWidget.view_id,type:"dashboard",configuration:{rows:[]}});
+
+const workerChildDashed="33333333-3333-4333-8333-333333333333",workerOther="44444444444444448444444444444444";
+const workerRows=(rows:string[][])=>({...workerDashboard(),configuration:{rows:rows.map(ids=>({widgets:ids.map(view_id=>({view_id}))}))}});
+const workerSaved=(id:string,changes:Record<string,unknown>={})=>({id,name:workerWidget.name,type:workerWidget.type,data_source_id:workerWidget.data_source_id,dashboard_view_id:workerWidget.view_id,filter:null,...changes});
+const workerRowIds=(count:number,row=0)=>Array.from({length:count},(_,i)=>"555555555555455585555555555555"+(row*4+i).toString(16).padStart(2,"0"));
+
+let boundWorker:ReturnType<typeof strictLegacyWidgetFixture>|undefined;
+function bindWorker(approved:readonly WidgetIntent[]) {
+  if(boundWorker)throw Error("worker already bound");
+  boundWorker=strictLegacyWidgetFixture(approved,stub);
+  workerRoute.current=boundWorker.route;
+}
+afterEach(()=>{workerRoute.current=undefined;boundWorker?.dispose();boundWorker=undefined;});
 
 const stub = {
   dataSources: { retrieve: vi.fn() },
@@ -60,34 +87,19 @@ const widget = {
 
 describe("create_view Dashboard widgets", () => {
   it("creates a widget using view_id and placement, not database_id", async () => {
-    stub.views.retrieve.mockResolvedValue(dashboard([1]));
-    stub.dataSources.retrieve.mockResolvedValue({
-      id: "source-1", properties: { Status: { id: "status-id", type: "status" } },
-    });
-    stub.views.create.mockResolvedValue({
-      id: "widget-1", name: "Open Items", type: "table", dashboard_view_id: "dash-1",
-    });
-    const result = await dispatch("create_view", {
-      ...widget,
-      placement: { type: "existing_row", row_index: 0 },
-      where: { Status: "Open" },
-    });
-    expect(result).toMatchObject({ ok: false,
-      error: { code: "dashboard_widget_verification_pending" } });
-    // The write was transmitted, but membership was not proven. Never
-    // expose a successful result solely from a provider acknowledgment.
-    expect(result).toMatchObject({ ok: false,
-      error: { code: "dashboard_widget_verification_pending" } });
-    expect(stub.views.create).toHaveBeenCalledWith(expect.objectContaining({
-      view_id: "dash-1",
-      data_source_id: "source-1",
-      placement: { type: "existing_row", row_index: 0 },
-    }));
+    const intent={...workerWidget,placement:{type:"existing_row",row_index:0} as const,filter:statusFilter};
+    bindWorker([intent]);
+    stub.views.retrieve.mockImplementation(async({view_id})=>view_id===workerWidget.view_id?workerRows([[workerOther]]):view_id===workerOther?workerSaved(workerOther,{name:"Other widget"}):workerSaved(workerChild,{filter:statusFilter}));
+    stub.dataSources.retrieve.mockResolvedValue({id:workerWidget.data_source_id,properties:{Status:{id:"status-id",type:"status"}}});
+    stub.views.create.mockResolvedValue(workerSaved(workerChild,{filter:statusFilter}));
+    const result=await dispatch("create_view",{...workerWidget,placement:intent.placement,where:{Status:"Open"},idempotency_key:"legacy-placement"});
+    // A provider ACK alone cannot prove membership.
+    expect(result).toMatchObject({ok:false,error:{code:"dashboard_widget_verification_pending"}});
+    expect(stub.views.create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({view_id:workerWidget.view_id,data_source_id:workerWidget.data_source_id,placement:intent.placement,filter:statusFilter}));
     expect(stub.views.create.mock.calls[0][0]).not.toHaveProperty("database_id");
-    expect(stub.views.create.mock.calls[0][0]).toMatchObject({
-      filter: { property: "Status", status: { equals: "Open" } },
-    });
-    expect(stub.dataSources.retrieve).toHaveBeenCalledExactlyOnceWith({ data_source_id: "source-1" });
+    expect(stub.dataSources.retrieve).toHaveBeenCalledTimes(3);
+    expect(stub.dataSources.retrieve.mock.calls).toEqual(Array.from({length:3},()=>[{data_source_id:workerWidget.data_source_id}]));
+    expect(boundWorker!.inspect(intent)).toMatchObject({kind:"observed",receipt:{state:"PROVIDER_ACK",providerId:workerChild}});
   });
 
   it("rejects ambiguous, invalid, or unsafe targets before creation", async () => {
@@ -106,18 +118,18 @@ describe("create_view Dashboard widgets", () => {
   });
 
   it("rejects a non-Dashboard target", async () => {
-    stub.views.retrieve.mockResolvedValue({ object: "view", id: "dash-1", type: "table" });
-    const result = await dispatch("create_view", widget);
-    expect(result).toMatchObject({ ok: false, error: { code: "not_dashboard" } });
+    bindWorker([workerWidget]);
+    stub.views.retrieve.mockResolvedValue({object:"view",id:workerWidget.view_id,type:"table"});
+    const result=await dispatch("create_view",{...workerWidget,idempotency_key:"legacy-not-dashboard"});
+    expect(result).toMatchObject({ok:false,error:{code:"not_dashboard",send_state:"not_sent"}});
     expect(stub.views.create).not.toHaveBeenCalled();
   });
 
   it("fails closed if the Dashboard layout cannot be inspected", async () => {
-    stub.views.retrieve.mockResolvedValue({ object: "view", id: "dash-1", type: "dashboard" });
-    const result = await dispatch("create_view", widget);
-    expect(result).toMatchObject({
-      ok: false, error: { code: "dashboard_layout_unavailable" },
-    });
+    bindWorker([workerWidget]);
+    stub.views.retrieve.mockResolvedValue({object:"view",id:workerWidget.view_id,type:"dashboard"});
+    const result=await dispatch("create_view",{...workerWidget,idempotency_key:"legacy-no-layout"});
+    expect(result).toMatchObject({ok:false,error:{code:"dashboard_layout_unavailable",send_state:"not_sent"}});
     expect(stub.views.create).not.toHaveBeenCalled();
   });
 
@@ -139,9 +151,10 @@ describe("create_view Dashboard widgets", () => {
   });
 
   it("checks the 12-widget Dashboard limit", async () => {
-    stub.views.retrieve.mockResolvedValue(dashboard([4, 4, 4]));
-    const result = await dispatch("create_view", widget);
-    expect(result).toMatchObject({ ok: false, error: { code: "dashboard_full" } });
+    bindWorker([workerWidget]);
+    stub.views.retrieve.mockImplementation(async({view_id})=>view_id===workerWidget.view_id?workerRows([workerRowIds(4,0),workerRowIds(4,1),workerRowIds(4,2)]):workerSaved(view_id,{name:"Other "+view_id}));
+    const result=await dispatch("create_view",{...workerWidget,idempotency_key:"legacy-full"});
+    expect(result).toMatchObject({ok:false,error:{code:"dashboard_full",send_state:"not_sent"}});
     expect(stub.views.create).not.toHaveBeenCalled();
   });
 
@@ -173,107 +186,82 @@ describe("create_view Dashboard widgets", () => {
   });
 
   it("compiles unhinted Dashboard where using its declared status type", async () => {
-    stub.views.retrieve.mockResolvedValue(dashboard([]));
+    bindWorker([{ ...workerWidget, filter: statusFilter }]);
+    stub.views.retrieve.mockResolvedValue(workerDashboard());
     stub.dataSources.retrieve.mockResolvedValue({
-      id: "source-1",
-      properties: { Status: { id: "%3DV%5BM", type: "status" } },
+      id: workerWidget.data_source_id, properties: { Status: { id: "%3DV%5BM", type: "status" } },
     });
-    stub.views.create.mockResolvedValue({
-      id: "status-widget", name: "Open Items", type: "table", dashboard_view_id: "dash-1",
-    });
-    const result = await dispatch("create_view", { ...widget, where: { Status: "Open" } });
-    expect(result).toMatchObject({ ok: false,
-      error: { code: "dashboard_widget_verification_pending" } });
-    expect(stub.views.create).toHaveBeenCalledWith(expect.objectContaining({
-      filter: { property: "Status", status: { equals: "Open" } },
-    }));
+    stub.views.create.mockResolvedValue({ id: workerChild, name: "Open Items", type: "table", dashboard_view_id: workerWidget.view_id });
+    const result = await dispatch("create_view", { ...workerWidget, where: { Status: "Open" }, idempotency_key: "legacy-status" });
+    expect(result).toMatchObject({ ok: false, error: { code: "dashboard_widget_verification_pending", send_state: "sent_outcome_unknown" } });
+    expect(stub.views.create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ filter: statusFilter }));
+    expect(boundWorker!.inspect({...workerWidget,filter:statusFilter})).toMatchObject({kind:"observed",receipt:{state:"PROVIDER_ACK",providerId:workerChild}});
   });
 
   it("fails closed on an unavailable property schema for typed creation", async () => {
-    stub.views.retrieve.mockResolvedValue(dashboard([]));
-    stub.dataSources.retrieve.mockResolvedValue({ id: "source-1" });
-    const result = await dispatch("create_view", { ...widget, where: { Status: "Open" } });
-    expect(result).toMatchObject({
-      ok: false, error: { code: "view_filter_schema_unavailable" },
-    });
+    bindWorker([{ ...workerWidget, filter: statusFilter }]);
+    stub.views.retrieve.mockResolvedValue(workerDashboard());
+    stub.dataSources.retrieve.mockResolvedValue({ id: workerWidget.data_source_id });
+    const result = await dispatch("create_view", { ...workerWidget, where: { Status: "Open" }, idempotency_key: "legacy-missing-schema" });
+    expect(result).toMatchObject({ ok: false, error: { code: "view_filter_schema_unavailable", send_state: "not_sent" } });
     expect(stub.views.create).not.toHaveBeenCalled();
-    expect(stub.dataSources.retrieve).toHaveBeenCalledExactlyOnceWith({ data_source_id: "source-1" });
+    expect(stub.dataSources.retrieve).toHaveBeenCalledExactlyOnceWith({ data_source_id: workerWidget.data_source_id });
   });
 
   it("preserves raw null and rejects where combined with raw null", async () => {
-    stub.views.retrieve.mockResolvedValue(dashboard([]));
-    stub.views.create.mockResolvedValue({ id: "raw-null", type: "table", name: "Open Items" });
-    const raw = await dispatch("create_view", { ...widget, filter: null });
-    expect(raw).toMatchObject({ ok: false,
-      error: { code: "dashboard_widget_verification_pending" } });
-    expect(stub.views.create).toHaveBeenCalledWith(expect.objectContaining({ filter: null }));
+    bindWorker([{...workerWidget,filter:null}]);
+    stub.views.retrieve.mockResolvedValue(workerDashboard());
+    stub.views.create.mockResolvedValue({ id: workerChild, type: "table", name: "Open Items" });
+    const raw = await dispatch("create_view", { ...workerWidget, filter: null, idempotency_key:"legacy-raw-null" });
+    expect(raw).toMatchObject({ ok: false, error: { code: "dashboard_widget_verification_pending" } });
+    expect(stub.views.create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ filter: null }));
     expect(stub.dataSources.retrieve).not.toHaveBeenCalled();
     stub.views.create.mockClear();
-    const both = await dispatch("create_view", {
-      ...widget, where: { Status: "Open" }, filter: null,
-    });
-    expect(both).toMatchObject({ ok: false, error: { code: "filter_conflict" } });
+    const both = await dispatch("create_view", { ...workerWidget, where: { Status: "Open" }, filter: null, idempotency_key:"legacy-both-filters" });
+    expect(both).toMatchObject({ ok: false, error: { code: "filter_conflict", send_state:"not_sent" } });
     expect(stub.views.create).not.toHaveBeenCalled();
   });
 
   it("compiles a compound AND with status and number using the schema", async () => {
-    stub.views.retrieve.mockResolvedValue(dashboard([]));
+    const filter={and:[statusFilter,{property:"Count",number:{greater_than_or_equal_to:2}}]};
+    bindWorker([{...workerWidget,filter}]);
+    stub.views.retrieve.mockResolvedValue(workerDashboard());
     stub.dataSources.retrieve.mockResolvedValue({
-      id: "source-1", properties: {
-        Status: { id: "id-status", type: "status" },
-        Count: { id: "id-count", type: "number" },
+      id:workerWidget.data_source_id, properties: {
+        Status:{id:"id-status",type:"status"}, Count:{id:"id-count",type:"number"},
       },
     });
-    stub.views.create.mockResolvedValue({ id: "compound-view", name: "Open Items", type: "table" });
-    const result = await dispatch("create_view", {
-      ...widget, where: { AND: [{ Status: "Open" }, { Count: { gte: 2 } }] },
-    });
-    expect(result).toMatchObject({ ok: false,
-      error: { code: "dashboard_widget_verification_pending" } });
-    expect(stub.views.create).toHaveBeenCalledWith(expect.objectContaining({
-      filter: { and: [
-        { property: "Status", status: { equals: "Open" } },
-        { property: "Count", number: { greater_than_or_equal_to: 2 } },
-      ] },
-    }));
-    expect(stub.dataSources.retrieve).toHaveBeenCalledExactlyOnceWith({ data_source_id: "source-1" });
+    stub.views.create.mockResolvedValue({id:workerChild,name:"Open Items",type:"table"});
+    const result=await dispatch("create_view",{...workerWidget,where:{AND:[{Status:"Open"},{Count:{gte:2}}]},idempotency_key:"legacy-compound"});
+    expect(result).toMatchObject({ok:false,error:{code:"dashboard_widget_verification_pending"}});
+    expect(stub.views.create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({filter}));
+    // The worker resolves, re-resolves at admission, then checks the source
+    // before SEND. Preserve exact source binding for every read.
+    expect(stub.dataSources.retrieve).toHaveBeenCalledTimes(3);
+    expect(stub.dataSources.retrieve.mock.calls).toEqual(Array.from({length:3},()=>[{data_source_id:workerWidget.data_source_id}]));
   });
 
   it("compiles nested OR/NOT status filters with the declared schema type", async () => {
-    stub.views.retrieve.mockResolvedValue(dashboard([]));
+    const filter={or:[{property:"Status",status:{does_not_equal:"Open"}},{property:"Count",number:{greater_than:5}}]};
+    bindWorker([{...workerWidget,filter}]);
+    stub.views.retrieve.mockResolvedValue(workerDashboard());
     stub.dataSources.retrieve.mockResolvedValue({
-      id: "source-1", properties: {
-        Status: { id: "status-id", type: "status" },
-        Count: { id: "count-id", type: "number" },
-      },
+      id:workerWidget.data_source_id,properties:{Status:{id:"status-id",type:"status"},Count:{id:"count-id",type:"number"}},
     });
-    stub.views.create.mockResolvedValue({ id: "v-nested", name: "Open Items", type: "table" });
-    const result = await dispatch("create_view", {
-      ...widget, where: { OR: [{ NOT: { Status: "Open" } }, { Count: { gt: 5 } }] },
-    });
-    expect(result).toMatchObject({ ok: false,
-      error: { code: "dashboard_widget_verification_pending" } });
-    expect(stub.views.create).toHaveBeenCalledWith(expect.objectContaining({
-      filter: { or: [
-        { property: "Status", status: { does_not_equal: "Open" } },
-        { property: "Count", number: { greater_than: 5 } },
-      ] },
-    }));
+    stub.views.create.mockResolvedValue({id:workerChild,name:"Open Items",type:"table"});
+    const result=await dispatch("create_view",{...workerWidget,where:{OR:[{NOT:{Status:"Open"}},{Count:{gt:5}}]},idempotency_key:"legacy-nested"});
+    expect(result).toMatchObject({ok:false,error:{code:"dashboard_widget_verification_pending"}});
+    expect(stub.views.create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({filter}));
   });
 
   it("allows a new row when the Dashboard has capacity", async () => {
-    stub.views.retrieve.mockResolvedValue(dashboard([4]));
-    stub.views.create.mockResolvedValue({
-      id: "v", name: "Open Items", type: "list", dashboard_view_id: "dash-1",
-    });
-    const result = await dispatch("create_view", {
-      ...widget, type: "list", placement: { type: "new_row", row_index: 1 },
-    });
-    expect(result).toMatchObject({ ok: false,
-      error: { code: "dashboard_widget_verification_pending" } });
-    expect(stub.views.create).toHaveBeenCalledWith(expect.objectContaining({
-      placement: { type: "new_row", row_index: 1 },
-    }));
+    const intent={...workerWidget,type:"list" as const,placement:{type:"new_row",row_index:1} as const};
+    bindWorker([intent]);
+    stub.views.retrieve.mockImplementation(async({view_id})=>view_id===workerWidget.view_id?workerRows([workerRowIds(4)]):workerSaved(view_id,{name:"Other "+view_id}));
+    stub.views.create.mockResolvedValue(workerSaved(workerChild,{type:"list"}));
+    const result=await dispatch("create_view",{...intent,idempotency_key:"legacy-new-row"});
+    expect(result).toMatchObject({ok:false,error:{code:"dashboard_widget_verification_pending"}});
+    expect(stub.views.create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({placement:intent.placement}));
   });
 });
 
@@ -281,54 +269,21 @@ describe("ensure_dashboard_widget", () => {
   const request = { ...widget, dry_run: false };
 
   it("reuses an exact widget without creating a duplicate", async () => {
-    const existing = {
-      id: "w-1",
-      name: "Open Items",
-      type: "table",
-      data_source_id: "source-1",
-      filter: null,
-      dashboard_view_id: "dash-1",
-    };
-    stub.views.retrieve.mockImplementation(async ({ view_id }) =>
-      view_id === "dash-1"
-        ? { ...dashboard(), configuration: { rows: [{ widgets: [{ view_id: "w-1" }] }] } }
-        : existing
-    );
-    const result = await dispatch("ensure_dashboard_widget", request);
-    expect(result).toMatchObject({
-      ok: true,
-      data: { action: "existing", verified: true, widget: { id: "w-1" } },
-    });
+    bindWorker([workerWidget]);
+    stub.views.retrieve.mockImplementation(async({view_id})=>view_id===workerWidget.view_id?workerRows([[workerChild]]):workerSaved(workerChild));
+    const result=await dispatch("ensure_dashboard_widget",{...workerWidget,dry_run:false,idempotency_key:"legacy-existing"});
+    expect(result).toMatchObject({ok:true,data:{action:"existing",verified:true,widget:{id:workerChildDashed}}});
     expect(stub.views.create).not.toHaveBeenCalled();
   });
 
   it("equates requested property names with saved encoded property IDs", async () => {
-    stub.dataSources.retrieve.mockResolvedValue({
-      id: "source-1",
-      properties: { Status: { id: "%3DV%5BM", type: "select" } },
-    });
-    stub.views.retrieve.mockImplementation(async ({ view_id }) =>
-      view_id === "dash-1"
-        ? { ...dashboard(), configuration: { rows: [{ widgets: [{ view_id: "w-1" }] }] } }
-        : {
-            id: "w-1",
-            name: "Open Items",
-            type: "table",
-            data_source_id: "source-1",
-            dashboard_view_id: "dash-1",
-            filter: { property: "=V[M", select: { equals: "Open" } },
-          }
-    );
-    const result = await dispatch("ensure_dashboard_widget", {
-      ...request,
-      filter: { property: "Status", select: { equals: "Open" } },
-    });
-    expect(result).toMatchObject({
-      ok: true, data: { action: "existing", widget: { id: "w-1" } },
-    });
-    expect(stub.dataSources.retrieve).toHaveBeenCalledWith({
-      data_source_id: "source-1",
-    });
+    const intent={...workerWidget,filter:{property:"Status",select:{equals:"Open"}}};
+    bindWorker([intent]);
+    stub.dataSources.retrieve.mockResolvedValue({id:workerWidget.data_source_id,properties:{Status:{id:"%3DV%5BM",type:"select"}}});
+    stub.views.retrieve.mockImplementation(async({view_id})=>view_id===workerWidget.view_id?workerRows([[workerChild]]):workerSaved(workerChild,{filter:{property:"=V[M",select:{equals:"Open"}}}));
+    const result=await dispatch("ensure_dashboard_widget",{...intent,dry_run:false,idempotency_key:"legacy-alias"});
+    expect(result).toMatchObject({ok:true,data:{action:"existing",widget:{id:workerChildDashed}}});
+    expect(stub.dataSources.retrieve).toHaveBeenCalledWith({data_source_id:workerWidget.data_source_id});
     expect(stub.views.create).not.toHaveBeenCalled();
   });
 
@@ -366,34 +321,22 @@ describe("ensure_dashboard_widget", () => {
   });
 
   it("fails closed for unhinted ensure when the data-source schema is empty", async () => {
-    stub.views.retrieve.mockResolvedValue(dashboard([]));
-    stub.dataSources.retrieve.mockResolvedValue({ id: "source-1", properties: {} });
-    const result = await dispatch("ensure_dashboard_widget", {
-      ...request, where: { Status: "Open" },
-    });
-    expect(result).toMatchObject({
-      ok: false, error: { code: "view_filter_schema_unavailable" },
-    });
+    bindWorker([{...workerWidget,filter:statusFilter}]);
+    stub.views.retrieve.mockResolvedValue(workerDashboard());
+    stub.dataSources.retrieve.mockResolvedValue({id:workerWidget.data_source_id,properties:{}});
+    const result=await dispatch("ensure_dashboard_widget",{...workerWidget,dry_run:false,where:{Status:"Open"},idempotency_key:"legacy-empty-schema"});
+    expect(result).toMatchObject({ok:false,error:{code:"view_filter_schema_unavailable",send_state:"not_sent"}});
     expect(stub.views.create).not.toHaveBeenCalled();
   });
 
   it("preserves unknown-property errors rather than false widget conflict", async () => {
-    stub.views.retrieve.mockImplementation(async ({ view_id }) =>
-      view_id === "dash-1"
-        ? { ...dashboard(), configuration: { rows: [{ widgets: [{ view_id: "w-1" }] }] } }
-        : {
-            id: "w-1", name: "Open Items", type: "table",
-            data_source_id: "source-1",
-            filter: { property: "known", status: { equals: "Open" } },
-          }
-    );
-    stub.dataSources.retrieve.mockResolvedValue({
-      id: "source-1", properties: { Known: { id: "known", type: "status" } },
-    });
-    const result = await dispatch("ensure_dashboard_widget", {
-      ...request, where: { NotAProperty: "Open" },
-    });
-    expect(result).toMatchObject({ ok: false, error: { code: "where_compile_error" } });
+    bindWorker([{...workerWidget,filter:{property:"Known",status:{equals:"Open"}}}]);
+    stub.views.retrieve.mockImplementation(async({view_id})=>view_id===workerWidget.view_id?
+      {...workerDashboard(),configuration:{rows:[{widgets:[{view_id:workerChild}]}]}}:
+      {id:workerChild,name:"Open Items",type:"table",data_source_id:workerWidget.data_source_id,dashboard_view_id:workerWidget.view_id,filter:{property:"known",status:{equals:"Open"}}});
+    stub.dataSources.retrieve.mockResolvedValue({id:workerWidget.data_source_id,properties:{Known:{id:"known",type:"status"}}});
+    const result=await dispatch("ensure_dashboard_widget",{...workerWidget,dry_run:false,where:{NotAProperty:"Open"},idempotency_key:"legacy-unknown-property"});
+    expect(result).toMatchObject({ok:false,error:{code:"where_compile_error",send_state:"not_sent"}});
     expect(stub.views.create).not.toHaveBeenCalled();
   });
 
@@ -444,28 +387,12 @@ describe("ensure_dashboard_widget", () => {
   });
 
   it("holds a same-name widget with a different saved filter", async () => {
-    stub.dataSources.retrieve.mockResolvedValue({
-      id: "source-1",
-      properties: { Status: { id: "%3DV%5BM", type: "select" } },
-    });
-    stub.views.retrieve.mockImplementation(async ({ view_id }) =>
-      view_id === "dash-1"
-        ? { ...dashboard(), configuration: { rows: [{ widgets: [{ view_id: "w-1" }] }] } }
-        : {
-            id: "w-1",
-            name: "Open Items",
-            type: "table",
-            data_source_id: "source-1",
-            filter: { property: "=V[M", select: { equals: "Closed" } },
-          }
-    );
-    const result = await dispatch("ensure_dashboard_widget", {
-      ...request,
-      filter: { property: "Status", select: { equals: "Open" } },
-    });
-    expect(result).toMatchObject({
-      ok: false, error: { code: "dashboard_widget_conflict" },
-    });
+    const intent={...workerWidget,filter:{property:"Status",select:{equals:"Open"}}};
+    bindWorker([intent]);
+    stub.dataSources.retrieve.mockResolvedValue({id:workerWidget.data_source_id,properties:{Status:{id:"%3DV%5BM",type:"select"}}});
+    stub.views.retrieve.mockImplementation(async({view_id})=>view_id===workerWidget.view_id?workerRows([[workerChild]]):workerSaved(workerChild,{filter:{property:"=V[M",select:{equals:"Closed"}}}));
+    const result=await dispatch("ensure_dashboard_widget",{...intent,dry_run:false,idempotency_key:"legacy-filter-drift"});
+    expect(result).toMatchObject({ok:false,error:{code:"dashboard_widget_conflict",send_state:"not_sent"}});
     expect(stub.views.create).not.toHaveBeenCalled();
   });
 
@@ -481,33 +408,13 @@ describe("ensure_dashboard_widget", () => {
   });
 
   it("creates once and verifies Dashboard membership", async () => {
-    let dashboardReads = 0;
-    stub.views.retrieve.mockImplementation(async ({ view_id }) => {
-      if (view_id !== "dash-1") {
-        return {
-          id: "new-widget",
-          name: "Open Items",
-          type: "table",
-          data_source_id: "source-1",
-          dashboard_view_id: "dash-1",
-        };
-      }
-      dashboardReads++;
-      return dashboardReads === 1
-        ? dashboard([])
-        : {
-            ...dashboard(),
-            configuration: { rows: [{ widgets: [{ view_id: "new-widget" }] }] },
-          };
-    });
-    stub.views.create.mockResolvedValue({
-      id: "new-widget", name: "Open Items", type: "table", dashboard_view_id: "dash-1",
-    });
-    const result = await dispatch("ensure_dashboard_widget", request);
-    expect(result).toMatchObject({
-      ok: true, data: { action: "created", verified: true },
-    });
+    bindWorker([workerWidget]);let committed=false;
+    stub.views.retrieve.mockImplementation(async({view_id})=>view_id===workerWidget.view_id?workerRows(committed?[[workerChild]]:[]):workerSaved(workerChild));
+    stub.views.create.mockImplementation(async()=>{committed=true;return workerSaved(workerChild);});
+    const result=await dispatch("ensure_dashboard_widget",{...workerWidget,dry_run:false,idempotency_key:"legacy-create"});
+    expect(result).toMatchObject({ok:true,data:{action:"created",verified:true}});
     expect(stub.views.create).toHaveBeenCalledTimes(1);
+    expect(boundWorker!.inspect(workerWidget)).toMatchObject({kind:"observed",receipt:{state:"VERIFIED",providerId:workerChild}});
   });
 
   it("serializes simultaneous ensures without creating duplicate widgets", async () => {
@@ -660,24 +567,13 @@ describe("ensure_dashboard_widget", () => {
     { label: "matching mixed sort", saved: [{ property: "due-id", direction: "ascending" }, { timestamp: "created_time", direction: "descending" }],
       requested: [{ property: "Due", direction: "ascending" }, { timestamp: "created_time", direction: "descending" }], matches: true },
   ])("retains exact timestamp sort identity: $label", async ({ label, saved, requested, matches }) => {
-    const dashId = "dash-timestamps-" + label;
-    stub.dataSources.retrieve.mockResolvedValue({
-      id: "source-1", properties: { Due: { id: "due-id", type: "date" } },
-    });
-    stub.views.retrieve.mockImplementation(async ({ view_id }) =>
-      view_id === dashId
-        ? { ...dashboard([]), id: dashId, configuration: { rows: [{ widgets: [{ view_id: "w-timestamps" }] }] } }
-        : { id: "w-timestamps", name: "Open Items", type: "table",
-            data_source_id: "source-1", dashboard_view_id: dashId,
-            filter: null, sorts: saved }
-    );
-    const result = await dispatch("ensure_dashboard_widget", {
-      ...request, view_id: dashId, sorts: requested,
-    });
-    if (matches) expect(result).toMatchObject({ ok: true, data: { action: "existing", verified: true } });
-    else expect(result).toMatchObject({ ok: false, error: {
-      code: "dashboard_widget_conflict", message: expect.stringContaining("sorts"),
-    } });
+    const intent={...workerWidget,sorts:requested};
+    bindWorker([intent]);
+    stub.dataSources.retrieve.mockResolvedValue({id:workerWidget.data_source_id,properties:{Due:{id:"due-id",type:"date"}}});
+    stub.views.retrieve.mockImplementation(async({view_id})=>view_id===workerWidget.view_id?workerRows([[workerChild]]):workerSaved(workerChild,{sorts:saved}));
+    const result=await dispatch("ensure_dashboard_widget",{...intent,dry_run:false,idempotency_key:"legacy-timestamps-"+label});
+    if(matches)expect(result).toMatchObject({ok:true,data:{action:"existing",verified:true}});
+    else expect(result).toMatchObject({ok:false,error:{code:"dashboard_widget_conflict",message:expect.stringContaining("sorts")}});
     expect(stub.views.create).not.toHaveBeenCalled();
   });
 
@@ -686,23 +582,12 @@ describe("ensure_dashboard_widget", () => {
     { timestamp: "unsupported_time", direction: "descending" },
     { timestamp: "created_time", direction: "sideways" },
   ])("does not discard malformed saved timestamp sorts: %j", async (savedSort) => {
-    const dashId = "dash-malformed-timestamp";
-    stub.dataSources.retrieve.mockResolvedValue({
-      id: "source-1", properties: { Due: { id: "due-id", type: "date" } },
-    });
-    stub.views.retrieve.mockImplementation(async ({ view_id }) =>
-      view_id === dashId
-        ? { ...dashboard([]), id: dashId, configuration: { rows: [{ widgets: [{ view_id: "w-malformed-ts" }] }] } }
-        : { id: "w-malformed-ts", name: "Open Items", type: "table",
-            data_source_id: "source-1", dashboard_view_id: dashId,
-            filter: null, sorts: [savedSort] }
-    );
-    const result = await dispatch("ensure_dashboard_widget", {
-      ...request, view_id: dashId, sorts: [],
-    });
-    expect(result).toMatchObject({ ok: false, error: {
-      code: "dashboard_widget_conflict", message: expect.stringContaining("sorts"),
-    } });
+    const intent={...workerWidget,sorts:[]};
+    bindWorker([intent]);
+    stub.dataSources.retrieve.mockResolvedValue({id:workerWidget.data_source_id,properties:{Due:{id:"due-id",type:"date"}}});
+    stub.views.retrieve.mockImplementation(async({view_id})=>view_id===workerWidget.view_id?workerRows([[workerChild]]):workerSaved(workerChild,{sorts:[savedSort]}));
+    const result=await dispatch("ensure_dashboard_widget",{...intent,dry_run:false,idempotency_key:"legacy-malformed-sort"});
+    expect(result).toMatchObject({ok:false,error:{code:"dashboard_widget_conflict",message:expect.stringContaining("sorts")}});
     expect(stub.views.create).not.toHaveBeenCalled();
   });
 
@@ -736,39 +621,22 @@ describe("ensure_dashboard_widget", () => {
   });
 
   it("does not reject a new widget due to an unrelated ambiguous property alias", async () => {
-    const dashId = "dash-new-alias-collision";
-    stub.views.retrieve.mockImplementation(async ({ view_id }) =>
-      view_id === dashId ? { ...dashboard([]), id: dashId } :
-      { id: "w-new", name: "Open Items", type: "table",
-        data_source_id: "source-1", dashboard_view_id: dashId });
-    stub.dataSources.retrieve.mockResolvedValue({ id: "source-1", properties: {
-      collision: { id: "first-id", type: "status" },
-      Other: { id: "collision", type: "status" },
-      Status: { id: "status-id", type: "status" },
-    } });
-    stub.views.create.mockResolvedValue({
-      id: "w-new", name: "Open Items", type: "table", data_source_id: "source-1",
-    });
-    const result = await dispatch("ensure_dashboard_widget", {
-      ...request, view_id: dashId, where: { Status: "Open" },
-    });
-    expect(result).toMatchObject({ ok: false,
-      error: { code: "dashboard_widget_verification_pending" } });
+    bindWorker([{...workerWidget,filter:statusFilter}]);
+    stub.views.retrieve.mockImplementation(async({view_id})=>view_id===workerWidget.view_id?workerDashboard():workerSaved(workerChild));
+    stub.dataSources.retrieve.mockResolvedValue({id:workerWidget.data_source_id,properties:{collision:{id:"first-id",type:"status"},Other:{id:"collision",type:"status"},Status:{id:"status-id",type:"status"}}});
+    stub.views.create.mockResolvedValue(workerSaved(workerChild));
+    const result=await dispatch("ensure_dashboard_widget",{...workerWidget,where:{Status:"Open"},dry_run:false,idempotency_key:"legacy-new-alias-collision"});
+    expect(result).toMatchObject({ok:false,error:{code:"dashboard_widget_verification_pending"}});
     expect(stub.views.create).toHaveBeenCalledTimes(1);
   });
 
   it("preserves the created ID when immediate readback is unavailable", async () => {
-    const dashId = "dash-readback-unavailable";
-    stub.views.retrieve.mockResolvedValueOnce({ ...dashboard([]), id: dashId })
-      .mockRejectedValue(new Error("temporarily unavailable"));
-    stub.views.create.mockResolvedValue({
-      id: "new-widget", name: "Open Items", type: "table",
-    });
-    const result = await dispatch("ensure_dashboard_widget", { ...request, view_id: dashId });
-    expect(result).toMatchObject({
-      ok: false,
-      error: { code: "dashboard_widget_verification_pending" },
-    });
+    bindWorker([workerWidget]);
+    stub.views.retrieve.mockResolvedValueOnce(workerDashboard()).mockRejectedValue(new Error("temporarily unavailable"));
+    stub.views.create.mockResolvedValue(workerSaved(workerChild));
+    const result=await dispatch("ensure_dashboard_widget",{...workerWidget,dry_run:false,idempotency_key:"legacy-readback-unavailable"});
+    expect(result).toMatchObject({ok:false,error:{code:"dashboard_widget_verification_pending",details:{provider_id:workerChildDashed}}});
+    expect(boundWorker!.inspect(workerWidget)).toMatchObject({kind:"observed",receipt:{state:"PROVIDER_ACK",providerId:workerChild}});
   });
 
   it("reuses a widget when sorts and configuration match across encoded/raw property IDs, and detects configuration/sort drift", async () => {

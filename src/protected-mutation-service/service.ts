@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { CallerKeyBindings, DashboardWidgetReceipts, UnifiedMutationAdmission, validCallerMutationKey, type CallerKeyOperation, type UnifiedLease } from "../coordination/dashboard-widget-receipts.js";
 import { executeWidgetCreate, type WidgetCreateResult } from "../coordination/widget-create-protocol.js";
 import { parseWidgetReceiptScope, fingerprintWidgetIntent } from "../coordination/widget-identity.js";
-import { canonicalId, parseMutationFrame, parseTypedMutationFrame, matchResolvedTypedIntent, type WidgetIntent } from "./protocol.js";
+import { canonicalId, parseMutationFrame, parseTypedMutationFrame, matchResolvedTypedIntent, WidgetWhereResolutionError, type WidgetWhereRefusalCode, type WidgetIntent } from "./protocol.js";
 
 // These are trusted host-side dependencies, NOT serialized IPC fields.
 // No listener/SCM entrypoint is provided until Windows and provider custody
@@ -30,7 +30,7 @@ export type MutationResponse = Readonly<{
   caller_key_bound?: true;
   resolved_intent?: WidgetIntent;
   request_fingerprint?: string;
-  result: WidgetCreateResult | { kind: "hold"; reason: Denial };
+  result: WidgetCreateResult | { kind: "hold"; reason: Denial; refusalCode?: WidgetWhereRefusalCode };
 }>;
 const sid = /^S-1-5-80-(?:[0-9]{1,10}-){4}[0-9]{1,10}$/;
 const hash = /^[a-f0-9]{64}$/;
@@ -73,7 +73,7 @@ export function createMutationHandler(deps: Readonly<{
     const correlation_id = request?.correlation_id ?? typed!.correlation_id;
     let payload = request?.payload ?? typed!.request.base;
     let idempotency_key = request?.idempotency_key;
-    const deny = (reason: Denial): MutationResponse => ({ correlation_id, result: { kind: "hold", reason } });
+    const deny = (reason: Denial, refusalCode?: WidgetWhereRefusalCode): MutationResponse => ({ correlation_id, result: { kind: "hold", reason, ...(refusalCode ? { refusalCode } : {}) } });
     if (payload.view_id !== dashboardId || payload.data_source_id !== dataSourceId ||
         (idempotency_key !== undefined && !approved.has(idempotency_key))) return deny("policy_denied");
     if (!(ledger instanceof DashboardWidgetReceipts)) return deny("service_unavailable");
@@ -109,7 +109,7 @@ export function createMutationHandler(deps: Readonly<{
           const resolved = matchResolvedTypedIntent(typed.request, candidate, fp);
           if (!resolved || !approved.has(fp)) return deny("typed_resolution_refused");
           payload = resolved; idempotency_key = fp;
-        } catch { return deny("typed_resolution_refused"); }
+        } catch (err) { return deny("typed_resolution_refused", err instanceof WidgetWhereResolutionError ? err.code : undefined); }
         finally { if (resolutionTimer !== undefined) clearTimeout(resolutionTimer); }
       }
       if (!idempotency_key || !approved.has(idempotency_key)) return deny("policy_denied");
@@ -129,8 +129,10 @@ export function createMutationHandler(deps: Readonly<{
           ? observed : "dashboard_widget_conflict";
       } : undefined;
       const guardedCheck = typed && resolveWhere ? async (intent: WidgetIntent) => {
-        const resolved = await resolveWhere(typed.request.base, typed.request.where);
-        if (!matchResolvedTypedIntent(typed.request, resolved, idempotency_key)) return "view_filter_schema_unavailable";
+        try {
+          const resolved = await resolveWhere(typed.request.base, typed.request.where);
+          if (!matchResolvedTypedIntent(typed.request, resolved, idempotency_key)) return "view_filter_schema_unavailable";
+        } catch { return "view_filter_schema_unavailable"; }
         return checkNative?.(intent);
       } : checkNative;
       const guardedCreate = unifiedAdmission ? async (intent: WidgetIntent) => {

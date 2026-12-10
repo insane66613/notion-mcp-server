@@ -199,11 +199,15 @@ export function createProtectedMutationClient(transport?: ProtectedMutationTrans
       // refused outcome. Treat contradictory transport evidence as unknown.
       if (own(response, "pending_provider_id") !== undefined && own(response, "state") !== "hold")
         return unknownOutcome(correlation_id);
-      if (own(response, "state") === "refused" && own(response, "result") === undefined) return { ok: false, error: {
-        code: ["not_dashboard", "dashboard_layout_unavailable", "dashboard_full", "invalid_dashboard_row", "dashboard_row_full", "dashboard_widget_conflict", "view_filter_schema_unavailable"].includes(String(own(response, "refusal_code"))) ? String(own(response, "refusal_code")) : "protected_mutation_worker_refused",
-        message: "The authenticated mutation service refused admission. Inspect the durable receipt before retrying.",
-        send_state: "not_sent", retryable: false,
-      } };
+      if (own(response, "state") === "refused" && own(response, "result") === undefined) {
+        const refusal = own(response, "refusal_code");
+        const drift = ["filter", "sorts", "quick_filters", "configuration"].find(field => refusal === "dashboard_widget_conflict_" + field);
+        return { ok: false, error: {
+          code: drift ? "dashboard_widget_conflict" : ["not_dashboard", "dashboard_layout_unavailable", "dashboard_full", "invalid_dashboard_row", "dashboard_row_full", "dashboard_widget_conflict", "view_filter_schema_unavailable", "where_compile_error", "dashboard_widget_property_alias_ambiguous"].includes(String(refusal)) ? String(refusal) : "protected_mutation_worker_refused",
+          message: drift ? "Existing Dashboard widget has different " + drift + "." : refusal === "dashboard_widget_property_alias_ambiguous" ? "The source schema has ambiguous property aliases; widget identity cannot be verified." : "The authenticated mutation service refused admission. Inspect the durable receipt before retrying.",
+          send_state: "not_sent", retryable: false,
+        } };
+      }
       const result = own(response, "result");
       const fingerprint = own(response, "receipt_fingerprint");
       const typed = canonicalTypedGatewayWidgetRequest(operation, sanitized);

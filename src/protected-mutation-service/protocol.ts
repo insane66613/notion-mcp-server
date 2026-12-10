@@ -112,6 +112,12 @@ export function minimalGatewayWidgetIntent(operation: unknown, value: unknown, k
   const intent = canonicalGatewayWidgetIntent(operation, value);
   return intent && key === fingerprintWidgetIntent(intent).fingerprint.sha256 ? intent : undefined;
 }
+export type WidgetWhereRefusalCode = "view_filter_schema_unavailable" | "where_compile_error";
+// Trusted, bounded diagnostics from read-only typed-filter resolution.
+export class WidgetWhereResolutionError extends Error {
+  readonly code: WidgetWhereRefusalCode;
+  constructor(code: WidgetWhereRefusalCode) { super(code); this.code = code; }
+}
 export const TYPED_MUTATION_OPERATION = "dashboard.widget_where_create" as const;
 export type TypedWidgetRequest = Readonly<{ base: WidgetIntent; where: Record<string, unknown>; requestFingerprint: string }>;
 export function canonicalTypedGatewayWidgetRequest(operation: unknown, value: unknown): TypedWidgetRequest | undefined {

@@ -175,6 +175,11 @@ async function routeProtectedMutation(def: OperationDef, raw: RawPayload): Promi
     if (!parsed.success) return missingKey ? keyRequired : { ok: false, error: buildValidationError(def, parsed.error) };
     const params = parsed.data as Record<string, unknown>;
     const required: string[] = [];
+    if ((def.name === "create_view" || def.name === "ensure_dashboard_widget") &&
+        params.where !== undefined && params.filter !== undefined) return { ok: false, error: {
+      code: "filter_conflict", message: "Pass where (typed DSL) or filter (raw JSON), not both.",
+      fix: "Use exactly one of where or filter.", send_state: "not_sent",
+    } };
     if (def.name === "create_view" && params.create_database) {
       if (batch && envelope.atomic === true) return { ok: false, error: {
         code: "atomic_linked_database_unsupported", message: "Atomic linked database creation is unsupported.",

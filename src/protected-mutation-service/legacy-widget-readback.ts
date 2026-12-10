@@ -191,17 +191,22 @@ export function widgetPlacementMatches(rows: DashboardLayout, id: string, placem
   if (placement?.type === "new_row" && rows[index].length !== 1) return false;
   return true;
 }
-export function widgetSettingsMatch(saved: unknown, intent: WidgetIntent, rawProperties?: unknown): boolean {
+// Preserve precise legacy diagnostics without exposing native provider data.
+export function widgetSettingsRefusal(saved: unknown, intent: WidgetIntent, rawProperties?: unknown): string | undefined {
   const child = object(saved);
-  if (!child) return false;
+  if (!child) return "dashboard_widget_conflict";
   const needsSchema = intent.filter !== undefined && intent.filter !== null || intent.sorts !== undefined || intent.quick_filters !== undefined || intent.configuration !== undefined;
   const properties = object(rawProperties);
-  if (needsSchema && (!properties || Object.keys(properties).length === 0 || Object.values(properties).some(p => typeof object(p)?.id !== "string"))) return false;
+  if (needsSchema && (!properties || Object.keys(properties).length === 0 || Object.values(properties).some(p => typeof object(p)?.id !== "string"))) return "view_filter_schema_unavailable";
   const { aliases, ambiguous } = buildPropertyAliasMap((properties ?? {}) as Record<string, {id?: string}>);
-  if (ambiguous.length) return false;
-  // Match only requested configuration, but do not silently drop filter/sort/quick-filter drift.
-  return canonicalViewFilter(child.filter, aliases) === canonicalViewFilter(intent.filter, aliases) &&
-    canonicalViewSorts(child.sorts, aliases) === canonicalViewSorts(intent.sorts, aliases) &&
-    canonicalQuickFilters(child.quick_filters, aliases) === canonicalQuickFilters(intent.quick_filters, aliases) &&
-    (intent.configuration === undefined || viewConfigurationMatches(child.configuration, intent.configuration, aliases));
+  if (ambiguous.length) return "dashboard_widget_property_alias_ambiguous";
+  // Preserve the existing comparison predicates and report the actual first drifted field.
+  if (canonicalViewFilter(child.filter, aliases) !== canonicalViewFilter(intent.filter, aliases)) return "dashboard_widget_conflict_filter";
+  if (canonicalViewSorts(child.sorts, aliases) !== canonicalViewSorts(intent.sorts, aliases)) return "dashboard_widget_conflict_sorts";
+  if (canonicalQuickFilters(child.quick_filters, aliases) !== canonicalQuickFilters(intent.quick_filters, aliases)) return "dashboard_widget_conflict_quick_filters";
+  if (intent.configuration !== undefined && !viewConfigurationMatches(child.configuration, intent.configuration, aliases)) return "dashboard_widget_conflict_configuration";
+  return undefined;
+}
+export function widgetSettingsMatch(saved: unknown, intent: WidgetIntent, rawProperties?: unknown): boolean {
+  return widgetSettingsRefusal(saved, intent, rawProperties) === undefined;
 }
