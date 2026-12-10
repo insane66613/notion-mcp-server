@@ -1179,8 +1179,8 @@ register({
   schema: UpdateViewParams,
   example: { view_id: "<view-id>", name: "Renamed" },
   handler: tryHandler(async ({ view_id, name, where, filter, quick_filters, sorts, configuration, clear, verbose }) => {
-    const compiled = compileViewFilter(where, filter);
-    if (!compiled.ok) return { ok: false, error: compiled.error };
+    const conflict = viewFilterConflict(where, filter);
+    if (conflict) return { ok: false, error: conflict };
     const toClear = new Set(clear ?? []);
     if (quick_filters !== undefined && toClear.has("quick_filters")) return { ok: false, error: {
       code: "quick_filter_conflict",
@@ -1194,6 +1194,34 @@ register({
         fix: "Pass configuration to replace it, or clear:['configuration'] to remove it, not both.",
       } };
     }
+    const notion = await getClient();
+    let propertyTypes: ViewFilterProperties | undefined;
+    if (where !== undefined && !toClear.has("filter")) {
+      // Update must compile under the same authenticated source schema as create.
+      // A view's source ID is provider-owned, not caller-authored metadata.
+      let existing: Awaited<ReturnType<typeof notion.views.retrieve>>;
+      try {
+        existing = await notion.views.retrieve({ view_id });
+      } catch (error) {
+        if (error instanceof APIResponseError) throw error;
+        return { ok: false, error: {
+          code: "view_filter_schema_unavailable",
+          message: "The target view's data source could not be authenticated.",
+          fix: "Retrieve the view and its source schema before retrying this filter update.",
+        } };
+      }
+      const sourceId = (existing as { data_source_id?: unknown } | null)?.data_source_id;
+      if (typeof sourceId !== "string" || !sourceId.trim()) return { ok: false, error: {
+        code: "view_filter_schema_unavailable",
+        message: "The target view has no verified data source.",
+        fix: "Inspect get_view(verbose:true) and verify data_source_id.",
+      } };
+      const resolved = await resolveViewFilterProperties(notion, sourceId);
+      if (!resolved.ok) return { ok: false, error: resolved.error };
+      propertyTypes = resolved.properties;
+    }
+    const compiled = compileViewFilter(where, filter, propertyTypes);
+    if (!compiled.ok) return { ok: false, error: compiled.error };
     const body: Record<string, unknown> = { view_id };
     if (name !== undefined) body.name = name;
     if (compiled.filter !== undefined) body.filter = compiled.filter;
@@ -1204,7 +1232,6 @@ register({
     if (toClear.has("quick_filters")) body.quick_filters = null;
     if (toClear.has("sorts")) body.sorts = null;
     if (toClear.has("configuration")) body.configuration = null;
-    const notion = await getClient();
     // A valid typed configuration is not necessarily valid for the target
     // view. Fail closed before sending a mutation if the existing type cannot
     // be retrieved or does not match. Clearing a configuration has no new
