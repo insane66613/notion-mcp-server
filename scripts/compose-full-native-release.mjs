@@ -2,8 +2,8 @@
 // service authorization, credential custody or native release acceptance.
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync,
-  openSync, readFileSync, readdirSync, realpathSync, writeSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync,
+  openSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -37,21 +37,6 @@ function validWindowsName(relativePath) {
   }
 }
 function sameNode(a,b) { return a.dev===b.dev&&a.ino===b.ino&&a.mode===b.mode; }
-function stableFileBytes(file) {
-  const before=lstatSync(file);
-  if(!before.isFile()||before.isSymbolicLink())throw Error("metadata file unavailable");
-  const fd=openSync(file,constants.O_RDONLY|(constants.O_NOFOLLOW??0));
-  try{
-    const opened=fstatSync(fd);
-    if(!opened.isFile()||opened.size>256*1024*1024||!sameNode(before,opened))
-      throw Error("metadata file identity mismatch");
-    const bytes=readFileSync(fd);
-    const after=lstatSync(file);
-    if(!sameNode(opened,after)||bytes.length!==opened.size||after.isSymbolicLink())
-      throw Error("metadata file changed during read");
-    return bytes;
-  }finally{closeSync(fd);}
-}
 export function inventory(directory,maxFiles=10000) {
   const root=checkedPath(directory,"inventory");
   if (!lstatSync(root).isDirectory()) throw Error("not a directory");
@@ -104,7 +89,9 @@ export function inventory(directory,maxFiles=10000) {
   if(new Set(files.map(f=>f.path.toLowerCase())).size!==files.length)throw Error("case-colliding package entries");
   return Object.freeze(files);
 }
-export function composeFullCandidate({repo,build,native,output,head}) {
+export function composeFullCandidate({repo,build,native,head,...unsupported}) {
+  // No pathname output is permitted. The report is untrusted source-only data.
+  if(Object.hasOwn(unsupported,"output"))throw Error("manifest output path prohibited");
   if(!SHA.test(head))throw Error("invalid exact source SHA");
   const sourceRoot=checkedPath(repo,"repository");
   const gitRoot=checkedPath(git(sourceRoot,"rev-parse","--show-toplevel"),"repository");
@@ -113,12 +100,12 @@ export function composeFullCandidate({repo,build,native,output,head}) {
   if(!childOf(sourceRoot,buildRoot))throw Error("build must be within exact checkout");
   if(git(sourceRoot,"rev-parse","HEAD")!==head)throw Error("source HEAD drift");
   if(git(sourceRoot,"status","--porcelain","--untracked-files=no")!=="")throw Error("dirty tracked source");
-  const tree=git(sourceRoot,"rev-parse","HEAD^{tree}");
+  const tree=git(sourceRoot,"rev-parse",head+"^{tree}");
   if(!SHA.test(tree))throw Error("source tree unavailable");
-  const packageFile=join(sourceRoot,"package.json");
-  const serviceFile=join(sourceRoot,"native/protected-mutation-pipe/ScmServiceDispatcher.cs");
-  const packageBytes=stableFileBytes(packageFile);
-  const serviceBytes=stableFileBytes(serviceFile);
+  const pinnedBlob=(filename)=>execFileSync("git",["-C",sourceRoot,"show",head+":"+filename],
+    {timeout:12000,maxBuffer:4*1024*1024});
+  const packageBytes=pinnedBlob("package.json");
+  const serviceBytes=pinnedBlob("native/protected-mutation-pipe/ScmServiceDispatcher.cs");
   const packageVersion=JSON.parse(packageBytes.toString("utf8")).version;
   const serviceCode=serviceBytes.toString("utf8");
   const serviceMatch=/public const string ServiceName = "([A-Za-z0-9._-]+)";/.exec(serviceCode);
@@ -128,19 +115,10 @@ export function composeFullCandidate({repo,build,native,output,head}) {
   if(!compiled.some(f=>f.path==="index.js"))throw Error("compiled entrypoint missing");
   const nativeFiles=native==="-"?[]:inventory(native);
   const nativeFilenamePresent=nativeFiles.some(f=>f.path==="NotionAwkoyDashboardMutation.exe");
-  const target=resolve(output);
-  const parent=checkedPath(dirname(target),"manifest output");
-  const parentWitness=lstatSync(parent);
-  if(!parentWitness.isDirectory()||parentWitness.isSymbolicLink()||
-     existsSync(target)||same(parent,sourceRoot)||childOf(sourceRoot,parent))
-    throw Error("manifest output must be new and outside source");
-  const filename=target.substring(target.lastIndexOf(sep)+1);
-  validWindowsName(filename);
-  const canonicalTarget=join(parent,filename);
   const report={
-    schema:"notionawkoy-pr39-worker-candidate-inventory-v2",
+    schema:"notionawkoy-pr39-worker-candidate-inventory-v3",
     status:"SOURCE_CANDIDATE_ONLY",
-    source_sha:head,source_tree:tree,
+    source_sha:head,source_tree:tree,source_metadata_from_pinned_git_objects:true,
     source_metadata_sha256:{package_json:digest(packageBytes),
       scm_service_source:digest(serviceBytes)},
     package_version:packageVersion,service_name:serviceMatch[1],
@@ -159,30 +137,19 @@ export function composeFullCandidate({repo,build,native,output,head}) {
       "approved rollback and independent release readback"
     ]
   };
+  // Refuse after an unexpected source change. Metadata is pinned to the
+  // supplied Git object even if a tracked worktree file changes concurrently.
+  if(git(sourceRoot,"rev-parse","HEAD")!==head||
+     git(sourceRoot,"status","--porcelain","--untracked-files=no")!=="")
+    throw Error("source changed during inventory");
   const payload=Buffer.from(JSON.stringify(report,null,2)+"\n");
-  if(!sameNode(parentWitness,lstatSync(parent))||
-     !same(checkedPath(parent,"manifest output"),parent))
-     throw Error("manifest parent identity changed");
-  const fd=openSync(canonicalTarget,constants.O_CREAT|constants.O_EXCL|constants.O_WRONLY,0o600);
-  try {
-    let written=0;
-    while(written<payload.length) {
-      const count=writeSync(fd,payload,written,payload.length-written);
-      if(count<=0)throw Error("manifest write failed");
-      written+=count;
-    }
-    fsyncSync(fd);
-  }finally {closeSync(fd);}
-  if(!sameNode(parentWitness,lstatSync(parent))||
-     !same(checkedPath(parent,"manifest output"),parent))
-     throw Error("manifest parent identity changed after write");
-  return {report,sha256:digest(payload)};
+  return {report,sha256:digest(payload),buffer:payload};
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href) {
-  const [repo,build,native,output,head]=process.argv.slice(2);
-  if(!repo||!build||!native||!output||!head||process.argv.length!==7)
-    throw Error("Usage: compose-full-native-release.mjs REPO BUILD NATIVE_OR_DASH REPORT EXACT_SHA");
-  const result=composeFullCandidate({repo,build,native,output,head});
-  process.stdout.write(JSON.stringify({sha256:result.sha256,compiled_count:result.report.compiled_count,
-    native_count:result.report.native_count,activation_authorized:false,build_source_verified:false})+"\n");
+  const [repo,build,native,head]=process.argv.slice(2);
+  if(!repo||!build||!native||!head||process.argv.length!==6)
+    throw Error("Usage: compose-full-native-release.mjs REPO BUILD NATIVE_OR_DASH EXACT_SHA");
+  const result=composeFullCandidate({repo,build,native,head});
+  process.stdout.write(result.buffer);
+  process.stderr.write("UNAPPROVED_SOURCE_INVENTORY_SHA256="+result.sha256+"\n");
 }

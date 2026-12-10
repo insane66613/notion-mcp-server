@@ -2,137 +2,121 @@ import { describe, it, expect } from "vitest";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { createHash, randomUUID } from "node:crypto";
-import { execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
+import { createHash, randomUUID } from "node:crypto";
+import { execFileSync, spawnSync } from "node:child_process";
 import { composeFullCandidate, inventory } from "../scripts/compose-full-native-release.mjs";
 
 const head=execFileSync("git",["rev-parse","HEAD"],{encoding:"utf8"}).trim();
+const digest=bytes=>createHash("sha256").update(bytes).digest("hex");
+const input=(native="-",build=resolve("build"))=>({repo:process.cwd(),build,native,head});
 function temp() {
-  const root=mkdtempSync(join(tmpdir(),"pr39-full-native-report-"));
-  return {root, dispose:()=>rmSync(root,{recursive:true,force:true})};
+  const root=mkdtempSync(join(tmpdir(),"pr39-pure-worker-report-"));
+  return {root,dispose:()=>rmSync(root,{recursive:true,force:true})};
 }
-describe("PR39 worker candidate inventory is never release approval",()=>{
-  it("records every build byte but explicitly refuses source provenance and activation",()=>{
+describe("PR39 worker inventory is pure candidate data, not release approval",()=>{
+  it("returns exact candidate bytes and pinned Git-object metadata without writing an output",()=>{
+    const r=composeFullCandidate(input());
+    const pkg=execFileSync("git",["show",head+":package.json"]);
+    const scm=execFileSync("git",["show",head+":native/protected-mutation-pipe/ScmServiceDispatcher.cs"]);
+    expect(r.sha256).toBe(digest(r.buffer));
+    expect(JSON.parse(r.buffer.toString("utf8"))).toEqual(r.report);
+    expect(r.report.source_sha).toBe(head);
+    expect(r.report.source_tree).toBe(execFileSync("git",["rev-parse",head+"^{tree}"],{encoding:"utf8"}).trim());
+    expect(r.report.source_metadata_from_pinned_git_objects).toBe(true);
+    expect(r.report.source_metadata_sha256.package_json).toBe(digest(pkg));
+    expect(r.report.source_metadata_sha256.scm_service_source).toBe(digest(scm));
+    expect(r.report.activation_authorized).toBe(false);
+    expect(r.report.build_source_verified).toBe(false);
+    expect(r.report.native_executable_verified).toBe(false);
+    expect(r.report.native_filename_present).toBe(false);
+    expect(r.report.compiled_count).toBeGreaterThan(70);
+  });
+  it("CLI emits a complete report only through stdout, no output-path argument",()=>{
+    const args=[resolve("scripts/compose-full-native-release.mjs"),process.cwd(),resolve("build"),"-",head];
+    const call=spawnSync(process.execPath,args,{encoding:"utf8",timeout:20000,maxBuffer:2*1024*1024});
+    expect(call.status,call.stderr).toBe(0);
+    const report=JSON.parse(call.stdout);
+    expect(report.source_sha).toBe(head);
+    expect(report.activation_authorized).toBe(false);
+    expect(call.stderr).toContain("UNAPPROVED_SOURCE_INVENTORY_SHA256=");
+    expect(call.stderr).toContain(digest(Buffer.from(call.stdout)));
+    const invalid=spawnSync(process.execPath,[...args.slice(0,4),resolve("unused.json"),head],
+      {encoding:"utf8",timeout:20000,maxBuffer:2*1024*1024});
+    expect(invalid.status).not.toBe(0);
+  });
+  it("does not authorize an arbitrary file named like a native worker",()=>{
     const f=temp();try{
-      const output=join(f.root,"candidate.json");
-      const result=composeFullCandidate({repo:process.cwd(),build:resolve("build"),native:"-",output,head});
-      expect(result.report.source_sha).toBe(head);
-      expect(result.report.activation_authorized).toBe(false);
-      expect(result.report.status).toBe("SOURCE_CANDIDATE_ONLY");
-      expect(result.report.native_filename_present).toBe(false);
-      expect(result.report.build_source_verified).toBe(false);
-      expect(result.report.native_executable_verified).toBe(false);
-      expect(result.report.compiled_count).toBeGreaterThan(70);
-      expect(result.report.package_version).toBe("3.6.1");
-      expect(result.report.service_name).toBe("NotionAwkoyDashboardMutation");
-      expect(result.report.source_metadata_sha256.package_json).toMatch(/^[a-f0-9]{64}$/);
-      const bytes=readFileSync(output);
-      expect(createHash("sha256").update(bytes).digest("hex")).toBe(result.sha256);
-      expect(JSON.parse(bytes.toString("utf8")).compiled_build).toEqual(result.report.compiled_build);
-      expect(()=>composeFullCandidate({repo:process.cwd(),build:resolve("build"),native:"-",output,head})).toThrow("manifest output");
+      const native=join(f.root,"native");
+      mkdirSync(native);
+      writeFileSync(join(native,"NotionAwkoyDashboardMutation.exe"),"synthetic test only");
+      const r=composeFullCandidate(input(native));
+      expect(r.report.native_filename_present).toBe(true);
+      expect(r.report.native_executable_verified).toBe(false);
+      expect(r.report.activation_authorized).toBe(false);
     }finally{f.dispose();}
   });
-  it("does not infer SCM approval from a candidate executable filename",()=>{
+  it("rejects the legacy writable output parameter without any new file",()=>{
     const f=temp();try{
-      const native=join(f.root,"native"),output=join(f.root,"candidate.json");
-      mkdirSync(native);writeFileSync(join(native,"NotionAwkoyDashboardMutation.exe"),Buffer.from("synthetic test only"));
-      const result=composeFullCandidate({repo:process.cwd(),build:resolve("build"),native,output,head});
-      expect(result.report.native_filename_present).toBe(true);
-      expect(result.report.native_count).toBe(1);
-      expect(result.report.native_executable_verified).toBe(false);
-      expect(result.report.activation_authorized).toBe(false);
-      expect(result.report.remaining_gates).toContain("operator-signed SCM identity, ACL, credential and migration receipt");
-    }finally{f.dispose();}
-  });
-  it("rejects an arbitrary Git revision before writing a manifest",()=>{
-    const f=temp();try{
-      const output=join(f.root,"candidate.json");
-      expect(()=>composeFullCandidate({repo:process.cwd(),build:resolve("build"),native:"-",output,head:"0".repeat(40)}))
-        .toThrow("source HEAD drift");
-      expect(existsSync(output)).toBe(false);
-    }finally{f.dispose();}
-  });
-  it("rejects path links within a native artifact",()=>{
-    const f=temp();try{
-      const native=join(f.root,"native"),output=join(f.root,"candidate.json");
-      mkdirSync(native);writeFileSync(join(f.root,"outside"),"outside");
-      symlinkSync(join(f.root,"outside"),join(native,"redirect.txt"));
-      expect(()=>inventory(native)).toThrow("symbolic-link inventory refused");
-      expect(()=>composeFullCandidate({repo:process.cwd(),build:resolve("build"),native,output,head}))
-        .toThrow("symbolic-link inventory refused");
-      expect(existsSync(output)).toBe(false);
-    }finally{f.dispose();}
-  });
-  it("rejects a linked inventory root",()=>{
-    const f=temp();try {
-      const real=join(f.root,"native"),linked=join(f.root,"linked-native");
-      mkdirSync(real);writeFileSync(join(real,"item.dll"),"synthetic");
-      symlinkSync(real,linked,"junction");
-      expect(()=>inventory(linked)).toThrow("symlinked inventory path refused");
-    }finally{f.dispose();}
-  });
-  it("rejects a linked output parent that resolves into the Git checkout",()=>{
-    const f=temp();try{
-      const linked=join(f.root,"linked-output");
+      const target=join(f.root,"unapproved.json");
+      expect(()=>composeFullCandidate({...input(),output:target}))
+        .toThrow("manifest output path prohibited");
+      expect(existsSync(target)).toBe(false);
+      const linked=join(f.root,"linked-to-source");
       symlinkSync(process.cwd(),linked,"junction");
-      const output=join(linked,"should-never-create-"+randomUUID()+".json");
-      expect(()=>composeFullCandidate({repo:process.cwd(),build:resolve("build"),native:"-",output,head}))
-        .toThrow("symlinked manifest output path refused");
-      expect(existsSync(output)).toBe(false);
+      const another=join(linked,"should-not-appear-"+randomUUID()+".json");
+      expect(()=>composeFullCandidate({...input(),output:another}))
+        .toThrow("manifest output path prohibited");
+      expect(existsSync(another)).toBe(false);
     }finally{f.dispose();}
+  });
+  it("rejects a mismatched Git HEAD without a report",()=>{
+    expect(()=>composeFullCandidate({...input(),head:"0".repeat(40)})).toThrow("source HEAD drift");
   });
   it("rejects a Git subdirectory masquerading as the checkout root",()=>{
-    const f=temp();try{
-      const output=join(f.root,"candidate.json");
-      expect(()=>composeFullCandidate({repo:resolve("scripts"),build:resolve("build"),native:"-",output,head}))
-        .toThrow("repo is not the Git checkout root");
-      expect(existsSync(output)).toBe(false);
-    }finally{f.dispose();}
+    expect(()=>composeFullCandidate({...input(),repo:resolve("scripts")}))
+      .toThrow("repo is not the Git checkout root");
   });
-  it("accepts a deliberately wrong-source build only as explicitly unverified bytes",()=>{
-    const f=temp();
-    const build=join(process.cwd(),".pr39-synthetic-compiled-"+randomUUID());
+  it("treats a deliberately unrelated build as unverified bytes, never source proof",()=>{
+    const path=join(process.cwd(),".pr39-wrong-build-"+randomUUID());
     try{
-      mkdirSync(build);writeFileSync(join(build,"index.js"),"// unrelated synthetic build");
-      const result=composeFullCandidate({repo:process.cwd(),build,native:"-",output:join(f.root,"candidate.json"),head});
-      expect(result.report.compiled_count).toBe(1);
-      expect(result.report.compiled_build[0].sha256).toBe(
-        createHash("sha256").update("// unrelated synthetic build").digest("hex"));
-      expect(result.report.build_source_verified).toBe(false);
-      expect(result.report.activation_authorized).toBe(false);
-    }finally{rmSync(build,{recursive:true,force:true});f.dispose();}
+      mkdirSync(path);
+      writeFileSync(join(path,"index.js"),"// unrelated build bytes");
+      const r=composeFullCandidate(input("-",path));
+      expect(r.report.compiled_count).toBe(1);
+      expect(r.report.compiled_build[0].sha256).toBe(digest(Buffer.from("// unrelated build bytes")));
+      expect(r.report.build_source_verified).toBe(false);
+      expect(r.report.activation_authorized).toBe(false);
+    }finally{rmSync(path,{recursive:true,force:true});}
   });
-  it("rejects reserved Windows output names before opening any file",()=>{
+  it("rejects symlinked inventory roots and descendant links",()=>{
     const f=temp();try{
-      for(const bad of ["CON.txt","NUL","COM1.log","LPT9","trailing.","name?.json"]) {
-        expect(()=>composeFullCandidate({
-          repo:process.cwd(),build:resolve("build"),native:"-",
-          output:join(f.root,bad),head
-        })).toThrow("Windows filesystem name collision");
-      }
+      const native=join(f.root,"native"),linked=join(f.root,"linked");
+      mkdirSync(native);
+      writeFileSync(join(native,"test.dll"),"test");
+      symlinkSync(native,linked,"junction");
+      expect(()=>inventory(linked)).toThrow("symlinked inventory path refused");
+      symlinkSync(join(native,"test.dll"),join(native,"redirect.dll"));
+      expect(()=>inventory(native)).toThrow("symbolic-link inventory refused");
     }finally{f.dispose();}
   });
-  it("refuses a directory swapped for a junction between traversal checks",async()=>{
-    const f=temp();
-    const native=join(f.root,"native"),sub=join(native,"sub");
-    const outside=join(f.root,"outside");
+  it("detects a directory replaced with a junction between traversal checks",async()=>{
+    const f=temp(),native=join(f.root,"native"),sub=join(native,"sub"),outside=join(f.root,"outside");
     const injectedFile=join(process.cwd(),".pr39-race-test-"+randomUUID()+".mjs");
-    try {
+    try{
       mkdirSync(native);mkdirSync(sub);mkdirSync(outside);
       writeFileSync(join(sub,"real.dll"),"original");
       writeFileSync(join(outside,"foreign.dll"),"foreign");
       const source=readFileSync(resolve("scripts/compose-full-native-release.mjs"),"utf8");
-      const targetLine="        visit(full);";
-      expect(source.split(targetLine)).toHaveLength(2);
-      const replacement="        renameSync(full,full+'.original'); symlinkSync("+JSON.stringify(outside)+",full,'junction');\n"+targetLine;
-      const injected="import {renameSync,symlinkSync} from 'node:fs';\n"+source.replace(targetLine,replacement);
-      writeFileSync(injectedFile,injected);
+      const anchor="        visit(full);";
+      expect(source.split(anchor)).toHaveLength(2);
+      const inject="        renameSync(full,full+'.original'); symlinkSync("+JSON.stringify(outside)+",full,'junction');\n"+anchor;
+      writeFileSync(injectedFile,"import {renameSync,symlinkSync} from 'node:fs';\n"+source.replace(anchor,inject));
       const loaded=await import(pathToFileURL(injectedFile).href);
       expect(()=>loaded.inventory(native)).toThrow(/identity changed|symlink|junction/);
     }finally{rmSync(injectedFile,{force:true});f.dispose();}
   });
-  it("rejects a non-NFC filename on the Windows target",()=>{
+  it("rejects non-NFC paths within an inventory on Windows",()=>{
     const f=temp();try{
       const native=join(f.root,"native");
       mkdirSync(native);writeFileSync(join(native,"e\u0301.txt"),"synthetic");
