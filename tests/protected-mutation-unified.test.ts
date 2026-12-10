@@ -27,17 +27,19 @@ const visual={component_type:"kpi_card",props:{component_id:"one",title:"Metrics
 const visualFp=compositeRequestFingerprint("render_visual_component",visual);
 const salt="fixture-salt-012345678901234567890123456789";
 const legacyKey=createHmac("sha256",salt).update("historical-key").digest("hex");
-function setup(state="completed",phaseStatus="response_verified",claim=false){
+function setup(state="completed",phaseStatus="response_verified",claim=false,omitClaims=false){
   const dir=realpathSync.native(mkdtempSync(path.join(tmpdir(),"unified-admission-"))),handles:Array<{close():void}>=[];
   const options=(name:string,mode:LedgerOptions["mode"]="open"):LedgerOptions=>({databasePath:path.join(dir,name),mode,verifyLocalPath:f=>path.dirname(f)===dir,verifyScope:s=>s.workspaceId===workspaceId&&s.principalId===principalId});
   const legacyPath=path.join(dir,"legacy.json");
-  const legacy={version:1,hash_salt:salt,entries:{[legacyKey]:{key_hash:legacyKey,operation:"ensure_dashboard_widget",state,downstream_write_attempted:true,downstream_write_count:1,operation_result_ok:true,updated_at:"2026-12-10T00:00:00Z",attempts:[{receipt_id:uid()}],submitted_attempt_count:1,effect_identifiers:[uid()],phase_progress:{1:{status:phaseStatus}}}},target_claims:claim?{"claim":legacyKey}:{}};
+  const legacy={version:1,hash_salt:salt,entries:{[legacyKey]:{key_hash:legacyKey,operation:"ensure_dashboard_widget",state,downstream_write_attempted:true,downstream_write_count:1,operation_result_ok:true,updated_at:"2026-12-10T00:00:00Z",attempts:[{receipt_id:uid()}],submitted_attempt_count:1,effect_identifiers:[uid()],phase_progress:{1:{status:phaseStatus}}}},...(!omitClaims?{target_claims:claim?{"claim":legacyKey}:{}}:{})};
   const raw=Buffer.from(JSON.stringify(legacy,null,2)+"\n");writeFileSync(legacyPath,raw);
   const proof:FrozenLegacyFence={databasePath:legacyPath,sha256:createHash("sha256").update(raw).digest("hex"),count:1,verifyLocalPath:options("legacy.json").verifyLocalPath,verifyComplete:()=>true};
   const openChildren=(mode:LedgerOptions["mode"])=>{const w=DashboardWidgetReceipts.open(options("widget.sqlite",mode)),k=CallerKeyBindings.open(options("key.sqlite",mode)),c=CompositeMutationReceipts.open(options("composite.sqlite",mode));if(w.kind!=="opened"||k.kind!=="opened"||c.kind!=="opened")throw Error("child open");handles.push(w.ledger,k.store,c.store);return {widgets:w.ledger,keys:k.store,composites:c.store,legacy:proof};};
   const stores=openChildren("initialize");
   const openGate=(mode:LedgerOptions["mode"],children=stores,host?:Parameters<typeof UnifiedMutationAdmission.open>[2])=>{const r=UnifiedMutationAdmission.open(options("gate.sqlite",mode),children,host);if(r.kind!=="opened")throw Error("gate open");handles.push(r.admission);return r.admission;};
-  const gate=openGate("initialize");
+  let gate:UnifiedMutationAdmission;
+  try {gate=openGate("initialize");}
+  catch(error){for(const h of handles.reverse())h.close();rmSync(dir,{recursive:true,force:true});throw error;}
   const widgetHandler=(admission:UnifiedMutationAdmission|undefined,create=vi.fn(async()=>providerId),verify=vi.fn(async()=>true),beforeCreate?:()=>Promise<string|{existingProviderId:string}|undefined>)=>createMutationHandler({policy:{gatewaySid:peer.sid,workspaceId,principalId,dashboardId:dashboard,dataSourceId:source,approvedIntentFingerprints:[fp.fingerprint.sha256,fp2.fingerprint.sha256]},provider:{identity:async()=>identity,createWidget:create,verifyWidget:verify,...(beforeCreate?{beforeCreate}:{})},ledger:stores.widgets,callerKeys:stores.keys,unifiedAdmission:admission,timeoutMs:1000});
   const compositeHandler=(admission:UnifiedMutationAdmission|undefined)=>createCompositeVisualHandler({policy:{gatewaySid:peer.sid,workspaceId,principalId,pageId:page,allowTrustedHtml:true,approvedRequestFingerprints:[visualFp],approvedPrimitives:["upload_file","append_blocks","update_block"]},store:stores.composites,credential:"fixture-not-live",unifiedAdmission:admission,timeoutMs:1000});
   const rows=()=>{const d=new DatabaseSync(options("gate.sqlite").databasePath,{readOnly:true});try{return d.prepare("SELECT state,operation,effect_id FROM unified_jobs ORDER BY rowid").all();}finally{d.close();}};
@@ -53,6 +55,11 @@ function fakeComposite(uncertain=false){const writes:string[]=[],uploads=new Map
 const makeClient=(f:ReturnType<typeof setup>,create?:()=>Promise<unknown>,verify?:()=>Promise<boolean>)=>{const frame=createUnifiedGatewayFrameHandler(f.widgetHandler(f.gate,create as any,verify as any),f.compositeHandler(f.gate));return createProtectedMutationClient(r=>frame(peer,Buffer.from(JSON.stringify(r))),10000);};
 
 describe("unified worker admission",()=>{
+  it("refuses historical evidence without an explicit target-claims inventory",()=>{
+    let opened:ReturnType<typeof setup>|undefined;
+    try {expect(()=>{opened=setup("completed","response_verified",false,true);}).toThrow("gate open");}
+    finally {opened?.dispose();}
+  });
   it("commits a verified existing Dashboard widget without CREATE and releases unified admission",async()=>{
     const f=setup();const create=vi.fn(async()=>providerId);const verify=vi.fn(async()=>true);
     try {

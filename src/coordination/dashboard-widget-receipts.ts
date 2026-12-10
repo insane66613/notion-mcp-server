@@ -837,7 +837,10 @@ function readFrozenLegacy(proof:FrozenLegacyFence,key?:string):{stamp:string;cle
   const raw=readFileSync(file);if(raw.length>64*1024*1024||fileIdentity(file)!==id||createHash("sha256").update(raw).digest("hex")!==proof.sha256)throw Error("legacy snapshot changed");
   const root=legacyObject(JSON.parse(raw.toString("utf8")));
   if(!raw.equals(Buffer.from(JSON.stringify(root,null,2)+"\n"))||root.version!==1||typeof root.hash_salt!=="string"||root.hash_salt.length<32||root.target_admission_witnesses!==undefined)throw Error("legacy contract invalid");
-  const entries=legacyObject(root.entries),claims=root.target_claims===undefined?{}:legacyObject(root.target_claims);
+  // A missing claim inventory is unknown history, not an empty inventory.
+  // Match v4 migration: only an explicit empty map can establish no target claims.
+  if(!Object.hasOwn(root,"target_claims"))throw Error("legacy target claims inventory missing");
+  const entries=legacyObject(root.entries),claims=legacyObject(root.target_claims);
   if(Object.keys(entries).length!==proof.count||proof.verifyComplete(proof.sha256,proof.count)!==true)throw Error("legacy completeness unavailable");
   let clear=Object.keys(claims).length===0;
   for(const [hash,value] of Object.entries(entries)){
