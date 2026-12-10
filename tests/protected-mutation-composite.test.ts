@@ -25,6 +25,8 @@ const tabsManifest={manifest:{dashboard_id:"example",title:"Example",target_page
   tabs:[{label:"Summary",markdown:"Summary body"},{label:"Evidence"}],visuals:[],native_views:[]}};
 const mixedTabsBannerManifest={manifest:{...mixedBannerManifest.manifest,tabs:tabsManifest.manifest.tabs}};
 const dashboardViewId=uid(),dataSourceId=uid();
+const navigationManifest={manifest:{dashboard_id:"example",title:"Example",target_page_id:page,
+  navigation:[{title:"Summary",target_id:uid(),badge:"New"},{title:"Notes"}],visuals:[],native_views:[]}};
 const nativeViewManifest={manifest:{dashboard_id:"example",title:"Example",target_page_id:page,visuals:[],
   native_views:[{id:"case-status",name:"Case status",data_source_id:dataSourceId,type:"table",
     mode:"dashboard_widget",dashboard_view_id:dashboardViewId}]}};
@@ -43,7 +45,7 @@ function storage(){
   return {options,open,rows:()=>{const db=new DatabaseSync(file,{readOnly:true});try{return db.prepare("SELECT state,phase_index,phase_count,effects,plan,plan_digest FROM composite_jobs").all();}finally{db.close();}},dispose(){for(const s of stores.reverse())s.close();rmSync(dir,{recursive:true,force:true});}};
 }
 afterEach(()=>vi.unstubAllGlobals());
-function fakeVisual(opts:{signed?:boolean;failSend?:boolean;existing?:boolean;incomplete?:boolean;secondFail?:boolean;denyPrimitive?:boolean;bannerUnknown?:boolean;bannerDrift?:boolean;bannerColorDrift?:unknown;tabsUnknown?:boolean;tabsDrift?:boolean;approveViews?:boolean;viewDrift?:boolean;viewUnknown?:boolean}={}){
+function fakeVisual(opts:{signed?:boolean;failSend?:boolean;existing?:boolean;incomplete?:boolean;secondFail?:boolean;denyPrimitive?:boolean;bannerUnknown?:boolean;bannerDrift?:boolean;bannerColorDrift?:unknown;tabsUnknown?:boolean;tabsDrift?:boolean;approveViews?:boolean;viewDrift?:boolean;viewUnknown?:boolean;navigationDrift?:boolean;navigationUnknown?:boolean}={}){
   const s=storage(),store=s.open("initialize"),uploads=new Map<string,{id:string;status:string;filename:string;content_type:string}>(),blocks=new Map<string,any>(),writes:string[]=[];
   const nestedBlocks=new Map<string,any[]>(),nativeViews=new Map<string,any>(),dashboardChildren:string[]=[];
   const knownBlock=uid();
@@ -83,6 +85,7 @@ function fakeVisual(opts:{signed?:boolean;failSend?:boolean;existing?:boolean;in
       const block=kind==="callout"?
         {id,type:"callout",parent:{type:"page_id",page_id:page},callout:{...body.children[0].callout,color:nativeColor}}:
         kind==="tab"?{id,type:"tab",parent:{type:"page_id",page_id:page},tab:{}}:
+        kind==="toggle"?{id,type:"toggle",parent:{type:"page_id",page_id:page},toggle:{rich_text:body.children[0].toggle.rich_text}}:
         {id,type:"embed",parent:{type:"page_id",page_id:page},embed:append?body.children[0].embed:body.embed};
       if(kind==="tab"){
         const panels=body.children[0].tab.children as any[];
@@ -96,10 +99,17 @@ function fakeVisual(opts:{signed?:boolean;failSend?:boolean;existing?:boolean;in
           return {id:childId,type:"paragraph",parent:{type:"block_id",block_id:id},paragraph:para};
         }));
       }
+      if(kind==="toggle"){
+        const navChildren=body.children[0].toggle.children as any[];
+        nestedBlocks.set(id,navChildren.map((nav,i)=>({id:uid(),type:"bulleted_list_item",
+          parent:{type:"block_id",block_id:id},bulleted_list_item:{...nav.bulleted_list_item,
+            ...(opts.navigationDrift&&i===0?{rich_text:[{type:"text",text:{content:"Wrong navigation label"}}]}:{})}})));
+      }
       blocks.set(id,opts.bannerDrift&&kind==="callout"?{...block,callout:{...block.callout,rich_text:[{plain_text:"unexpected banner text"}]}}:
         opts.signed&&kind==="embed"?{...block,embed:{...block.embed,type:"file",file_upload:undefined,file:{url:"https://example.invalid/signed"}}}:block);
       if(opts.bannerUnknown&&kind==="callout")throw Error("timeout after native banner append");
       if(opts.tabsUnknown&&kind==="tab")throw Error("timeout after native tabs append");
+      if(opts.navigationUnknown&&kind==="toggle")throw Error("timeout after native navigation append");
       return respond(append?{results:[block]}:block);
     }
     if(method==="GET"&&route.startsWith("/v1/blocks/"))return respond(blocks.get(route.split("/").at(-1)!));
@@ -110,6 +120,7 @@ function fakeVisual(opts:{signed?:boolean;failSend?:boolean;existing?:boolean;in
     compositeRequestFingerprint("apply_dashboard_manifest",tabsManifest),
     compositeRequestFingerprint("apply_dashboard_manifest",mixedTabsBannerManifest),
     compositeRequestFingerprint("apply_dashboard_manifest",nativeViewManifest),
+    compositeRequestFingerprint("apply_dashboard_manifest",navigationManifest),
     ...permittedBannerColors.map(c=>compositeRequestFingerprint("apply_dashboard_manifest",coloredBanner(c))),
     ...["bad\nline","bad\rline","bad\r\nline","bad\tline"].map(c=>compositeRequestFingerprint("apply_dashboard_manifest",malformedBanner(c)))];
   const composite=createCompositeVisualHandler({policy:{gatewaySid:peer.sid,workspaceId,principalId,pageId:page,allowTrustedHtml:true,approvedRequestFingerprints:approved,approvedPrimitives:opts.denyPrimitive?["upload_file"]:[
@@ -261,6 +272,38 @@ describe("durable composite worker",()=>{
       expect(ambiguous.rows()[0]).toMatchObject({state:"AMBIGUOUS",phase_index:0});
       expect(ambiguous.writes).toEqual(["view-create"]);
     }finally{ambiguous.dispose();}
+  });
+  it("publishes bounded linked native navigation with verified text, link and one durable phase",async()=>{
+    const f=fakeVisual();try{
+      const result=await f.client("apply_dashboard_manifest",navigationManifest,"navigation-owner");
+      expect(result).toMatchObject({ok:true,data:{completed_count:1,
+        actions:[{type:"native_navigation",step:"navigation",id:"navigation",action:"created"}]}});
+      expect(f.writes).toEqual(["append"]);
+      expect(f.rows()[0]).toMatchObject({state:"VERIFIED",phase_count:1,phase_index:1});
+      expect([...f.blocks.values()].filter(b=>b.type==="toggle")).toHaveLength(1);
+      expect(await f.client("apply_dashboard_manifest",navigationManifest,"navigation-new-key")).toMatchObject({ok:false});
+      expect(f.writes).toHaveLength(1);
+    }finally{f.dispose();}
+  });
+  it("holds mismatched or uncertain navigation writes and rejects invalid targets before any send",async()=>{
+    const drift=fakeVisual({navigationDrift:true});try{
+      expect(await drift.client("apply_dashboard_manifest",navigationManifest,"navigation-drift")).toMatchObject({
+        ok:false,error:{send_state:"sent_outcome_unknown"}});
+      expect(drift.rows()[0]).toMatchObject({state:"PROVIDER_ACK",phase_index:0});
+      expect(drift.writes).toEqual(["append"]);
+    }finally{drift.dispose();}
+    const unknown=fakeVisual({navigationUnknown:true});try{
+      expect(await unknown.client("apply_dashboard_manifest",navigationManifest,"navigation-lost")).toMatchObject({
+        ok:false,error:{send_state:"sent_outcome_unknown"}});
+      expect(unknown.rows()[0]).toMatchObject({state:"AMBIGUOUS",phase_index:0});
+      expect(unknown.writes).toEqual(["append"]);
+    }finally{unknown.dispose();}
+    const invalid=fakeVisual();try{
+      const bad={manifest:{...navigationManifest.manifest,navigation:[{title:"Bad target",target_id:"wrong"}]}};
+      expect(await invalid.client("apply_dashboard_manifest",bad,"invalid-navigation")).toMatchObject({
+        ok:false,error:{send_state:"not_sent"}});
+      expect(invalid.rows()).toEqual([]);expect(invalid.writes).toEqual([]);
+    }finally{invalid.dispose();}
   });
   it("publishes a banner-only Dashboard manifest through one durable native callout phase",async()=>{
     const f=fakeVisual();try{

@@ -19,7 +19,8 @@ const text=(v:unknown,max=1000):v is string=>typeof v==="string"&&v.length<=max&
 type Visual={component_type:string;props:R;caption?:string};
 type TabPanel={label:string;markdown?:string};
 type NativeView={logicalId:string;intent:WidgetIntent};
-type Request={page:string;visuals:Visual[];dashboardId?:string;banner?:{text:string;color?:string};tabs?:TabPanel[];views?:NativeView[]};
+type NavigationItem={title:string;targetId?:string;badge?:string};
+type Request={page:string;visuals:Visual[];dashboardId?:string;banner?:{text:string;color?:string};tabs?:TabPanel[];views?:NativeView[];navigation?:NavigationItem[]};
 const operationOk=(v:unknown):v is CompositeOperation=>v==="render_visual_component"||v==="apply_dashboard_manifest"||v==="reconcile_dashboard";
 function parse(operation:CompositeOperation,payload:unknown):Request|undefined {
   try {
@@ -44,7 +45,7 @@ function parse(operation:CompositeOperation,payload:unknown):Request|undefined {
     if(!exact(m,["schema_version","dashboard_id","title","template","target_page_id","theme","banner_callout","visuals","native_views","tabs","navigation"])||!token(m.dashboard_id)||!text(m.title)||!String(m.title).trim()||
        (m.schema_version!==undefined&&m.schema_version!=="1.0")||(m.template!==undefined&&m.template!=="custom")||
        (m.theme!==undefined&&!(["auto","light","dark"] as unknown[]).includes(m.theme))||
-       (m.navigation!==undefined&&(!Array.isArray(m.navigation)||m.navigation.length!==0))||
+       (m.navigation!==undefined&&(!Array.isArray(m.navigation)||m.navigation.length>16))||
        (m.native_views!==undefined&&(!Array.isArray(m.native_views)||m.native_views.length>16))||
        (m.tabs!==undefined&&(!Array.isArray(m.tabs)||m.tabs.length>16))||!Array.isArray(m.visuals)||m.visuals.length>16)return;
     const rawBanner=m.banner_callout===undefined?undefined:obj(m.banner_callout);
@@ -60,6 +61,15 @@ function parse(operation:CompositeOperation,payload:unknown):Request|undefined {
         (tab.markdown!==undefined&&(typeof tab.markdown!=="string"||tab.markdown.length>1500||
         /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/.test(tab.markdown))))return;
       tabs.push({label:tab.label as string,...(tab.markdown!==undefined?{markdown:tab.markdown as string}:{})});
+    }
+    const navigation:NavigationItem[]=[];
+    if(Array.isArray(m.navigation))for(const rawNav of m.navigation){
+      const item=obj(rawNav),target=item?.target_id===undefined?undefined:canonicalId(item.target_id);
+      if(!item||!exact(item,["title","target_id","badge"])||!text(item.title,200)||
+        !(item.title as string).trim()||(item.target_id!==undefined&&!target)||
+        (item.badge!==undefined&&(!text(item.badge,40)||!(item.badge as string).trim())))return;
+      navigation.push({title:item.title as string,...(target?{targetId:target}:{}),
+        ...(item.badge!==undefined?{badge:item.badge as string}:{})});
     }
     const views:NativeView[]=[],viewIds=new Set<string>(),viewNames=new Set<string>();
     if(Array.isArray(m.native_views))for(const rawView of m.native_views){
@@ -81,9 +91,9 @@ function parse(operation:CompositeOperation,payload:unknown):Request|undefined {
       viewIds.add(nv.id as string);viewNames.add(normalizedName);
       views.push({logicalId:nv.id as string,intent});
     }
-    if(operation==="reconcile_dashboard"&&(tabs.length>0||rawBanner||views.length>0))return;
-    if(!m.visuals.length&&!rawBanner&&!tabs.length&&!views.length||
-      m.visuals.length*3+views.length+(tabs.length?1:0)+(rawBanner?1:0)>64)return;
+    if(operation==="reconcile_dashboard"&&(tabs.length>0||rawBanner||views.length>0||navigation.length>0))return;
+    if(!m.visuals.length&&!rawBanner&&!tabs.length&&!views.length&&!navigation.length||
+      m.visuals.length*3+views.length+(tabs.length?1:0)+(rawBanner?1:0)+(navigation.length?1:0)>64)return;
     const visuals:Visual[]=[],seen=new Set<string>();
     for(const item of m.visuals){const v=obj(item);if(!v||!exact(v,["component_id","component_type","version","caption","stale_after_seconds","source_ids","props"])||!token(v.component_id)||seen.has(v.component_id)||
       (v.version!==undefined&&!token(v.version))||(v.source_ids!==undefined&&(!Array.isArray(v.source_ids)||v.source_ids.some(x=>!canonicalId(x))))||
@@ -92,6 +102,7 @@ function parse(operation:CompositeOperation,payload:unknown):Request|undefined {
       parsed.props={...parsed.props,component_id:v.component_id,version:v.version??"1.0.0",theme:m.theme??"auto",...(v.source_ids!==undefined?{source_ids:v.source_ids}:{}),...(v.stale_after_seconds!==undefined?{stale_after_seconds:v.stale_after_seconds}:{})};visuals.push(parsed);
     }
     return {page,visuals,dashboardId:m.dashboard_id,...(tabs.length?{tabs}:{}),...(views.length?{views}:{}),
+      ...(navigation.length?{navigation}:{}),
       ...(rawBanner?{banner:{text:rawBanner.text as string,...(rawBanner.color?{color:rawBanner.color as string}:{})}}:{})};
   }catch{return;}
 }
@@ -140,7 +151,7 @@ export function createCompositeVisualHandler(deps:{policy:CompositeVisualPolicy;
       (request.visuals.length>0&&!primitives.has("upload_file"))||
       (request.views?.length&&!primitives.has("create_view"))||
       (operation==="reconcile_dashboard"&&!primitives.has("update_block")))return refuse();
-    let phases:CompositePhase[]=[],scope,bannerIndex:number|undefined,tabsIndex:number|undefined;
+    let phases:CompositePhase[]=[],scope,bannerIndex:number|undefined,tabsIndex:number|undefined,navigationIndex:number|undefined;
     const outputs:Array<{id:string;metadata:unknown;byte_size:number;index:number;action:string}>=[];
     const viewOutputs:Array<{id:string;index:number}>=[];
     try {
@@ -219,6 +230,50 @@ export function createCompositeVisualHandler(deps:{policy:CompositeVisualPolicy;
             return true;
           }});
       }
+      if(request.navigation?.length){
+        const entries=request.navigation,tag=`[nn:dashboard=${request.dashboardId};navigation]`;
+        const richText=(value:unknown)=>{
+          const pieces=value;
+          if(!Array.isArray(pieces))return undefined;
+          return pieces.map(piece=>String(obj(piece)?.plain_text??obj(obj(piece)?.text)?.content??"")).join("");
+        };
+        const tagged=(b:R)=>b.type==="toggle"&&richText(obj(b.toggle)?.rich_text)?.includes(tag)===true;
+        if(members.some(tagged))return refuse();
+        navigationIndex=phases.length;
+        const title="Dashboard navigation\n"+tag;
+        const descriptor=compositeDigest({page,tag,entries});
+        phases.push({kind:"navigation_append",descriptor,
+          beforeSend:async()=>!(await scan()).some(tagged),
+          send:async()=>{
+            const children=entries.map(entry=>{
+              const label=entry.title+(entry.badge?" ["+entry.badge+"]":"");
+              const rich_text=[{type:"text",text:{content:label,
+                ...(entry.targetId?{link:{url:"https://www.notion.so/"+entry.targetId}}:{})}}];
+              return {object:"block",type:"bulleted_list_item",bulleted_list_item:{rich_text}};
+            });
+            const added=await client.blocks.children.append(asSdk<AppendBlockBody>({block_id:page,
+              children:[{object:"block",type:"toggle",toggle:{
+                rich_text:[{type:"text",text:{content:title}}],children}}]}));
+            return added.results?.[0]?.id;
+          },verify:async id=>{
+            const block=obj(await client.blocks.retrieve({block_id:id}));
+            if(!same(block?.id,id)||block?.type!=="toggle"||!parentMatches(block)||
+              richText(obj(block?.toggle)?.rich_text)!==title)return false;
+            const saved=await client.blocks.children.list({block_id:id,page_size:100});
+            if(saved.has_more||saved.results.length!==entries.length)return false;
+            for(let i=0;i<entries.length;i++){
+              const child=obj(saved.results[i]),data=obj(child?.bulleted_list_item),
+                rich=data?.rich_text;
+              const label=entries[i].title+(entries[i].badge?" ["+entries[i].badge+"]":"");
+              const expectedLink=entries[i].targetId?"https://www.notion.so/"+entries[i].targetId:undefined;
+              const first=Array.isArray(rich)?obj(rich[0]):undefined;
+              const link=obj(obj(first?.text)?.link)?.url;
+              if(!child||child.type!=="bulleted_list_item"||!same(obj(child.parent)?.block_id,id)||
+                richText(rich)!==label||link!==expectedLink)return false;
+            }
+            return true;
+          }});
+      }
       for(const v of request.visuals){
         const rendered=renderVisualComponent(v.component_type,v.props),m=rendered.metadata;
         if(!rendered.valid||!token(m.component_id)||!token(m.version)||seen.has(m.component_id)||!(/^[a-f0-9]{64}$/i).test(rendered.sha256)||Buffer.byteLength(rendered.html,"utf8")>1024*1024)return refuse();seen.add(m.component_id);
@@ -291,9 +346,11 @@ export function createCompositeVisualHandler(deps:{policy:CompositeVisualPolicy;
     const completed=outputs.map(o=>({type:"html_visual" as const,component_id:o.id,action:o.action,file_upload_id:result.effects[o.index].id,block_id:result.effects[o.index+2].id,metadata:o.metadata,byte_size:o.byte_size}));
     const bannerDone=bannerIndex===undefined?[]:[{type:"banner_callout" as const,step:"callout",id:"banner",action:"created",block_id:result.effects[bannerIndex].id}];
     const tabsDone=tabsIndex===undefined?[]:[{type:"native_tabs" as const,step:"tabs",id:"tab_container",action:"created",block_id:result.effects[tabsIndex].id}];
+    const navigationDone=navigationIndex===undefined?[]:[{type:"native_navigation" as const,step:"navigation",
+      id:"navigation",action:"created",block_id:result.effects[navigationIndex].id}];
     const nativeDone=viewOutputs.map(v=>({type:"native_view" as const,step:"native_view",id:v.id,
       action:"created",view_id:result.effects[v.index].id}));
-    const allCompleted=[...bannerDone,...tabsDone,...completed,...nativeDone];
+    const allCompleted=[...bannerDone,...tabsDone,...navigationDone,...completed,...nativeDone];
     return {...envelope,state:"settled",receipt_id:result.receiptId,result:{ok:true,data:operation==="render_visual_component"?{component_type:request.visuals[0].component_type,metadata:completed[0].metadata,byte_size:completed[0].byte_size,upload:{file_upload_id:completed[0].file_upload_id,block_id:completed[0].block_id,block_type:"embed"}}:{dashboard_id:request.dashboardId,non_atomic:true,reconciliation_required:false,completed_count:allCompleted.length,completed:allCompleted,actions:allCompleted,failed:[],failed_count:0}}};
   };
   const issued=Object.freeze(Object.assign(handler,{unifiedAdmission}));

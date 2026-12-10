@@ -217,9 +217,11 @@ The composite handler remains opt-in and unbound in production. Native tabs
 require exact bounded nested label/markdown readback. Dashboard widget views
 require explicit create_view primitive permission, a validated native Dashboard
 and source, no same-name conflict, and child/parent membership readback; a
-provider ACK without verification remains a durable HOLD. Linked-database
-view mode, navigation, other templates, batch and worker dry-run writes remain
-unsupported; existing read-only dry runs remain gateway operations. Existing reconciliation does not implement unchanged
+provider ACK without verification remains a durable HOLD. Linked-database view mode, other templates, batch and worker dry-run writes
+remain unsupported; existing read-only dry runs remain gateway operations.
+Navigation is an explicit native toggle containing bounded linked list items;
+the worker verifies its ownership marker, native parent/type and every child
+label/link. Unknown append or mismatched readback holds the composite receipt. Existing reconciliation does not implement unchanged
 component detection or automatic adoption. Multipart and general file uploads
 are not implemented by this path. The separate composite journal does NOT yet
 fence single-widget/ordinary writes or bind their caller keys across stores;
@@ -392,8 +394,8 @@ Dashboard/manifest/visual parity and deployment gates remain unresolved.
 approved banner followed by rendered HTML visuals. The banner is a native
 Notion callout, not an arbitrary HTML embed. The worker validates and binds
 the exact Dashboard ID, text and Notion color; unsupported operations,
-including navigation and linked-database native views, are refused before
-admission rather than silently dropped. The banner carries an exact bounded
+including linked-database native views, are refused before admission rather
+than silently dropped. The banner carries an exact bounded
 `[nn:dashboard=...;banner]` ownership marker and is refused if an existing
 page member already has that marker, including after a different caller key.
 
