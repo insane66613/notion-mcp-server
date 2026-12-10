@@ -182,6 +182,11 @@ it("rejects A-to-B-to-A auth rotation and proves both reads use one bound token"
 });
 
 it("aborts an unresolved native read by the admission deadline without starting a second", async () => {
+  // Isolate native-read cancellation from one-time Windows helper compilation.
+  if (process.platform === "win32") {
+    const release = await _internal.acquireFileLock(path);
+    await release();
+  }
   let aborted = false;
   native.retrieve.mockImplementation(() => new Promise((_resolve, reject) => {
     native.signal?.addEventListener("abort", () => {
@@ -289,6 +294,11 @@ it("refuses downstream mutation after credential context is altered", async () =
 });
 
 it("fences an expired queued admission before any late ledger write", async () => {
+  // Prime Windows named-mutex helper before timing the queued admission.
+  if (process.platform === "win32") {
+    const release = await _internal.acquireFileLock(path);
+    await release();
+  }
   let finishRead: (value: unknown) => void = () => {};
   native.retrieve.mockImplementationOnce(() => new Promise((resolve) => {
     finishRead = resolve;

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, link, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { _internal } from "../src/dispatch/protected-idempotency.js";
@@ -102,7 +102,10 @@ describe.runIf(process.platform === "win32")("Windows kernel-mutex ledger admiss
     const state = join(dir, "ledger.json");
     const release = await _internal.acquireFileLock(state);
     const witness = state + ".mutex-intent";
-    expect((await readFile(witness, "utf8")).length).toBeGreaterThan(20);
+    await expect(access(witness)).resolves.toBeUndefined();
+    await expect(readFile(witness, "utf8")).rejects.toMatchObject({
+      code: expect.stringMatching(/^(EBUSY|EACCES|EPERM)$/),
+    });
     const helperPid = _windowsMutexTest.helperPid(state);
     expect(helperPid).toBeGreaterThan(0);
     process.kill(helperPid, "SIGKILL");
@@ -113,4 +116,44 @@ describe.runIf(process.platform === "win32")("Windows kernel-mutex ledger admiss
     await expect(release()).rejects.toBeTruthy();
     expect((await readFile(witness, "utf8")).length).toBeGreaterThan(20);
   }, 12000);
+
+  it("denies witness pathname replacement while its original handle is held", async () => {
+    dir = await mkdtemp(join(tmpdir(), "notion-handle-identity-"));
+    const state = join(dir, "ledger.json");
+    const witness = state + ".mutex-intent";
+    const release = await _internal.acquireFileLock(state);
+    await expect(rename(witness, witness + ".replaced")).rejects.toMatchObject({
+      code: expect.stringMatching(/^(EPERM|EACCES|EBUSY)$/),
+    });
+    await release();
+    await expect(access(witness)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("rejects a Windows directory junction alias before creating an intent witness", async () => {
+    dir = await mkdtemp(join(tmpdir(), "notion-junction-alias-"));
+    const actual = join(dir, "canonical");
+    const junction = join(dir, "junction");
+    await mkdir(actual);
+    await symlink(actual, junction, "junction");
+    const alias = join(junction, "ledger.json");
+    await expect(_internal.acquireFileLock(alias)).rejects.toMatchObject({
+      code: "idempotency_ledger_alias_unsupported",
+    });
+    await expect(access(alias + ".mutex-intent")).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("rejects separate hard-link paths to one ledger before acquiring either mutex", async () => {
+    dir = await mkdtemp(join(tmpdir(), "notion-hardlink-alias-"));
+    const state = join(dir, "ledger.json");
+    const alias = join(dir, "ledger-alias.json");
+    await writeFile(state, '{"version":1}', "utf8");
+    await link(state, alias);
+    for (const target of [state, alias]) {
+      await expect(_internal.acquireFileLock(target)).rejects.toMatchObject({
+        code: "idempotency_ledger_alias_unsupported",
+      });
+    }
+    await expect(access(state + ".mutex-intent")).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(access(alias + ".mutex-intent")).rejects.toMatchObject({ code: "ENOENT" });
+  });
 });

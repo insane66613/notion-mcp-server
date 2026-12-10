@@ -4,10 +4,11 @@
 // ledger still rejects unknown provider outcomes on subsequent admissions.
 // @ts-nocheck
 import { spawn } from "node:child_process";
+import { lstat, mkdir, realpath } from "node:fs/promises";
 import { createHash } from "node:crypto";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 
-const HELPER = "$ErrorActionPreference='Stop'\n$mutex=$null\n$owned=$false\n$hasWitness=$false\n$witnessFile=$null\n$witnessContents=$null\ntry {\n  $init=[Console]::In.ReadLine()\n  if($null -eq $init -or -not $init.StartsWith('INIT ')){\n    [Console]::Out.WriteLine('ERROR bad-init'); exit 31\n  }\n  $config=$init.Substring(5)|ConvertFrom-Json -Depth 3\n  $name=[string]$config.name\n  $witnessFile=[string]$config.intent\n  if($name -cnotmatch '^Global\\\\SanityCloud-NotionAwkoy-[a-f0-9]{40}$' -or\n     -not [IO.Path]::IsPathFullyQualified($witnessFile) -or\n     -not $witnessFile.EndsWith('.mutex-intent',[StringComparison]::OrdinalIgnoreCase)){\n    [Console]::Out.WriteLine('ERROR bad-init'); exit 31\n  }\n  $mutex=[System.Threading.Mutex]::new($false,$name)\n  [Console]::Out.WriteLine('READY')\n  while($null -ne ($line=[Console]::In.ReadLine())){\n    if($line -ceq 'ACQUIRE'){\n      if($owned){[Console]::Out.WriteLine('ERROR already-held');continue}\n      try {\n        if(-not $mutex.WaitOne(9500)){[Console]::Out.WriteLine('TIMEOUT');continue}\n        $owned=$true\n      }catch [System.Threading.AbandonedMutexException]{\n        $owned=$true\n        $mutex.ReleaseMutex();$owned=$false\n        [Console]::Out.WriteLine('HOLD_ABANDONED')\n        continue\n      }\n      try {\n        # Only the mutex holder may create/clear the durable witness.\n        # A crash leaves it behind. Never auto-discard a prior witness.\n        if([IO.File]::Exists($witnessFile)){\n          [Console]::Out.WriteLine('HOLD_UNRECONCILED')\n          $mutex.ReleaseMutex();$owned=$false\n          continue\n        }\n        $witnessContents=([guid]::NewGuid().ToString('N'))+' '+$PID\n        $content=[Text.Encoding]::UTF8.GetBytes($witnessContents)\n        $handle=[IO.File]::Open($witnessFile,[IO.FileMode]::CreateNew,\n          [IO.FileAccess]::Write,[IO.FileShare]::None)\n        try{\n          $handle.Write($content,0,$content.Length)\n          $handle.Flush($true)\n        }finally{$handle.Dispose()}\n        $hasWitness=$true\n        [Console]::Out.WriteLine('ACQUIRED')\n      }catch {\n        # An uncertain creation must be reconciled rather than deleted.\n        if($owned){$mutex.ReleaseMutex();$owned=$false}\n        [Console]::Out.WriteLine('HOLD_WITNESS_IO')\n      }\n    }elseif($line -ceq 'RELEASE'){\n      if(-not $owned -or -not $hasWitness){\n        [Console]::Out.WriteLine('ERROR not-held');continue\n      }\n      try{\n        if([IO.File]::ReadAllText($witnessFile) -cne $witnessContents){\n          [Console]::Out.WriteLine('HOLD_WITNESS_CHANGED')\n          $mutex.ReleaseMutex();$owned=$false;$hasWitness=$false\n          continue\n        }\n        # A positive RELEASE arrives only after Node's durable JSON mutation\n        # commits. This deletion occurs while the SAME thread owns the mutex.\n        [IO.File]::Delete($witnessFile)\n        $hasWitness=$false\n        $mutex.ReleaseMutex();$owned=$false\n        [Console]::Out.WriteLine('RELEASED')\n      }catch{\n        # Do not delete a witness or claim successful cleanup on uncertainty.\n        if($owned){$mutex.ReleaseMutex();$owned=$false}\n        $hasWitness=$false\n        [Console]::Out.WriteLine('HOLD_RELEASE_IO')\n      }\n    }elseif($line -ceq 'STOP'){ break }\n    else {[Console]::Out.WriteLine('ERROR unknown')}\n  }\n}catch{\n  [Console]::Out.WriteLine('ERROR helper-failed')\n  exit 32\n}finally{\n  # Unexpected EOF/termination abandons the witness. NO witness removal.\n  if($owned){try{$mutex.ReleaseMutex()}catch{}}\n  if($null -ne $mutex){$mutex.Dispose()}\n}\n";
+const HELPER = "$ErrorActionPreference='Stop'\n$native=@'\nusing System;\nusing System.Runtime.InteropServices;\nusing Microsoft.Win32.SafeHandles;\npublic static class NotionWitnessHandle {\n    [DllImport(\"kernel32.dll\", CharSet=CharSet.Unicode, SetLastError=true, EntryPoint=\"CreateFileW\")]\n    public static extern SafeFileHandle CreateFile(string path,uint access,uint share,IntPtr security,uint creation,uint flags,IntPtr template);\n    [StructLayout(LayoutKind.Sequential)] public struct Disposition {\n        [MarshalAs(UnmanagedType.Bool)] public bool DeleteFile;\n    }\n    [DllImport(\"kernel32.dll\",SetLastError=true)]\n    public static extern bool SetFileInformationByHandle(SafeFileHandle handle,int kind,ref Disposition disposition,int size);\n}\n'@\nAdd-Type -TypeDefinition $native\n$mutex=$null\n$owned=$false\n$hasWitness=$false\n$witnessFile=$null\n$witnessContents=$null\n$witnessHandle=$null\n$witnessStream=$null\ntry {\n  $init=[Console]::In.ReadLine()\n  if($null -eq $init -or -not $init.StartsWith('INIT ')){\n    [Console]::Out.WriteLine('ERROR bad-init'); exit 31\n  }\n  $config=$init.Substring(5)|ConvertFrom-Json -Depth 3\n  $name=[string]$config.name\n  $witnessFile=[string]$config.intent\n  if($name -cnotmatch '^Global\\\\SanityCloud-NotionAwkoy-[a-f0-9]{40}$' -or\n     -not [IO.Path]::IsPathFullyQualified($witnessFile) -or\n     -not $witnessFile.EndsWith('.mutex-intent',[StringComparison]::OrdinalIgnoreCase)){\n    [Console]::Out.WriteLine('ERROR bad-init'); exit 31\n  }\n  $mutex=[System.Threading.Mutex]::new($false,$name)\n  [Console]::Out.WriteLine('READY')\n  while($null -ne ($line=[Console]::In.ReadLine())){\n    if($line -ceq 'ACQUIRE'){\n      if($owned){[Console]::Out.WriteLine('ERROR already-held');continue}\n      try {\n        if(-not $mutex.WaitOne(9500)){[Console]::Out.WriteLine('TIMEOUT');continue}\n        $owned=$true\n      }catch [System.Threading.AbandonedMutexException]{\n        $owned=$true\n        $mutex.ReleaseMutex();$owned=$false\n        [Console]::Out.WriteLine('HOLD_ABANDONED')\n        continue\n      }\n      try {\n        # Only the mutex holder may create/clear the durable witness.\n        # A crash leaves it behind. Never auto-discard a prior witness.\n        if([IO.File]::Exists($witnessFile)){\n          [Console]::Out.WriteLine('HOLD_UNRECONCILED')\n          $mutex.ReleaseMutex();$owned=$false\n          continue\n        }\n        $witnessContents=([guid]::NewGuid().ToString('N'))+' '+$PID\n        $content=[Text.Encoding]::UTF8.GetBytes($witnessContents)\n        # DELETE access is requested on this exact opened object. No name\n        # lookup is used to delete the witness at release.\n        $witnessHandle=[NotionWitnessHandle]::CreateFile($witnessFile,\n          ([uint32]3221291008),[uint32]0,[IntPtr]::Zero,[uint32]1,\n          [uint32]0x00200000,[IntPtr]::Zero)\n        if($witnessHandle.IsInvalid){\n          throw ('CreateFile failed: '+[Runtime.InteropServices.Marshal]::GetLastWin32Error())\n        }\n        $witnessStream=[IO.FileStream]::new($witnessHandle,[IO.FileAccess]::ReadWrite)\n        $witnessStream.Write($content,0,$content.Length)\n        $witnessStream.Flush($true)\n        $hasWitness=$true\n        [Console]::Out.WriteLine('ACQUIRED')\n      }catch {\n        # An uncertain creation must be reconciled rather than deleted.\n        if($owned){$mutex.ReleaseMutex();$owned=$false}\n        [Console]::Out.WriteLine('HOLD_WITNESS_IO')\n      }\n    }elseif($line -ceq 'RELEASE'){\n      if(-not $owned -or -not $hasWitness){\n        [Console]::Out.WriteLine('ERROR not-held');continue\n      }\n      try{\n        if($null -eq $witnessHandle -or $null -eq $witnessStream){\n          throw 'Lost witness handle'\n        }\n        # The original exclusive handle is retained throughout the entire\n        # ledger mutation. FileDispositionInfo deletes THIS handle's object,\n        # not whichever file a pathname might later refer to.\n        $disposition=[NotionWitnessHandle+Disposition]::new()\n        $disposition.DeleteFile=$true\n        $ok=[NotionWitnessHandle]::SetFileInformationByHandle(\n          $witnessHandle,4,[ref]$disposition,\n          [Runtime.InteropServices.Marshal]::SizeOf($disposition))\n        if(-not $ok){\n          throw ('Handle disposition failed: '+[Runtime.InteropServices.Marshal]::GetLastWin32Error())\n        }\n        $witnessStream.Dispose();$witnessStream=$null\n        $witnessHandle.Dispose();$witnessHandle=$null\n        $hasWitness=$false\n        $mutex.ReleaseMutex();$owned=$false\n        [Console]::Out.WriteLine('RELEASED')\n      }catch{\n        # Do not delete a witness or claim successful cleanup on uncertainty.\n        if($owned){$mutex.ReleaseMutex();$owned=$false}\n        $hasWitness=$false\n        [Console]::Out.WriteLine('HOLD_RELEASE_IO')\n      }\n    }elseif($line -ceq 'STOP'){ break }\n    else {[Console]::Out.WriteLine('ERROR unknown')}\n  }\n}catch{\n  [Console]::Out.WriteLine('ERROR helper-failed')\n  exit 32\n}finally{\n  # Unexpected EOF/termination abandons the witness. NO witness removal.\n  # A failure or unexpected EOF disposes the handle without deletion\n  # disposition. Its durable witness remains for manual reconciliation.\n  if($null -ne $witnessStream){try{$witnessStream.Dispose()}catch{}}\n  if($null -ne $witnessHandle){try{$witnessHandle.Dispose()}catch{}}\n  if($owned){try{$mutex.ReleaseMutex()}catch{}}\n  if($null -ne $mutex){$mutex.Dispose()}\n}\n";
 const WAIT_MS = 10000;
 const IDLE_MS = 2000;
 const sessions = new Map();
@@ -17,6 +18,32 @@ function holdError(code, message) {
 function mutexName(path) {
   return "Global\\SanityCloud-NotionAwkoy-" +
     createHash("sha256").update(resolve(path).toLowerCase()).digest("hex").slice(0, 40);
+}
+
+async function canonicalLedgerIdentity(path) {
+  const full = resolve(path);
+  const parent = dirname(full);
+  await mkdir(parent, { recursive: true });
+  const resolvedParent = await realpath(parent);
+  if (resolvedParent.toLowerCase() !== parent.toLowerCase()) {
+    throw holdError("idempotency_ledger_alias_unsupported",
+      "Ledger parent is a symlink, junction, or alias; use its canonical trusted path.");
+  }
+  try {
+    const st = await lstat(full);
+    if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1) {
+      throw holdError("idempotency_ledger_alias_unsupported",
+        "Ledger must be a regular, uniquely linked, non-reparse file.");
+    }
+    const physical = await realpath(full);
+    if (physical.toLowerCase() !== full.toLowerCase()) {
+      throw holdError("idempotency_ledger_alias_unsupported",
+        "Ledger file resolves to a different pathname.");
+    }
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
+  }
+  return full;
 }
 
 function spawnSession(name, path) {
@@ -111,8 +138,9 @@ async function obtainSession(name, path) {
 export async function acquireWindowsLedgerMutex(path, admissionDeadlineAt = 0) {
   if (process.platform !== "win32") throw holdError(
     "idempotency_mutex_unsupported_platform", "Windows kernel mutex requires Windows.");
-  const name = mutexName(path);
-  const session = await obtainSession(name, path);
+  const canonical = await canonicalLedgerIdentity(path);
+  const name = mutexName(canonical);
+  const session = await obtainSession(name, canonical);
   if (session.idleTimer) { clearTimeout(session.idleTimer); session.idleTimer = undefined; }
   let releasePosition;
   let cancelled = false;
@@ -137,7 +165,14 @@ export async function acquireWindowsLedgerMutex(path, admissionDeadlineAt = 0) {
     if (session.dead) throw session.error;
     session.localBusy = true;
     ownsHelperCommand = true;
-    const response = await session.call("ACQUIRE", maxWait);
+    const remaining = Math.max(0, admissionDeadlineAt
+      ? admissionDeadlineAt - Date.now() : WAIT_MS);
+    if (remaining === 0) throw holdError(
+      "idempotency_lock_timeout", "Absolute ledger admission deadline expired.");
+    if (session.held) throw holdError(
+      "idempotency_mutex_reconciliation_required",
+      "Previous helper lease has not been positively released.");
+    const response = await session.call("ACQUIRE", Math.min(WAIT_MS, remaining));
     if (response !== "ACQUIRED") {
       if (response === "HOLD_UNRECONCILED" || response === "HOLD_ABANDONED" ||
           response === "HOLD_WITNESS_IO" || response === "HOLD_WITNESS_CHANGED") {
