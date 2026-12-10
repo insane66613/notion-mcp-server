@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { access, link, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { _internal } from "../src/dispatch/protected-idempotency.js";
 
 let dir: string | undefined;
@@ -156,4 +159,47 @@ describe.runIf(process.platform === "win32")("Windows kernel-mutex ledger admiss
     await expect(access(state + ".mutex-intent")).rejects.toMatchObject({ code: "ENOENT" });
     await expect(access(alias + ".mutex-intent")).rejects.toMatchObject({ code: "ENOENT" });
   });
+
+  it("retains the witness after release notification if the helper dies before ACK", async () => {
+    const { _windowsMutexTest } = await import("../src/dispatch/windows-mutex.js");
+    dir = await mkdtemp(join(tmpdir(), "notion-two-phase-crash-"));
+    const state = join(dir, "ledger.json");
+    const modulePath = fileURLToPath(new URL("../src/dispatch/windows-mutex.ts", import.meta.url));
+    const source = await readFile(modulePath, "utf8");
+    const encodedLiteral = source.match(/^const HELPER = (".*");$/m)?.[1];
+    expect(encodedLiteral).toBeDefined();
+    const helper = JSON.parse(encodedLiteral!);
+    const command = Buffer.from(helper, "utf16le").toString("base64");
+    const child = spawn("C:/Program Files/PowerShell/7/pwsh.exe", [
+      "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", command,
+    ], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+    const output = createInterface({ input: child.stdout });
+    const it = output[Symbol.asyncIterator]();
+    const send = async (line: string) => {
+      child.stdin.write(line + "\n");
+      const message = await it.next();
+      return message.value?.trim();
+    };
+    try {
+      const name = _windowsMutexTest.mutexName(state);
+      expect(await send("INIT " + JSON.stringify({
+        name, intent: state + ".mutex-intent",
+      }))).toBe("READY");
+      expect(await send("ACQUIRE")).toBe("ACQUIRED");
+      expect(await send("RELEASE")).toBe("RELEASED_PENDING_ACK");
+      const exit = new Promise((resolve) => child.once("exit", resolve));
+      child.kill("SIGKILL");
+      await exit;
+      expect((await readFile(state + ".mutex-intent", "utf8")).length).toBeGreaterThan(20);
+      await expect(_internal.acquireFileLock(state)).rejects.toMatchObject({
+        code: "idempotency_mutex_reconciliation_required",
+      });
+      await expect(_internal.acquireFileLock(state)).rejects.toMatchObject({
+        code: "idempotency_mutex_reconciliation_required",
+      });
+    } finally {
+      child.kill("SIGKILL");
+      output.close();
+    }
+  }, 18000);
 });
