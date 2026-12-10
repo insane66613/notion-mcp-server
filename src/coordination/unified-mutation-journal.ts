@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, existsSync, lstatSync, openSync, realpathSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, openSync, readdirSync, realpathSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
@@ -81,16 +81,30 @@ export class UnifiedMutationJournal {
   private usable = true;
   private constructor(private readonly db: DatabaseSync, private readonly options: JournalOptions,
     private readonly file: string, private readonly witness: string) {}
+  // Offline-only candidate provisioning. A failed transaction must never leave
+  // an incomplete database at the final pathname; a leftover staged sibling is
+  // an UNKNOWN_HOLD until an operator independently reconciles its identity.
   static open(options: JournalOptions): JournalOpen {
     let db: DatabaseSync | undefined;
     let commitAttempted = false;
     let committed = false;
+    let installAttempted = false;
     try {
-      const file = validatedPath(options);
-      const migration = options.mode === "initialize" ? validateLegacy(options.migration) : undefined;
+      const finalFile = validatedPath(options);
       if (options.mode !== "open" && options.mode !== "initialize") throw Error("invalid mode");
-      if (options.mode === "open" && !existsSync(file)) throw Error("missing production journal");
-      if (options.mode === "initialize") closeSync(openSync(file, "wx", 0o600));
+      const prefix = path.basename(finalFile) + ".staged-";
+      if (readdirSync(path.dirname(finalFile)).some(name => name.startsWith(prefix)))
+        throw Error("unresolved provisioning stage; operator reconciliation required");
+      const initializing = options.mode === "initialize";
+      const migration = initializing ? validateLegacy(options.migration) : undefined;
+      if (!initializing && !existsSync(finalFile)) throw Error("missing production journal");
+      if (initializing && existsSync(finalFile)) throw Error("journal already exists; do not replace");
+      const file = initializing ? finalFile + ".staged-" + randomUUID() : finalFile;
+      const localOptions: JournalOptions = initializing ? { ...options, databasePath: file } : options;
+      if (initializing) {
+        if (options.verifyLocalPath(file) !== true) throw Error("untrusted staging path");
+        closeSync(openSync(file, "wx", 0o600));
+      }
       const witness = fileWitness(file);
       db = new DatabaseSync(file);
       db.exec("PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON");
@@ -102,20 +116,78 @@ export class UnifiedMutationJournal {
         db.prepare("INSERT INTO mutation_meta VALUES(1,?,?)").run(migration.sha, migration.count);
         if (migration.fenced) db.prepare("INSERT INTO migration_fences VALUES('*','*','*',?,'unreconciled_legacy_history')").run(migration.sha);
       }
-      const journal = new UnifiedMutationJournal(db, options, file, witness);
+      const journal = new UnifiedMutationJournal(db, localOptions, file, witness);
       journal.checkSchema();
       if (db.prepare("PRAGMA quick_check").get()?.quick_check !== "ok") throw Error("sqlite integrity check");
       commitAttempted = true;
       db.exec("COMMIT");
       committed = true;
       journal.checkBackend();
-      return { kind: "opened", journal };
+      if (!initializing) return { kind: "opened", journal };
+      // Do not attempt a hard-link install with a writable SQLite connection.
+      // A same-volume hard link creates the final path without replacing it.
+      // The native installer must separately attest directory durability/ACLs.
+      journal.close();
+      db = undefined;
+      const fd = openSync(file, "r+");
+      try { fsyncSync(fd); } finally { closeSync(fd); }
+      if (fileWitness(file) !== witness || existsSync(finalFile))
+        throw Error("candidate or final path changed before installation");
+      installAttempted = true;
+      linkSync(file, finalFile);
+      if (fileWitness(finalFile) !== witness)
+        throw Error("linked production database identity mismatch");
+      db = new DatabaseSync(finalFile);
+      db.exec("PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON");
+      const installed = new UnifiedMutationJournal(db, options, finalFile, witness);
+      installed.checkSchema();
+      if (db.prepare("PRAGMA quick_check").get()?.quick_check !== "ok") throw Error("installed journal integrity mismatch");
+      installed.checkBackend();
+      unlinkSync(file);
+      installed.checkBackend();
+      return { kind: "opened", journal: installed };
     } catch (error) {
       if (!commitAttempted) { try { db?.exec("ROLLBACK"); } catch {} }
       try { db?.close(); } catch {}
-      if (commitAttempted) return { kind: "committed_unknown", reason: committed ? "post_commit_identity_unverified" : "commit_outcome_unknown" };
+      if (installAttempted) return { kind: "committed_unknown", reason: "installation_outcome_requires_reconciliation" };
+      if (commitAttempted) return { kind: "committed_unknown", reason: committed ? "staged_commit_uninstalled_or_unverified" : "commit_outcome_unknown" };
       return { kind: "refused", reason: error instanceof Error ? error.message : "backend_unavailable" };
     }
+  }
+  // A read-only source for an offline native provisioner. It never deletes a
+  // staged artifact, clears an uncertain install, authorizes provider access or
+  // issues a mutation permit. Source-file verification is not operator approval.
+  static inspectProvisioning(options: JournalOptions): Readonly<{
+    kind: "absent_verified" | "schema_verified_pending_operator_receipt" | "unknown_hold";
+    reason: string;
+  }> {
+    let db: DatabaseSync | undefined;
+    try {
+      const file = validatedPath(options);
+      const prefix = path.basename(file) + ".staged-";
+      if (readdirSync(path.dirname(file)).some(name => name.startsWith(prefix)))
+        return {kind:"unknown_hold",reason:"staged_provisioning_requires_native_reconciliation"};
+      if (!existsSync(file))
+        return {kind:"absent_verified",reason:"no_final_path_or_staged_artifact_observed"};
+      const witness = fileWitness(file);
+      db = new DatabaseSync(file,{readOnly:true});
+      db.exec("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF");
+      const journal = new UnifiedMutationJournal(db,{...options,mode:"open"},file,witness);
+      journal.checkSchema();
+      if (db.prepare("PRAGMA quick_check").get()?.quick_check !== "ok")
+        throw Error("sqlite integrity check");
+      if (options.migration) {
+        const migration = validateLegacy(options.migration);
+        const meta = db.prepare("SELECT legacy_sha,legacy_count FROM mutation_meta WHERE id=1").get();
+        if (meta?.legacy_sha !== migration.sha || meta?.legacy_count !== migration.count)
+          throw Error("provisioning legacy evidence does not match journal");
+      }
+      journal.checkBackend();
+      return {kind:"schema_verified_pending_operator_receipt",
+        reason:"journal_schema_verified_but_native_identity_and_migration_still_unapproved"};
+    } catch {
+      return {kind:"unknown_hold",reason:"provisioning_outcome_requires_native_reconciliation"};
+    } finally {try{db?.close();}catch{}}
   }
   private checkBackend(): void {
     if (!this.usable || validatedPath(this.options) !== this.file || fileWitness(this.file) !== this.witness)

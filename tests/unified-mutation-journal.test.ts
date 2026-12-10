@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -34,6 +34,55 @@ function setup(historical=false, targetClaims:Record<string,string>={}) {
     reopen(){const v=UnifiedMutationJournal.open(options("open"));if(v.kind!=="opened")throw Error(v.reason);return v.journal;},
     dispose(){journal.close();rmSync(dir,{recursive:true,force:true});}};
 }
+describe("offline no-replace journal provisioning",()=>{
+  it("publishes only a fully validated journal and removes the staged sibling",()=>{
+    const f=setup();
+    try{
+      const stagePrefix=path.basename(f.file)+".staged-";
+      expect(readdirSync(path.dirname(f.file)).filter(s=>s.startsWith(stagePrefix))).toEqual([]);
+      expect(UnifiedMutationJournal.inspectProvisioning(f.options("open",f.proof)))
+        .toMatchObject({kind:"schema_verified_pending_operator_receipt"});
+      const missing=path.join(path.dirname(f.file),"not-yet-provisioned.sqlite");
+      expect(UnifiedMutationJournal.inspectProvisioning({...f.options("open"),databasePath:missing}))
+        .toMatchObject({kind:"absent_verified"});
+      const reopened=f.reopen();
+      try{expect(reopened.inspect(f.scope,"unknown")).toMatchObject({legacyBlocked:false});}
+      finally{reopened.close();}
+    }finally{f.dispose();}
+  });
+  it("preserves an incomplete pre-COMMIT staged file without installing the final path",()=>{
+    const f=setup();
+    try{
+      const file=path.join(path.dirname(f.file),"precommit.sqlite");
+      const spy=vi.spyOn(UnifiedMutationJournal.prototype as any,"checkSchema")
+        .mockImplementation(()=>{throw Error("simulated schema failure before commit");});
+      const attempted=UnifiedMutationJournal.open({...f.options("initialize",f.proof),databasePath:file});
+      expect(attempted).toMatchObject({kind:"refused"});
+      spy.mockRestore();
+      expect(()=>readFileSync(file)).toThrow();
+      expect(readdirSync(path.dirname(file)).some(name=>name.startsWith("precommit.sqlite.staged-"))).toBe(true);
+      expect(UnifiedMutationJournal.inspectProvisioning({...f.options("open"),databasePath:file}))
+        .toMatchObject({kind:"unknown_hold",reason:"staged_provisioning_requires_native_reconciliation"});
+      expect(UnifiedMutationJournal.open({...f.options("initialize",f.proof),databasePath:file}))
+        .toMatchObject({kind:"refused",reason:"unresolved provisioning stage; operator reconciliation required"});
+    }finally{vi.restoreAllMocks();f.dispose();}
+  });
+  it("never replaces an existing final journal during a second initialization",()=>{
+    const f=setup();
+    try{
+      const file=path.join(path.dirname(f.file),"existing.sqlite");
+      const original=Buffer.from("operator-preserved prior bytes");
+      writeFileSync(file,original);
+      expect(UnifiedMutationJournal.open({...f.options("initialize",f.proof),databasePath:file}))
+        .toMatchObject({kind:"refused",reason:"journal already exists; do not replace"});
+      expect(readFileSync(file)).toEqual(original);
+      expect(UnifiedMutationJournal.inspectProvisioning({...f.options("open"),databasePath:file}))
+        .toMatchObject({kind:"unknown_hold"});
+      expect(readdirSync(path.dirname(file)).filter(s=>s.startsWith("existing.sqlite.staged-"))).toEqual([]);
+    }finally{f.dispose();}
+  });
+});
+
 describe("PR39 v4 single-transaction migration candidate",()=>{
   it("uses one database with all four authoritative tables, never four independent commits",()=>{
     const f=setup();try {
@@ -177,11 +226,13 @@ describe("review repair: transaction and identity boundaries",()=>{
       const spy=vi.spyOn(UnifiedMutationJournal.prototype as any,"checkBackend")
         .mockImplementation(()=>{throw Error("synthetic post-commit path replacement");});
       const result=UnifiedMutationJournal.open({...f.options("initialize",f.proof),databasePath:file});
-      expect(result).toMatchObject({kind:"committed_unknown",reason:"post_commit_identity_unverified"});
+      expect(result).toMatchObject({kind:"committed_unknown",reason:"staged_commit_uninstalled_or_unverified"});
       spy.mockRestore();
-      const opened=UnifiedMutationJournal.open({...f.options("open"),databasePath:file});
-      expect(opened.kind).toBe("opened");
-      if(opened.kind==="opened")opened.journal.close();
+      expect(()=>readFileSync(file)).toThrow();
+      expect(UnifiedMutationJournal.open({...f.options("open"),databasePath:file})).toMatchObject({
+        kind:"refused",reason:"unresolved provisioning stage; operator reconciliation required"});
+      expect(UnifiedMutationJournal.open({...f.options("initialize",f.proof),databasePath:file})).toMatchObject({
+        kind:"refused",reason:"unresolved provisioning stage; operator reconciliation required"});
       (UnifiedMutationJournal.prototype as any).checkBackend=original;
     }finally{vi.restoreAllMocks();f.dispose();}
   });
