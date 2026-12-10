@@ -158,34 +158,51 @@ export const FORMULA_DB_PROPERTY_SCHEMA = z.object({
 
 // 14. Relation property (single-direction or reciprocal dual_property)
 const RELATION_CONFIG_INNER = z
-  .object({
+  .strictObject({
     data_source_id: notionId()
       .describe("The ID of the data source this relation refers to"),
     type: z
       .enum(["single_property", "dual_property"])
       .optional()
       .describe("Relation directionality type."),
-    synced_property_name: z
-      .string()
-      .optional()
-      .describe("Synced property name"),
-    synced_property_id: z.string().optional().describe("Synced property ID"),
+    // Kept for explicit refusal instead of z.object silently dropping fields
+    // that Notion only accepts inside dual_property.
+    synced_property_name: z.string().optional().describe("Invalid here: use dual_property.synced_property_name."),
+    synced_property_id: z.string().optional().describe("Invalid here: use dual_property.synced_property_id."),
     single_property: z.record(z.string(), z.never()).optional().describe(
       "Single-direction relation marker `{}`."
     ),
     dual_property: z
-      .object({
+      .strictObject({
         synced_property_name: z.string().optional(),
         synced_property_id: z.string().optional(),
+      })
+      .superRefine((value, ctx) => {
+        if (value.synced_property_name !== undefined && value.synced_property_id !== undefined)
+          ctx.addIssue({ code: "custom",
+            message: "Choose either synced_property_name or synced_property_id, not both." });
       })
       .optional()
       .describe("Reciprocal dual-property relation configuration."),
   })
   .superRefine((rel, ctx) => {
+    if (rel.synced_property_name !== undefined || rel.synced_property_id !== undefined) {
+      ctx.addIssue({
+        code: "custom",
+        message: "Synced property fields belong inside dual_property, not at relation top level.",
+      });
+    }
     if (rel.single_property !== undefined && rel.dual_property !== undefined) {
       ctx.addIssue({
         code: "custom",
         message: "Pass either single_property or dual_property, not both.",
+      });
+    }
+    if (rel.dual_property !== undefined && rel.type !== "dual_property") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["type"],
+        message: "dual_property requires explicit type='dual_property'.",
       });
     }
     if (rel.type === "single_property" && rel.dual_property !== undefined) {
@@ -279,6 +296,12 @@ export const ROLLUP_DB_PROPERTY_SCHEMA = z.object({
       function: ROLLUP_FUNCTION.describe("Rollup function"),
     })
     .superRefine((r, ctx) => {
+      if (r.relation_property_name !== undefined && r.relation_property_id !== undefined)
+        ctx.addIssue({ code: "custom",
+          message: "Provide one relation selector: name or ID, not both." });
+      if (r.rollup_property_name !== undefined && r.rollup_property_id !== undefined)
+        ctx.addIssue({ code: "custom",
+          message: "Provide one rollup target selector: name or ID, not both." });
       if (!r.relation_property_name && !r.relation_property_id) {
         ctx.addIssue({
           code: "custom",

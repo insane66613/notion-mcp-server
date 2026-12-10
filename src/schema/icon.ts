@@ -1,6 +1,7 @@
 import { EmojiRequest } from "../types/emoji.js";
 import { z } from "zod";
 import { notionId } from "./id.js";
+import { CREDENTIAL_FREE_HTTPS_URL_SCHEMA } from "./public-https-url.js";
 
 export const NOTION_ICON_COLORS = [
   "gray",
@@ -15,7 +16,7 @@ export const NOTION_ICON_COLORS = [
   "red",
 ] as const;
 
-export const EMOJI_ICON_SCHEMA = z.object({
+export const EMOJI_ICON_SCHEMA = z.strictObject({
   type: z.literal("emoji"),
   emoji: z
     .string()
@@ -25,34 +26,35 @@ export const EMOJI_ICON_SCHEMA = z.object({
     .transform((value) => value as EmojiRequest),
 });
 
-export const CUSTOM_EMOJI_ICON_SCHEMA = z.object({
+export const CUSTOM_EMOJI_ICON_SCHEMA = z.strictObject({
   type: z.literal("custom_emoji"),
-  custom_emoji: z.object({
+  custom_emoji: z.strictObject({
     id: notionId().describe("Custom emoji UUID."),
+    // Read responses may contain these fields; never forward them in a write.
     name: z.string().optional(),
-    url: z.url({ protocol: /^https?$/ }).optional(),
-  }),
+    url: z.url({ protocol: /^https$/ }).optional(),
+  }).transform(({ id }) => ({ id })),
 });
 
-export const NOTION_ICON_OBJECT_SCHEMA = z.object({
+export const NOTION_ICON_OBJECT_SCHEMA = z.strictObject({
   type: z.literal("icon"),
-  icon: z.object({
+  icon: z.strictObject({
     name: z.string().min(1).describe("Native Notion icon name (e.g. 'home', 'chart', 'star')."),
     color: z.enum(NOTION_ICON_COLORS).optional().describe("Native Notion icon color."),
   }),
 });
 
-export const EXTERNAL_ICON_SCHEMA = z.object({
+export const EXTERNAL_ICON_SCHEMA = z.strictObject({
   type: z.literal("external"),
-  external: z.object({
-    url: z.url({ protocol: /^https?$/ }).describe("Public http/https URL of the icon image."),
+  external: z.strictObject({
+    url: CREDENTIAL_FREE_HTTPS_URL_SCHEMA.describe("HTTPS URL without embedded credentials for the icon image. Supply a publicly accessible resource. Public reachability is not verified by this server."),
   }),
 });
 
-export const FILE_UPLOAD_ICON_SCHEMA = z.object({
+export const FILE_UPLOAD_ICON_SCHEMA = z.strictObject({
   type: z.literal("file_upload"),
-  file_upload: z.object({
-    id: notionId().describe("Uploaded file_upload ID."),
+  file_upload: z.strictObject({
+    id: z.uuid().describe("Uploaded file_upload ID."),
   }),
 });
 
@@ -66,6 +68,8 @@ export const ICON_SCHEMA = z
   ])
   .describe("Notion icon object: emoji, custom_emoji, native icon, external URL, or file_upload.");
 
+
+// A Notion callout cannot accept a file_upload icon: keep native/public-HTTPS guards.
 export const CALLOUT_ICON_SCHEMA = z
   .discriminatedUnion("type", [
     EMOJI_ICON_SCHEMA,
@@ -73,4 +77,4 @@ export const CALLOUT_ICON_SCHEMA = z
     NOTION_ICON_OBJECT_SCHEMA,
     EXTERNAL_ICON_SCHEMA,
   ])
-  .describe("Callout icon object: emoji, custom_emoji, native icon, or external URL (file_upload excluded).");
+  .describe("Callout icon: emoji, custom emoji, native icon, or credential-free HTTPS URL.");

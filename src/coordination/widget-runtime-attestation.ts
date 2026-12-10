@@ -22,6 +22,7 @@ export type GuardedWidgetCreate<T> = {
   // Supply the same authenticated Client explicitly to both provider callbacks.
   // A callback must use this client; never capture a separate Notion account.
   create: (client: Client, intent: Readonly<T>) => Awaitable<unknown>;
+  onProviderAck?: (providerId: string, intent: Readonly<T>) => Awaitable<void>;
   verify: (client: Client, providerId: string, intent: Readonly<T>) => Awaitable<boolean>;
   timeoutMs?: number;
 };
@@ -38,7 +39,7 @@ export async function guardedDashboardWidgetCreate<T>(
   // Capture dependencies and CLONE the compiled intent before any await.
   // A caller mutating its options or original intent during users.me must not
   // change the authenticated client, callbacks or admitted operation.
-  const { client, ledger, intent, create, verify, timeoutMs } = options;
+  const { client, ledger, intent, create, onProviderAck, verify, timeoutMs } = options;
   if (!ledger) return { kind: "hold", reason: "ledger_unavailable" };
   let intentSnapshot: T;
   try { intentSnapshot = structuredClone(intent); }
@@ -58,6 +59,7 @@ export async function guardedDashboardWidgetCreate<T>(
     owner: randomUUID(),
     timeoutMs: timeoutMs ?? 20_000,
     create: snapshot => withSingleAttemptNotionWrite(() => Promise.resolve(create(client, snapshot))),
+    ...(onProviderAck ? { onProviderAck } : {}),
     verify: (providerId, snapshot) => verify(client, providerId, snapshot),
   });
 }

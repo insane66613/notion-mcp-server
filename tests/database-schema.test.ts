@@ -29,6 +29,54 @@ describe("relation database property schema", () => {
     expect(relation.required).toContain("data_source_id");
   });
 
+  it.each(["synced_property_name", "synced_property_id"])(
+    "refuses unsupported top-level %s rather than silently making a one-way relation",
+    (key) => {
+      const result = RELATION_DB_PROPERTY_SCHEMA.safeParse({
+        type: "relation",
+        relation: { data_source_id: "ds-target", [key]: "Backlinks" },
+      });
+      expect(result.success).toBe(false);
+      if (!result.success) {
+        expect(result.error.issues.some((i) => i.message.includes("inside dual_property"))).toBe(true);
+      }
+    }
+  );
+
+  it("rejects single_property combined with dual_property and accepts the omitted type default", () => {
+    expect(RELATION_DB_PROPERTY_SCHEMA.safeParse({
+      type: "relation",
+      relation: { data_source_id: "ds-target", type: "single_property", dual_property: {} },
+    }).success).toBe(false);
+    expect(RELATION_DB_PROPERTY_SCHEMA.parse({
+      type: "relation", relation: { data_source_id: "ds-target" },
+    }).relation).toEqual({ data_source_id: "ds-target", single_property: {} });
+  });
+
+  it("rejects reciprocal dual_property when its directionality type is absent", () => {
+    for (const dual_property of [{}, { synced_property_name: "Backlinks" }]) {
+      const result = RELATION_DB_PROPERTY_SCHEMA.safeParse({
+        type: "relation",
+        relation: { data_source_id: "ds-target", dual_property },
+      });
+      expect(result.success).toBe(false);
+    }
+    // Keep the existing one-way omission contract unchanged.
+    expect(RELATION_DB_PROPERTY_SCHEMA.parse({
+      type: "relation", relation: { data_source_id: "ds-target" }
+    }).relation).toEqual({ data_source_id: "ds-target", single_property: {} });
+  });
+
+  it("rejects both identifiers for the same reciprocal property", () => {
+    expect(RELATION_DB_PROPERTY_SCHEMA.safeParse({
+      type: "relation", relation: { data_source_id: "ds-target",
+        type: "dual_property", dual_property: {
+          synced_property_name: "Backlinks", synced_property_id: "different-id",
+        },
+      },
+    }).success).toBe(false);
+  });
+
   it("accepts dual_property reciprocal relations and rejects conflicting markers", () => {
     const dual = {
       type: "relation" as const,
@@ -95,6 +143,47 @@ describe("rollup database property schema", () => {
         rollup: { relation_property_name: "Filings", function: "count" },
       }).success
     ).toBe(false);
+  });
+});
+
+describe("rollup selector ambiguity", () => {
+  it("rejects simultaneous name and ID selectors for one rollup field", () => {
+    const base = { type: "rollup", rollup: {
+      relation_property_name: "Cases", rollup_property_name: "Title", function: "count"
+    } };
+    expect(ROLLUP_DB_PROPERTY_SCHEMA.safeParse({
+      ...base, rollup: { ...base.rollup, relation_property_id: "mismatch" }
+    }).success).toBe(false);
+    expect(ROLLUP_DB_PROPERTY_SCHEMA.safeParse({
+      ...base, rollup: { ...base.rollup, rollup_property_id: "mismatch" }
+    }).success).toBe(false);
+    expect(ROLLUP_DB_PROPERTY_SCHEMA.safeParse({
+      type: "rollup", rollup: { relation_property_id: "rel-1",
+        rollup_property_name: "Title", function: "count" }
+    }).success).toBe(true);
+  });
+
+});
+
+describe("rollup mixed name and ID requests", () => {
+  it("accepts mixed relation and target selectors", () => {
+    const result = ROLLUP_DB_PROPERTY_SCHEMA.safeParse({
+      type: "rollup",
+      rollup: {
+        relation_property_id: "rel_1",
+        rollup_property_name: "Title",
+        function: "count",
+      },
+    });
+    expect(result.success).toBe(true);
+  });
+
+  it("rejects a missing relation selector even if the target is present", () => {
+    const result = ROLLUP_DB_PROPERTY_SCHEMA.safeParse({
+      type: "rollup",
+      rollup: { rollup_property_id: "title_id", function: "count" },
+    });
+    expect(result.success).toBe(false);
   });
 });
 

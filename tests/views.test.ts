@@ -1399,7 +1399,7 @@ describe("typed view and advanced chart configuration", () => {
     expect(calls[0].args).toMatchObject({ configuration: config });
   });
 
-  it("rejects mismatched configuration.type, invalid y_axis range, and number chart without value", async () => {
+  it("rejects mismatched chart types and invalid axes, while permitting aggregation-free number charts", async () => {
     const mismatch = await dispatch("create_view", {
       database_id: "db-1",
       data_source_id: "ds-1",
@@ -1432,8 +1432,11 @@ describe("typed view and advanced chart configuration", () => {
       type: "chart",
       configuration: { type: "chart", chart_type: "number" },
     });
-    expect(missingNumberValue).toMatchObject({ ok: false });
-    expect(notionStub.views.create).not.toHaveBeenCalled();
+    // Pinned SDK allows chart_type=number without a value aggregation.
+    expect(missingNumberValue.ok).toBe(true);
+    expect(notionStub.views.create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      configuration: { type: "chart", chart_type: "number" },
+    }));
   });
 
   it.each([undefined, "", " ", 42])(

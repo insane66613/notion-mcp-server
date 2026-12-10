@@ -38,8 +38,9 @@ const stub = {
   },
 };
 
+let activeClient = { ...stub };
 vi.mock("../src/services/notion.js", () => ({
-  getClient: async () => stub,
+  getClient: async () => activeClient,
   // Retry behavior is covered with the real paced SDK in retry-http.test.ts.
   withSingleAttemptNotionWrite: async <T>(create: () => Promise<T>) => create(),
 }));
@@ -49,6 +50,7 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
+  activeClient = { ...stub };
   for (const group of Object.values(stub)) {
     for (const fn of Object.values(group)) fn.mockReset();
   }
@@ -96,9 +98,21 @@ describe("create_view Dashboard widgets", () => {
     stub.dataSources.retrieve.mockResolvedValue({
       id: fixtureUuid("source-1"), properties: { Status: { id: "status", type: "status" } },
     });
-    stub.views.retrieve.mockResolvedValue(dashboard([1]));
-    stub.views.create.mockResolvedValue({
-      id: fixtureUuid("widget-1"), name: "Open Items", type: "table", dashboard_view_id: fixtureUuid("dash-1"),
+    const childId = fixtureUuid("widget-1");
+    let committed = false;
+    stub.views.retrieve.mockImplementation(async ({ view_id }) =>
+      view_id === fixtureUuid("dash-1")
+        ? { ...dashboard([1]), configuration: { type: "dashboard", rows: [{
+            widgets: committed ? [{ view_id: "w-0" }, { view_id: childId }] : [{ view_id: "w-0" }],
+          }] } }
+        : { id: childId, name: "Open Items", type: "table",
+            data_source_id: fixtureUuid("source-1"), dashboard_view_id: fixtureUuid("dash-1"),
+            filter: { property: "Status", status: { equals: "Open" } } }
+    );
+    stub.views.create.mockImplementation(async () => {
+      committed = true;
+      return { id: childId, name: "Open Items", type: "table",
+        dashboard_view_id: fixtureUuid("dash-1") };
     });
     const result = await dispatch("create_view", {
       ...widget,
@@ -173,9 +187,22 @@ describe("create_view Dashboard widgets", () => {
   });
 
   it("allows a new row when the Dashboard has capacity", async () => {
-    stub.views.retrieve.mockResolvedValue(dashboard([4]));
-    stub.views.create.mockResolvedValue({
-      id: fixtureUuid("v"), name: "Open Items", type: "list", dashboard_view_id: fixtureUuid("dash-1"),
+    const childId = fixtureUuid("v");
+    let committed = false;
+    stub.views.retrieve.mockImplementation(async ({ view_id }) =>
+      view_id === fixtureUuid("dash-1")
+        ? { ...dashboard([4]), configuration: { type: "dashboard", rows: [
+            { widgets: [{ view_id: "w-0" }, { view_id: "w-1" },
+              { view_id: "w-2" }, { view_id: "w-3" }] },
+            ...(committed ? [{ widgets: [{ view_id: childId }] }] : []),
+          ] } }
+        : { id: childId, name: "Open Items", type: "list",
+            data_source_id: fixtureUuid("source-1"), dashboard_view_id: fixtureUuid("dash-1") }
+    );
+    stub.views.create.mockImplementation(async () => {
+      committed = true;
+      return { id: childId, name: "Open Items", type: "list",
+        dashboard_view_id: fixtureUuid("dash-1") };
     });
     const result = await dispatch("create_view", {
       ...widget, type: "list", placement: { type: "new_row", row_index: 1 },
@@ -381,7 +408,7 @@ describe("ensure_dashboard_widget", () => {
     expect(stub.views.create).toHaveBeenCalledTimes(1);
   });
 
-  it("preserves the created ID when immediate readback is unavailable", async () => {
+  it("holds a created ID when native membership readback is unavailable, without replay", async () => {
     stub.views.retrieve.mockResolvedValueOnce(dashboard([]))
       .mockRejectedValue(new Error("temporarily unavailable"));
     stub.views.create.mockResolvedValue({
@@ -389,11 +416,11 @@ describe("ensure_dashboard_widget", () => {
     });
     const result = await dispatch("ensure_dashboard_widget", request);
     expect(result).toMatchObject({
-      ok: true,
-      data: {
-        action: "created", verified: false, verification_required: true,
-        widget: { id: fixtureUuid("new-widget") },
-      },
+      ok: false, error: { code: "dashboard_widget_verification_pending" },
     });
+    expect(stub.views.create).toHaveBeenCalledTimes(1);
+    const retry = await dispatch("ensure_dashboard_widget", request);
+    expect(retry.ok).toBe(false);
+    expect(stub.views.create).toHaveBeenCalledTimes(1);
   });
 });

@@ -342,8 +342,10 @@ export function slimDatabase(db: DatabaseResponse, verbose = false) {
     ...(db.in_trash ? { in_trash: true } : {}),
     ...(db.is_inline ? { is_inline: true } : {}),
     ...(db.is_locked ? { is_locked: true } : {}),
-    ...(typeof (db as { show_data_source_title?: boolean }).show_data_source_title === "boolean"
-      ? { show_data_source_title: (db as { show_data_source_title?: boolean }).show_data_source_title }
+    // Preserve an explicit provider boolean, including true, so callers can
+    // verify a requested data-source-title setting from the native readback.
+    ...(typeof (db as { show_data_source_title?: unknown }).show_data_source_title === "boolean"
+      ? { show_data_source_title: (db as { show_data_source_title: boolean }).show_data_source_title }
       : {}),
     ...(db.database_type ? { database_type: db.database_type } : {}),
     data_sources: db.data_sources.map((s) => ({ id: s.id, name: s.name })),
@@ -455,6 +457,7 @@ export function slimView(view: unknown, verbose = false) {
     quick_filters?: unknown;
     sorts?: unknown;
     dashboard_view_id?: string;
+    parent?: { type?: string; database_id?: string };
     configuration?: { type?: string; rows?: Array<{ widgets?: unknown[] }> };
   };
   return {
@@ -462,6 +465,8 @@ export function slimView(view: unknown, verbose = false) {
     ...(v.name !== undefined ? { name: v.name } : {}),
     ...(v.type !== undefined ? { type: v.type } : {}),
     ...(v.dashboard_view_id ? { dashboard_view_id: v.dashboard_view_id } : {}),
+    // A linked database's parent identifier is needed to add a second view.
+    ...(v.parent?.database_id ? { parent: v.parent } : {}),
     ...(v.type === "dashboard" && Array.isArray(v.configuration?.rows)
       ? {
           layout: {

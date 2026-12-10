@@ -642,6 +642,7 @@ describe("get_page_section", () => {
     const res = await dispatch("get_page_section", {
       page_id: "p-1", heading: "Decision", max_chars: 200,
     });
+
     expect(res).toMatchObject({
       ok: true,
       data: {

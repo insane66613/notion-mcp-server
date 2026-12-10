@@ -81,12 +81,24 @@ register({
 // add_page_comment
 // ──────────────────────────────────────────────────────────────────────────
 
+const CommentAttachmentSchema = z.strictObject({
+  file_upload_id: z.string().min(1),
+  type: z.literal("file_upload").optional(),
+});
+const CommentDisplayNameSchema = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("integration") }),
+  z.strictObject({ type: z.literal("user") }),
+  z.strictObject({ type: z.literal("custom"), custom: z.strictObject({ name: z.string().min(1) }) }),
+]);
+
 const AddPageCommentParams = z
   .object({
     page_id: notionId(),
     text: z.string().min(1).optional().describe("Plain-text comment body."),
     markdown: z.string().min(1).optional().describe("Comment body as markdown. Mutually exclusive with text."),
     markdown_version: z.enum(["v1", "v2"]).optional().describe("With markdown: select Notion-flavored Markdown v2; omit for default."),
+    attachments: z.array(CommentAttachmentSchema).optional().describe("Completed file upload references."),
+    display_name: CommentDisplayNameSchema.optional().describe("Comment display-name mode."),
     verbose: VERBOSE,
   })
   .refine((v) => (v.text !== undefined) !== (v.markdown !== undefined), {
@@ -110,11 +122,15 @@ register({
       { page_id: "<page-id>", markdown: "**Second** note." },
     ],
   },
-  handler: tryHandler(async ({ page_id, text, markdown, markdown_version, verbose }) => {
+  handler: tryHandler(async ({ page_id, text, markdown, markdown_version, attachments, display_name, verbose }) => {
     const notion = await getClient();
+    const extras = {
+      ...(attachments !== undefined ? { attachments } : {}),
+      ...(display_name !== undefined ? { display_name } : {}),
+    };
     const body = markdown !== undefined
-      ? { parent: { page_id }, markdown, ...(markdown_version ? { markdown_version } : {}) }
-      : { parent: { page_id }, rich_text: plainTextRich(text!) };
+      ? { ...extras, parent: { page_id }, markdown, ...(markdown_version ? { markdown_version } : {}) }
+      : { ...extras, parent: { page_id }, rich_text: plainTextRich(text!) };
     const response = await notion.comments.create(asSdk<CreateCommentBody>(body));
     return { ok: true, data: slimComment(response, verbose ?? false) };
   }),
@@ -130,6 +146,8 @@ const AddDiscussionCommentParams = z
     text: z.string().min(1).optional(),
     markdown: z.string().min(1).optional().describe("Comment body as markdown. Mutually exclusive with text."),
     markdown_version: z.enum(["v1", "v2"]).optional().describe("With markdown: select Notion-flavored Markdown v2; omit for default."),
+    attachments: z.array(CommentAttachmentSchema).optional().describe("Completed file upload references."),
+    display_name: CommentDisplayNameSchema.optional().describe("Comment display-name mode."),
     verbose: VERBOSE,
   })
   .refine((v) => (v.text !== undefined) !== (v.markdown !== undefined), {
@@ -147,11 +165,15 @@ register({
   batchable: true,
   schema: AddDiscussionCommentParams,
   example: { discussion_id: "<discussion-id>", text: "Thanks for the heads-up." },
-  handler: tryHandler(async ({ discussion_id, text, markdown, markdown_version, verbose }) => {
+  handler: tryHandler(async ({ discussion_id, text, markdown, markdown_version, attachments, display_name, verbose }) => {
     const notion = await getClient();
+    const extras = {
+      ...(attachments !== undefined ? { attachments } : {}),
+      ...(display_name !== undefined ? { display_name } : {}),
+    };
     const body = markdown !== undefined
-      ? { discussion_id, markdown, ...(markdown_version ? { markdown_version } : {}) }
-      : { discussion_id, rich_text: plainTextRich(text!) };
+      ? { ...extras, discussion_id, markdown, ...(markdown_version ? { markdown_version } : {}) }
+      : { ...extras, discussion_id, rich_text: plainTextRich(text!) };
     const response = await notion.comments.create(asSdk<CreateCommentBody>(body));
     return { ok: true, data: slimComment(response, verbose ?? false) };
   }),

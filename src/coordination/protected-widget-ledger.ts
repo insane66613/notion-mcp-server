@@ -31,6 +31,10 @@ const MODULES = [
 ] as const;
 const UUID = /^(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i;
 const canonical = (value: string) => value.replace(/-/g, "").toLowerCase();
+// Match the widget-identity layer: the nil UUID is not a valid live
+// operator approval, workspace, principal, or Dashboard target.
+const nonNilUuid = (value: unknown): value is string =>
+  typeof value === "string" && UUID.test(value) && !/^0{32}$/.test(canonical(value));
 
 type Approval = Readonly<{
   schema_version: 2; approval_id: string; workspace_id: string;
@@ -58,9 +62,9 @@ export function parseApprovedWidgetPolicy(raw: Buffer): Approval | undefined {
         "principal_id", "schema_version", "windows_service_sid_sha256", "workspace_id",
       ].sort().join(",") || a.schema_version !== 2 ||
       a.windows_service_sid_sha256 !== EXPECTED_SERVICE_SID_SHA256 ||
-      typeof a.approval_id !== "string" || !UUID.test(a.approval_id) ||
-      typeof a.workspace_id !== "string" || !UUID.test(a.workspace_id) ||
-      typeof a.principal_id !== "string" || !UUID.test(a.principal_id) ||
+      !nonNilUuid(a.approval_id) ||
+      !nonNilUuid(a.workspace_id) ||
+      !nonNilUuid(a.principal_id) ||
       !a.approved_modules || typeof a.approved_modules !== "object" ||
       Array.isArray(a.approved_modules) ||
       Object.keys(a.approved_modules).sort().join(",") !== [...MODULES].sort().join(",") ||
@@ -68,7 +72,7 @@ export function parseApprovedWidgetPolicy(raw: Buffer): Approval | undefined {
         HEX64.test((a.approved_modules as Record<string, string>)[name])) ||
       !Array.isArray(a.allowed_dashboard_view_ids) ||
       a.allowed_dashboard_view_ids.length === 0 || a.allowed_dashboard_view_ids.length > 8 ||
-      !a.allowed_dashboard_view_ids.every((v): v is string => typeof v === "string" && UUID.test(v)) ||
+      !a.allowed_dashboard_view_ids.every(nonNilUuid) ||
       new Set(a.allowed_dashboard_view_ids.map(v => canonical(v as string))).size !==
         a.allowed_dashboard_view_ids.length) return undefined;
   return a as Approval;
@@ -245,8 +249,7 @@ let cached: Cached | undefined;
 // transmission. The ledger's verifyScope pins the raw users.me bot identity,
 // which is obtained from the SAME Client that executes CREATE and readback.
 export function getApprovedDashboardWidgetLedger(dashboardViewId: string): DashboardWidgetReceipts | undefined {
-  if (process.platform !== "win32" || typeof dashboardViewId !== "string" ||
-      !UUID.test(dashboardViewId)) return undefined;
+  if (process.platform !== "win32" || !nonNilUuid(dashboardViewId)) return undefined;
   const directory = path.join(os.homedir(), ...DIR_PARTS);
   const file = path.join(directory, DATABASE_NAME);
   const manifest = path.join(OPERATOR_APPROVAL_DIR, APPROVAL_NAME);

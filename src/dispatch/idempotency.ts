@@ -99,3 +99,5 @@ export function release(key: string, requestFingerprint: string): void {
 }
 
 export const _internal = { fingerprint, evictExpired, cache, MAX_ENTRIES, TTL_MS };
+
+export { beginIdempotentRequest, markDownstreamAttempt, completeIdempotentRequest, getReceiptById } from "./protected-idempotency.js";
