@@ -1,9 +1,10 @@
 import { Client } from "../utils/notion-sdk-runtime.js";
-import { asSdk, type AppendBlockBody, type UpdateBlockBody } from "../utils/notion-types.js";
+import { asSdk, type AppendBlockBody, type UpdateBlockBody, type CreateViewBody } from "../utils/notion-types.js";
+import { inspectDashboardLayout, checkWidgetCapacity, widgetPlacementMatches, widgetSettingsMatch } from "./legacy-widget-readback.js";
 import { renderVisualComponent, VISUAL_COMPONENT_IDS } from "../visuals/component-registry.js";
 import { fingerprintWidgetIntent, parseWidgetReceiptScope } from "../coordination/widget-identity.js";
 import { CompositeMutationReceipts, UnifiedMutationAdmission, validCallerMutationKey, type CompositeOperation, type CompositeEffect } from "../coordination/dashboard-widget-receipts.js";
-import { canonicalId } from "./protocol.js";
+import { canonicalId, canonicalGatewayWidgetIntent, type WidgetIntent } from "./protocol.js";
 import { compositeDigest, executeComposite, type CompositePhase } from "./composite-executor.js";
 import type { AuthenticatedPipePeer } from "./service.js";
 import type { ProtectedMutationReply } from "../coordination/protected-mutation-client.js";
@@ -16,7 +17,9 @@ const same=(a:unknown,b:unknown)=>!!canonicalId(a)&&canonicalId(a)===canonicalId
 const token=(v:unknown):v is string=>typeof v==="string"&&/^[a-zA-Z0-9._-]{1,120}$/.test(v);
 const text=(v:unknown,max=1000):v is string=>typeof v==="string"&&v.length<=max&&!/\p{C}/u.test(v);
 type Visual={component_type:string;props:R;caption?:string};
-type Request={page:string;visuals:Visual[];dashboardId?:string;banner?:{text:string;color?:string}};
+type TabPanel={label:string;markdown?:string};
+type NativeView={logicalId:string;intent:WidgetIntent};
+type Request={page:string;visuals:Visual[];dashboardId?:string;banner?:{text:string;color?:string};tabs?:TabPanel[];views?:NativeView[]};
 const operationOk=(v:unknown):v is CompositeOperation=>v==="render_visual_component"||v==="apply_dashboard_manifest"||v==="reconcile_dashboard";
 function parse(operation:CompositeOperation,payload:unknown):Request|undefined {
   try {
@@ -41,14 +44,46 @@ function parse(operation:CompositeOperation,payload:unknown):Request|undefined {
     if(!exact(m,["schema_version","dashboard_id","title","template","target_page_id","theme","banner_callout","visuals","native_views","tabs","navigation"])||!token(m.dashboard_id)||!text(m.title)||!String(m.title).trim()||
        (m.schema_version!==undefined&&m.schema_version!=="1.0")||(m.template!==undefined&&m.template!=="custom")||
        (m.theme!==undefined&&!(["auto","light","dark"] as unknown[]).includes(m.theme))||
-       [m.native_views,m.tabs,m.navigation].some(x=>x!==undefined&&(!Array.isArray(x)||x.length!==0))||!Array.isArray(m.visuals)||m.visuals.length>16)return;
+       (m.navigation!==undefined&&(!Array.isArray(m.navigation)||m.navigation.length!==0))||
+       (m.native_views!==undefined&&(!Array.isArray(m.native_views)||m.native_views.length>16))||
+       (m.tabs!==undefined&&(!Array.isArray(m.tabs)||m.tabs.length>16))||!Array.isArray(m.visuals)||m.visuals.length>16)return;
     const rawBanner=m.banner_callout===undefined?undefined:obj(m.banner_callout);
     if(m.banner_callout!==undefined&&(!rawBanner||!exact(rawBanner,["text","color"])||
       !text(rawBanner.text,1500)||!(rawBanner.text as string).trim()||
       (rawBanner.text as string).includes("[nn:dashboard=")||
       (rawBanner.color!==undefined&& (typeof rawBanner.color!=="string"||
        !/^(default|gray|brown|orange|yellow|green|blue|purple|pink|red)(?:_background)?$/.test(rawBanner.color)))))return;
-    if(!m.visuals.length&&!rawBanner)return;
+    const tabs:TabPanel[]=[];
+    if(Array.isArray(m.tabs))for(const rawTab of m.tabs){
+      const tab=obj(rawTab);
+      if(!tab||!exact(tab,["label","markdown"])||!text(tab.label,200)||!(tab.label as string).trim()||
+        (tab.markdown!==undefined&&(typeof tab.markdown!=="string"||tab.markdown.length>1500||
+        /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/.test(tab.markdown))))return;
+      tabs.push({label:tab.label as string,...(tab.markdown!==undefined?{markdown:tab.markdown as string}:{})});
+    }
+    const views:NativeView[]=[],viewIds=new Set<string>(),viewNames=new Set<string>();
+    if(Array.isArray(m.native_views))for(const rawView of m.native_views){
+      const nv=obj(rawView);
+      if(!nv||!exact(nv,["id","name","data_source_id","type","mode","dashboard_view_id",
+        "filter","sorts","quick_filters","configuration","show_data_source_title"])||
+        !token(nv.id)||viewIds.has(nv.id as string)||nv.mode!=="dashboard_widget"||
+        nv.show_data_source_title!==undefined)return;
+      const intent=canonicalGatewayWidgetIntent("create_view",{
+        view_id:nv.dashboard_view_id,data_source_id:nv.data_source_id,name:nv.name,type:nv.type,
+        ...(nv.filter!==undefined?{filter:nv.filter}:{}),
+        ...(nv.sorts!==undefined?{sorts:nv.sorts}:{}),
+        ...(nv.quick_filters!==undefined?{quick_filters:nv.quick_filters}:{}),
+        ...(nv.configuration!==undefined?{configuration:nv.configuration}:{})
+      });
+      if(!intent)return;
+      const normalizedName=intent.name.normalize("NFKC").trim().toLowerCase();
+      if(viewNames.has(normalizedName))return;
+      viewIds.add(nv.id as string);viewNames.add(normalizedName);
+      views.push({logicalId:nv.id as string,intent});
+    }
+    if(operation==="reconcile_dashboard"&&(tabs.length>0||rawBanner||views.length>0))return;
+    if(!m.visuals.length&&!rawBanner&&!tabs.length&&!views.length||
+      m.visuals.length*3+views.length+(tabs.length?1:0)+(rawBanner?1:0)>64)return;
     const visuals:Visual[]=[],seen=new Set<string>();
     for(const item of m.visuals){const v=obj(item);if(!v||!exact(v,["component_id","component_type","version","caption","stale_after_seconds","source_ids","props"])||!token(v.component_id)||seen.has(v.component_id)||
       (v.version!==undefined&&!token(v.version))||(v.source_ids!==undefined&&(!Array.isArray(v.source_ids)||v.source_ids.some(x=>!canonicalId(x))))||
@@ -56,11 +91,12 @@ function parse(operation:CompositeOperation,payload:unknown):Request|undefined {
       seen.add(v.component_id);const parsed=visual(v);if(!parsed)return;
       parsed.props={...parsed.props,component_id:v.component_id,version:v.version??"1.0.0",theme:m.theme??"auto",...(v.source_ids!==undefined?{source_ids:v.source_ids}:{}),...(v.stale_after_seconds!==undefined?{stale_after_seconds:v.stale_after_seconds}:{})};visuals.push(parsed);
     }
-    return {page,visuals,dashboardId:m.dashboard_id,...(rawBanner?{banner:{text:rawBanner.text as string,...(rawBanner.color?{color:rawBanner.color as string}:{})}}:{})};
+    return {page,visuals,dashboardId:m.dashboard_id,...(tabs.length?{tabs}:{}),...(views.length?{views}:{}),
+      ...(rawBanner?{banner:{text:rawBanner.text as string,...(rawBanner.color?{color:rawBanner.color as string}:{})}}:{})};
   }catch{return;}
 }
 export function compositeRequestFingerprint(operation:CompositeOperation,payload:unknown):string {return compositeDigest({operation,payload});}
-export type CompositeVisualPolicy=Readonly<{gatewaySid:string;workspaceId:string;principalId:string;pageId:string;allowTrustedHtml:true;approvedRequestFingerprints:readonly string[];approvedPrimitives:readonly ("upload_file"|"append_blocks"|"update_block")[];approvedExistingEmbeds?:Readonly<Record<string,string>>}>;
+export type CompositeVisualPolicy=Readonly<{gatewaySid:string;workspaceId:string;principalId:string;pageId:string;allowTrustedHtml:true;approvedRequestFingerprints:readonly string[];approvedPrimitives:readonly ("upload_file"|"append_blocks"|"update_block"|"create_view")[];approvedExistingEmbeds?:Readonly<Record<string,string>>}>;
 const issuedCompositeHandlers = new WeakSet<Function>();
 export function isIssuedCompositeHandler(value:unknown):value is ReturnType<typeof createCompositeVisualHandler>{return typeof value==="function"&&issuedCompositeHandlers.has(value);}
 export function createCompositeVisualHandler(deps:{policy:CompositeVisualPolicy;store:CompositeMutationReceipts;credential:string;timeoutMs?:number;unifiedAdmission?:UnifiedMutationAdmission}) {
@@ -75,8 +111,8 @@ export function createCompositeVisualHandler(deps:{policy:CompositeVisualPolicy;
   const client=new Client({auth:deps.credential,notionVersion:"2026-03-11",retry:false,timeoutMs,logger:()=>{},fetch:async(url,init)=>{
     const target=new URL(url),method=init?.method?.toUpperCase(),route=target.pathname;
     const id="[a-f0-9-]{32,36}";
-    const allowed=method==="GET"&&(route==="/v1/users/me"||new RegExp(`^/v1/(file_uploads|blocks|pages)/${id}$`,`i`).test(route)||new RegExp(`^/v1/blocks/${id}/children$`,`i`).test(route))||
-      method==="POST"&&(route==="/v1/file_uploads"||new RegExp(`^/v1/file_uploads/${id}/send$`,`i`).test(route))||
+    const allowed=method==="GET"&&(route==="/v1/users/me"||new RegExp(`^/v1/(file_uploads|blocks|pages|views|data_sources)/${id}$`,`i`).test(route)||new RegExp(`^/v1/blocks/${id}/children$`,`i`).test(route))||
+      method==="POST"&&(route==="/v1/file_uploads"||route==="/v1/views"||new RegExp(`^/v1/file_uploads/${id}/send$`,`i`).test(route))||
       method==="PATCH"&&new RegExp(`^/v1/blocks/${id}(/children)?$`,`i`).test(route);
     const list=method==="GET"&&route.endsWith("/children");
     if(target.origin!=="https://api.notion.com"||target.username||target.password||target.hash||!allowed||(!list&&target.search)||[...target.searchParams.keys()].some(k=>k!=="page_size"&&k!=="start_cursor"))throw Error("composite provider route denied");
@@ -100,9 +136,13 @@ export function createCompositeVisualHandler(deps:{policy:CompositeVisualPolicy;
     const refuse=()=>({...envelope,state:"refused" as const});
     if(!peer||peer.transport!=="windows_named_pipe"||peer.remote!==false||peer.sid!==gateway)return {...envelope,state:"hold"};
     const request=parse(operation,payload);if(!request||request.page!==page)return refuse();
-    const fp=compositeRequestFingerprint(operation,payload);if(!approved.has(fp)||!primitives.has("append_blocks")||(request.visuals.length>0&&!primitives.has("upload_file"))||(operation==="reconcile_dashboard"&&!primitives.has("update_block")))return refuse();
-    let phases:CompositePhase[]=[],scope,bannerIndex:number|undefined;
+    const fp=compositeRequestFingerprint(operation,payload);if(!approved.has(fp)||!primitives.has("append_blocks")||
+      (request.visuals.length>0&&!primitives.has("upload_file"))||
+      (request.views?.length&&!primitives.has("create_view"))||
+      (operation==="reconcile_dashboard"&&!primitives.has("update_block")))return refuse();
+    let phases:CompositePhase[]=[],scope,bannerIndex:number|undefined,tabsIndex:number|undefined;
     const outputs:Array<{id:string;metadata:unknown;byte_size:number;index:number;action:string}>=[];
+    const viewOutputs:Array<{id:string;index:number}>=[];
     try {
       scope=parseWidgetReceiptScope(await client.users.me({}));if(scope.workspaceId!==workspace||scope.principalId!==principal)return refuse();
       const target=obj(await client.pages.retrieve({page_id:page}));if(!same(target?.id,page)||target?.archived===true||target?.in_trash===true)return refuse();
@@ -138,6 +178,47 @@ export function createCompositeVisualHandler(deps:{policy:CompositeVisualPolicy;
               obj(block.callout)?.color===expectedColor;
           }});
       }
+      if(request.tabs?.length){
+        const tabPanels=request.tabs;
+        const tabText=(value:unknown):string|undefined=>{
+          const paragraph=obj(value)?.paragraph;
+          const rich=obj(paragraph)?.rich_text;
+          if(!Array.isArray(rich))return;
+          return rich.map(piece=>String(obj(piece)?.plain_text??obj(obj(piece)?.text)?.content??"")).join("");
+        };
+        if(members.some(b=>b.type==="tab"))return refuse();
+        tabsIndex=phases.length;
+        const descriptor=compositeDigest({page,tabs:tabPanels});
+        phases.push({kind:"tabs_append",descriptor,
+          beforeSend:async()=>!(await scan()).some(b=>b.type==="tab"),
+          send:async()=>{
+            const children=tabPanels.map(panel=>({object:"block",type:"paragraph",paragraph:{
+              rich_text:[{type:"text",text:{content:panel.label}}],
+              ...(panel.markdown!==undefined?{children:[{object:"block",type:"paragraph",paragraph:{
+                rich_text:[{type:"text",text:{content:panel.markdown}}]}}]}:{})
+            }}));
+            const added=await client.blocks.children.append(asSdk<AppendBlockBody>({block_id:page,
+              children:[{object:"block",type:"tab",tab:{children}}]}));
+            return added.results?.[0]?.id;
+          },
+          verify:async id=>{
+            const block=obj(await client.blocks.retrieve({block_id:id}));
+            if(!same(block?.id,id)||block?.type!=="tab"||!parentMatches(block))return false;
+            const found=await client.blocks.children.list({block_id:id,page_size:100});
+            if(found.has_more||!Array.isArray(found.results)||found.results.length!==tabPanels.length)return false;
+            for(let i=0;i<tabPanels.length;i++){
+              const item=obj(found.results[i]);
+              if(!item||item.type!=="paragraph"||tabText(item)!==tabPanels[i].label||!same(obj(item.parent)?.block_id,id))return false;
+              if(tabPanels[i].markdown!==undefined){
+                const childId=canonicalId(item.id);
+                if(!childId)return false;
+                const nested=await client.blocks.children.list({block_id:childId,page_size:100});
+                if(nested.has_more||nested.results.length!==1||tabText(nested.results[0])!==tabPanels[i].markdown)return false;
+              }
+            }
+            return true;
+          }});
+      }
       for(const v of request.visuals){
         const rendered=renderVisualComponent(v.component_type,v.props),m=rendered.metadata;
         if(!rendered.valid||!token(m.component_id)||!token(m.version)||seen.has(m.component_id)||!(/^[a-f0-9]{64}$/i).test(rendered.sha256)||Buffer.byteLength(rendered.html,"utf8")>1024*1024)return refuse();seen.add(m.component_id);
@@ -167,6 +248,40 @@ export function createCompositeVisualHandler(deps:{policy:CompositeVisualPolicy;
         },verify:async(id,prior)=>attachWitness&&await verifyBlock(id,uploadId(prior))});
         outputs.push({id:m.component_id,metadata:m,byte_size:rendered.byte_size,index,action:block?"updated":"created"});
       }
+      for(const view of request.views??[]){
+        const intent=view.intent,index=phases.length;
+        const validate=async()=>{
+          const parent=inspectDashboardLayout(await client.views.retrieve({view_id:intent.view_id}),intent.view_id);
+          if(!parent.ok||checkWidgetCapacity(parent.rows,intent.placement))return false;
+          const source=obj(await client.dataSources.retrieve({data_source_id:intent.data_source_id}));
+          if(!same(source?.id,intent.data_source_id))return false;
+          for(const id of parent.rows.flat()){
+            const child=obj(await client.views.retrieve({view_id:id}));
+            if(!same(child?.id,id)||!same(child?.dashboard_view_id,intent.view_id)||
+              typeof child?.name!=="string"||child.name===intent.name)return false;
+          }
+          return true;
+        };
+        const descriptor=compositeDigest({page,view:view.logicalId,intent});
+        phases.push({kind:"native_view_create",descriptor,beforeSend:validate,
+          send:async()=>{
+            const created=await client.views.create(asSdk<CreateViewBody>(intent));
+            return created.id;
+          },
+          verify:async id=>{
+            const [childRaw,parentRaw,sourceRaw]=await Promise.all([
+              client.views.retrieve({view_id:id}),client.views.retrieve({view_id:intent.view_id}),
+              client.dataSources.retrieve({data_source_id:intent.data_source_id})
+            ]);
+            const child=obj(childRaw),source=obj(sourceRaw),parent=inspectDashboardLayout(parentRaw,intent.view_id);
+            return same(child?.id,id)&&same(child?.dashboard_view_id,intent.view_id)&&
+              same(child?.data_source_id,intent.data_source_id)&&child?.name===intent.name&&
+              child?.type===intent.type&&same(source?.id,intent.data_source_id)&&parent.ok&&
+              widgetPlacementMatches(parent.rows,id,intent.placement)&&
+              widgetSettingsMatch(child,intent,obj(source?.properties));
+          }});
+        viewOutputs.push({id:view.logicalId,index});
+      }
     }catch{return refuse();}
     const unifiedLease=unifiedAdmission?.admit(scope,key,operation,fp);
     if(unifiedAdmission&&!unifiedLease)return refuse();
@@ -175,7 +290,10 @@ export function createCompositeVisualHandler(deps:{policy:CompositeVisualPolicy;
     if(unifiedAdmission&&(!unifiedLease||!unifiedAdmission.settleComposite(unifiedLease,result.receiptId)))return {...envelope,state:"hold",receipt_id:result.receiptId};
     const completed=outputs.map(o=>({type:"html_visual" as const,component_id:o.id,action:o.action,file_upload_id:result.effects[o.index].id,block_id:result.effects[o.index+2].id,metadata:o.metadata,byte_size:o.byte_size}));
     const bannerDone=bannerIndex===undefined?[]:[{type:"banner_callout" as const,step:"callout",id:"banner",action:"created",block_id:result.effects[bannerIndex].id}];
-    const allCompleted=[...bannerDone,...completed];
+    const tabsDone=tabsIndex===undefined?[]:[{type:"native_tabs" as const,step:"tabs",id:"tab_container",action:"created",block_id:result.effects[tabsIndex].id}];
+    const nativeDone=viewOutputs.map(v=>({type:"native_view" as const,step:"native_view",id:v.id,
+      action:"created",view_id:result.effects[v.index].id}));
+    const allCompleted=[...bannerDone,...tabsDone,...completed,...nativeDone];
     return {...envelope,state:"settled",receipt_id:result.receiptId,result:{ok:true,data:operation==="render_visual_component"?{component_type:request.visuals[0].component_type,metadata:completed[0].metadata,byte_size:completed[0].byte_size,upload:{file_upload_id:completed[0].file_upload_id,block_id:completed[0].block_id,block_type:"embed"}}:{dashboard_id:request.dashboardId,non_atomic:true,reconciliation_required:false,completed_count:allCompleted.length,completed:allCompleted,actions:allCompleted,failed:[],failed_count:0}}};
   };
   const issued=Object.freeze(Object.assign(handler,{unifiedAdmission}));

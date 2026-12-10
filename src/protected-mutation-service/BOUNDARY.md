@@ -192,9 +192,11 @@ keys cannot replay. The journal persists PREPARED -> CALL_STARTED -> PROVIDER_AC
 A failed or late read-only preflight cannot grant a send permit; failed send or
 verification preserves the unresolved fence. No automatic release or resume.
 
-The optional gateway frame handler now supports registered visual rendering and
-single-part HTML upload/create/send/append for a bounded visual-only custom
-manifest, and update of an operator-pinned existing embed during reconciliation.
+The optional gateway frame handler supports registered visual rendering,
+single-part HTML upload/create/send/append, native Dashboard tab-container
+publication and native Dashboard widget-view creation from explicitly
+approved manifests, plus operator-pinned existing embed updates. Each action
+is an ordered worker-owned composite phase with exact native readback.
 Requires independently pinned exact request fingerprints, service identity,
 page target, explicit HTML publication policy and primitive operation grants.
 Worker uses registered renderer validation, not caller-provided executable HTML;
@@ -211,10 +213,13 @@ Do not infer an upload ID from a filename, caption or signed URL. No live provid
 mutation was performed. Tests use actual SDK with fake HTTPS responses and real
 SQLite, including child exit after CALL_STARTED and late-preflight denial.
 
-The composite handler remains opt-in and unbound in production. Visual-only
-custom manifests intentionally refuse banner/tabs/navigation/native-view steps,
-other templates, batch and dry-run worker writes; existing read-only dry runs
-remain gateway operations. Existing reconciliation does not implement unchanged
+The composite handler remains opt-in and unbound in production. Native tabs
+require exact bounded nested label/markdown readback. Dashboard widget views
+require explicit create_view primitive permission, a validated native Dashboard
+and source, no same-name conflict, and child/parent membership readback; a
+provider ACK without verification remains a durable HOLD. Linked-database
+view mode, navigation, other templates, batch and worker dry-run writes remain
+unsupported; existing read-only dry runs remain gateway operations. Existing reconciliation does not implement unchanged
 component detection or automatic adoption. Multipart and general file uploads
 are not implemented by this path. The separate composite journal does NOT yet
 fence single-widget/ordinary writes or bind their caller keys across stores;
@@ -386,8 +391,8 @@ Dashboard/manifest/visual parity and deployment gates remain unresolved.
 `apply_dashboard_manifest` supports an explicit banner-only manifest or an
 approved banner followed by rendered HTML visuals. The banner is a native
 Notion callout, not an arbitrary HTML embed. The worker validates and binds
-the exact Dashboard ID, text and Notion color; all unsupported manifest
-operations (including native views, tabs and navigation) remain refused before
+the exact Dashboard ID, text and Notion color; unsupported operations,
+including navigation and linked-database native views, are refused before
 admission rather than silently dropped. The banner carries an exact bounded
 `[nn:dashboard=...;banner]` ownership marker and is refused if an existing
 page member already has that marker, including after a different caller key.
@@ -400,8 +405,10 @@ response or different native readback leaves the phase unresolved and prevents
 all later visual uploads. Tests cover banner-only success, mixed banner+HTML
 order, duplicate marker, ambiguous append and readback drift. No direct
 Gateway mutation path or implicit recovery was introduced. The affected
-production service, legacy native-view/tab support and full release gates
-remain separate.
+production service and full historical operation-contract parity and release
+gates remain separate. The worker now includes native tabs and Dashboard-widget
+view creation; actual Notion API acceptance and credential/SCM bootstrap are
+still outstanding.
 Banner compatibility contract: The worker sends `Notion-Version: 2026-03-11`
 through the installed @notionhq/client 5.32.0 transport. When the manifest
 omits callout color, the expected native readback is explicitly `default`,

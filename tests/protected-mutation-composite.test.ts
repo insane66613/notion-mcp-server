@@ -21,6 +21,13 @@ const manifest={manifest:{dashboard_id:"example",title:"Example",target_page_id:
 const bannerManifest={manifest:{dashboard_id:"example",title:"Example",target_page_id:page,
   banner_callout:{text:"HOLD: verify case context",color:"orange_background"},visuals:[],native_views:[]}};
 const mixedBannerManifest={manifest:{...manifest.manifest,banner_callout:bannerManifest.manifest.banner_callout}};
+const tabsManifest={manifest:{dashboard_id:"example",title:"Example",target_page_id:page,
+  tabs:[{label:"Summary",markdown:"Summary body"},{label:"Evidence"}],visuals:[],native_views:[]}};
+const mixedTabsBannerManifest={manifest:{...mixedBannerManifest.manifest,tabs:tabsManifest.manifest.tabs}};
+const dashboardViewId=uid(),dataSourceId=uid();
+const nativeViewManifest={manifest:{dashboard_id:"example",title:"Example",target_page_id:page,visuals:[],
+  native_views:[{id:"case-status",name:"Case status",data_source_id:dataSourceId,type:"table",
+    mode:"dashboard_widget",dashboard_view_id:dashboardViewId}]}};
 const uncoloredBannerManifest={manifest:{...bannerManifest.manifest,banner_callout:{text:bannerManifest.manifest.banner_callout.text}}};
 const permittedBannerColors=["default","gray","brown","orange","yellow","green","blue","purple","pink","red",
   "gray_background","brown_background","orange_background","yellow_background","green_background",
@@ -36,8 +43,9 @@ function storage(){
   return {options,open,rows:()=>{const db=new DatabaseSync(file,{readOnly:true});try{return db.prepare("SELECT state,phase_index,phase_count,effects,plan,plan_digest FROM composite_jobs").all();}finally{db.close();}},dispose(){for(const s of stores.reverse())s.close();rmSync(dir,{recursive:true,force:true});}};
 }
 afterEach(()=>vi.unstubAllGlobals());
-function fakeVisual(opts:{signed?:boolean;failSend?:boolean;existing?:boolean;incomplete?:boolean;secondFail?:boolean;denyPrimitive?:boolean;bannerUnknown?:boolean;bannerDrift?:boolean;bannerColorDrift?:unknown}={}){
+function fakeVisual(opts:{signed?:boolean;failSend?:boolean;existing?:boolean;incomplete?:boolean;secondFail?:boolean;denyPrimitive?:boolean;bannerUnknown?:boolean;bannerDrift?:boolean;bannerColorDrift?:unknown;tabsUnknown?:boolean;tabsDrift?:boolean;approveViews?:boolean;viewDrift?:boolean;viewUnknown?:boolean}={}){
   const s=storage(),store=s.open("initialize"),uploads=new Map<string,{id:string;status:string;filename:string;content_type:string}>(),blocks=new Map<string,any>(),writes:string[]=[];
+  const nestedBlocks=new Map<string,any[]>(),nativeViews=new Map<string,any>(),dashboardChildren:string[]=[];
   const knownBlock=uid();
   if(opts.existing)blocks.set(knownBlock,{id:knownBlock,type:"embed",parent:{type:"page_id",page_id:page},embed:{caption:[{plain_text:"[nn:id=one;v=0.9;sha=000000000000;gen=2026-01-01]"}],type:"file_upload",file_upload:{id:uid()}}});
   vi.stubGlobal("fetch",vi.fn(async(input:URL|string,init?:RequestInit)=>{
@@ -46,7 +54,21 @@ function fakeVisual(opts:{signed?:boolean;failSend?:boolean;existing?:boolean;in
     expect(new Headers(init?.headers).get("Notion-Version")).toBe("2026-03-11");
     if(route==="/v1/users/me")return respond({object:"user",type:"bot",id:principalId,bot:{workspace_id:workspaceId}});
     if(route==="/v1/pages/"+page)return respond({id:page,archived:false,in_trash:false});
+    if(method==="GET"&&route==="/v1/views/"+dashboardViewId)return respond({id:dashboardViewId,type:"dashboard",configuration:{rows:dashboardChildren.length?[{widgets:dashboardChildren.map(view_id=>({view_id}))}]:[]}});
+    if(method==="GET"&&route==="/v1/data_sources/"+dataSourceId)return respond({id:dataSourceId,properties:{}});
+    const viewLookup=/^\/v1\/views\/([a-f0-9-]+)$/i.exec(route);
+    if(method==="GET"&&viewLookup)return respond(nativeViews.get(viewLookup[1]));
+    if(method==="POST"&&route==="/v1/views"){
+      writes.push("view-create");const body=JSON.parse(String(init?.body));const id=uid();
+      nativeViews.set(id,{id,...body,dashboard_view_id:body.view_id,
+        ...(opts.viewDrift?{data_source_id:uid()}:{})});
+      dashboardChildren.push(id);
+      if(opts.viewUnknown)throw Error("native view committed, response lost");
+      return respond({id});
+    }
     if(method==="GET"&&route===`/v1/blocks/${page}/children`)return respond({results:[...blocks.values()],has_more:!!opts.incomplete,next_cursor:null});
+    const childrenMatch=/^\/v1\/blocks\/([a-f0-9-]+)\/children$/i.exec(route);
+    if(method==="GET"&&childrenMatch)return respond({results:nestedBlocks.get(childrenMatch[1])??[],has_more:false,next_cursor:null});
     if(method==="POST"&&route==="/v1/file_uploads"){
       writes.push("create");const body=JSON.parse(String(init?.body));const id=uid(),u={id,status:"pending",filename:body.filename,content_type:body.content_type};uploads.set(id,u);return respond(u);
     }
@@ -60,10 +82,24 @@ function fakeVisual(opts:{signed?:boolean;failSend?:boolean;existing?:boolean;in
         body.children?.[0]?.callout?.color??"default";
       const block=kind==="callout"?
         {id,type:"callout",parent:{type:"page_id",page_id:page},callout:{...body.children[0].callout,color:nativeColor}}:
+        kind==="tab"?{id,type:"tab",parent:{type:"page_id",page_id:page},tab:{}}:
         {id,type:"embed",parent:{type:"page_id",page_id:page},embed:append?body.children[0].embed:body.embed};
+      if(kind==="tab"){
+        const panels=body.children[0].tab.children as any[];
+        nestedBlocks.set(id,panels.map((panel,i)=>{
+          const childId=uid();
+          if(panel.paragraph.children){nestedBlocks.set(childId,panel.paragraph.children.map((nested:any)=>({
+            id:uid(),type:"paragraph",parent:{type:"block_id",block_id:childId},paragraph:nested.paragraph
+          })));}
+          const para={...panel.paragraph};delete para.children;
+          if(opts.tabsDrift&&i===0)para.rich_text=[{type:"text",text:{content:"Wrong label"}}];
+          return {id:childId,type:"paragraph",parent:{type:"block_id",block_id:id},paragraph:para};
+        }));
+      }
       blocks.set(id,opts.bannerDrift&&kind==="callout"?{...block,callout:{...block.callout,rich_text:[{plain_text:"unexpected banner text"}]}}:
         opts.signed&&kind==="embed"?{...block,embed:{...block.embed,type:"file",file_upload:undefined,file:{url:"https://example.invalid/signed"}}}:block);
       if(opts.bannerUnknown&&kind==="callout")throw Error("timeout after native banner append");
+      if(opts.tabsUnknown&&kind==="tab")throw Error("timeout after native tabs append");
       return respond(append?{results:[block]}:block);
     }
     if(method==="GET"&&route.startsWith("/v1/blocks/"))return respond(blocks.get(route.split("/").at(-1)!));
@@ -71,9 +107,13 @@ function fakeVisual(opts:{signed?:boolean;failSend?:boolean;existing?:boolean;in
   }));
   const approved=[compositeRequestFingerprint("render_visual_component",standalone),compositeRequestFingerprint("apply_dashboard_manifest",manifest),compositeRequestFingerprint("reconcile_dashboard",manifest),compositeRequestFingerprint("apply_dashboard_manifest",bannerManifest),compositeRequestFingerprint("apply_dashboard_manifest",mixedBannerManifest),
     compositeRequestFingerprint("apply_dashboard_manifest",uncoloredBannerManifest),
+    compositeRequestFingerprint("apply_dashboard_manifest",tabsManifest),
+    compositeRequestFingerprint("apply_dashboard_manifest",mixedTabsBannerManifest),
+    compositeRequestFingerprint("apply_dashboard_manifest",nativeViewManifest),
     ...permittedBannerColors.map(c=>compositeRequestFingerprint("apply_dashboard_manifest",coloredBanner(c))),
     ...["bad\nline","bad\rline","bad\r\nline","bad\tline"].map(c=>compositeRequestFingerprint("apply_dashboard_manifest",malformedBanner(c)))];
-  const composite=createCompositeVisualHandler({policy:{gatewaySid:peer.sid,workspaceId,principalId,pageId:page,allowTrustedHtml:true,approvedRequestFingerprints:approved,approvedPrimitives:opts.denyPrimitive?["upload_file"]:["upload_file","append_blocks","update_block"],approvedExistingEmbeds:opts.existing?{one:knownBlock}:{}},store,credential:"fixture-not-live",timeoutMs:2000});
+  const composite=createCompositeVisualHandler({policy:{gatewaySid:peer.sid,workspaceId,principalId,pageId:page,allowTrustedHtml:true,approvedRequestFingerprints:approved,approvedPrimitives:opts.denyPrimitive?["upload_file"]:[
+    "upload_file","append_blocks","update_block",...(opts.approveViews?["create_view" as const]:[])],approvedExistingEmbeds:opts.existing?{one:knownBlock}:{}},store,credential:"fixture-not-live",timeoutMs:2000});
   const fallback=vi.fn(async()=>{throw Error("widget fallback forbidden");}) as unknown as ReturnType<typeof createMutationHandler>;
   const frame=createGatewayFrameHandler(fallback,composite);
   const client=createProtectedMutationClient(r=>frame(peer,Buffer.from(JSON.stringify(r))),10000);
@@ -133,6 +173,94 @@ describe("durable composite worker",()=>{
       expect(await f.client("apply_dashboard_manifest",malformedBanner(content),"invalid-banner")).toMatchObject({ok:false,error:{send_state:"not_sent"}});
       expect(f.rows()).toEqual([]);expect(f.writes).toEqual([]);
     }finally{f.dispose();}
+  });
+  it("publishes native tabs with exact nested content through one worker-owned durable phase",async()=>{
+    const f=fakeVisual();try{
+      expect(await f.client("apply_dashboard_manifest",tabsManifest,"tabs-owner")).toMatchObject({
+        ok:true,data:{completed_count:1,actions:[{type:"native_tabs",step:"tabs",id:"tab_container",action:"created"}]}});
+      expect(f.writes).toEqual(["append"]);
+      expect(f.rows()[0]).toMatchObject({state:"VERIFIED",phase_count:1,phase_index:1});
+      expect([...f.blocks.values()].filter(b=>b.type==="tab")).toHaveLength(1);
+      expect(await f.client("apply_dashboard_manifest",tabsManifest,"tabs-rekey")).toMatchObject({ok:false});
+      expect(f.writes).toHaveLength(1);
+    }finally{f.dispose();}
+  });
+  it("orders tabs after the banner but before visual uploads, and fences later phases on ambiguous tab append",async()=>{
+    const success=fakeVisual();try{
+      expect(await success.client("apply_dashboard_manifest",mixedTabsBannerManifest,"tabs-then-visual")).toMatchObject({
+        ok:true,data:{completed_count:4,actions:[{type:"banner_callout"},{type:"native_tabs"},{type:"html_visual"},{type:"html_visual"}]}});
+      expect(success.writes).toEqual(["append","append","create","send","append","create","send","append"]);
+      expect(success.rows()[0]).toMatchObject({state:"VERIFIED",phase_count:8,phase_index:8});
+    }finally{success.dispose();}
+    const unknown=fakeVisual({tabsUnknown:true});try{
+      expect(await unknown.client("apply_dashboard_manifest",mixedTabsBannerManifest,"tabs-unknown")).toMatchObject({
+        ok:false,error:{send_state:"sent_outcome_unknown"}});
+      expect(unknown.writes).toEqual(["append","append"]);
+      expect(unknown.rows()[0]).toMatchObject({state:"AMBIGUOUS",phase_count:8,phase_index:1});
+      expect(await unknown.client("apply_dashboard_manifest",mixedTabsBannerManifest,"tabs-unknown")).toMatchObject({ok:false});
+      expect(unknown.writes).toHaveLength(2);
+    }finally{unknown.dispose();}
+  });
+  it("does not settle a tab when native label readback disagrees and refuses invalid labels without sending",async()=>{
+    const drift=fakeVisual({tabsDrift:true});try{
+      expect(await drift.client("apply_dashboard_manifest",tabsManifest,"tabs-drift")).toMatchObject({
+        ok:false,error:{send_state:"sent_outcome_unknown"}});
+      expect(drift.rows()[0]).toMatchObject({state:"PROVIDER_ACK",phase_index:0});
+      expect(drift.writes).toEqual(["append"]);
+    }finally{drift.dispose();}
+    const invalid=fakeVisual();try{
+      const malformed={manifest:{...tabsManifest.manifest,tabs:[{label:"Invalid\nlabel"}]}};
+      expect(await invalid.client("apply_dashboard_manifest",malformed,"tabs-bad")).toMatchObject({
+        ok:false,error:{send_state:"not_sent"}});
+      expect(invalid.writes).toEqual([]);
+      expect(invalid.rows()).toEqual([]);
+    }finally{invalid.dispose();}
+  });
+  it("creates a dashboard widget from a native-view manifest through one verified worker phase",async()=>{
+    const f=fakeVisual({approveViews:true});try{
+      const nativeResult=await f.client("apply_dashboard_manifest",nativeViewManifest,"native-owner");
+       expect(nativeResult).toMatchObject({
+        ok:true,data:{completed_count:1,actions:[{type:"native_view",step:"native_view",id:"case-status",action:"created",view_id:expect.any(String)}]}});
+      expect(f.writes).toEqual(["view-create"]);
+      expect(f.rows()[0]).toMatchObject({state:"VERIFIED",phase_index:1,phase_count:1});
+      expect(await f.client("apply_dashboard_manifest",nativeViewManifest,"different-key")).toMatchObject({ok:false});
+      expect(f.writes).toHaveLength(1);
+    }finally{f.dispose();}
+  });
+  it("refuses duplicate native-view names and unsupported linked-database mode before mutation",async()=>{
+    const f=fakeVisual({approveViews:true});try{
+      const first=nativeViewManifest.manifest.native_views[0];
+      const duplicates={manifest:{...nativeViewManifest.manifest,native_views:[
+        first,{...first,id:"duplicate-status"}]}};
+      expect(await f.client("apply_dashboard_manifest",duplicates,"duplicate-native")).toMatchObject({
+        ok:false,error:{send_state:"not_sent"}});
+      const linked={manifest:{...nativeViewManifest.manifest,native_views:[
+        {...first,mode:"linked_database"}]}};
+      expect(await f.client("apply_dashboard_manifest",linked,"linked-native")).toMatchObject({
+        ok:false,error:{send_state:"not_sent"}});
+      expect(f.rows()).toEqual([]);expect(f.writes).toEqual([]);
+    }finally{f.dispose();}
+  });
+  it("enforces the native-view primitive grant independently of the manifest fingerprint",async()=>{
+    const f=fakeVisual();try{
+      expect(await f.client("apply_dashboard_manifest",nativeViewManifest,"view-without-grant")).toMatchObject({
+        ok:false,error:{send_state:"not_sent"}});
+      expect(f.writes).toEqual([]);expect(f.rows()).toEqual([]);
+    }finally{f.dispose();}
+  });
+  it("retains a native-view provider acknowledgment with mismatched child and never claims success",async()=>{
+    const f=fakeVisual({approveViews:true,viewDrift:true});try{
+      expect(await f.client("apply_dashboard_manifest",nativeViewManifest,"native-drift")).toMatchObject({
+        ok:false,error:{send_state:"sent_outcome_unknown"}});
+      expect(f.rows()[0]).toMatchObject({state:"PROVIDER_ACK",phase_index:0});
+      expect(f.writes).toEqual(["view-create"]);
+    }finally{f.dispose();}
+    const ambiguous=fakeVisual({approveViews:true,viewUnknown:true});try{
+      expect(await ambiguous.client("apply_dashboard_manifest",nativeViewManifest,"native-unknown")).toMatchObject({
+        ok:false,error:{send_state:"sent_outcome_unknown"}});
+      expect(ambiguous.rows()[0]).toMatchObject({state:"AMBIGUOUS",phase_index:0});
+      expect(ambiguous.writes).toEqual(["view-create"]);
+    }finally{ambiguous.dispose();}
   });
   it("publishes a banner-only Dashboard manifest through one durable native callout phase",async()=>{
     const f=fakeVisual();try{
