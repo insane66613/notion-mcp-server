@@ -21,7 +21,7 @@ export type JournalOptions = Readonly<{
   verifyScope: (scope: MutationScope) => boolean;
   migration?: MigrationWitness;
 }>;
-export type JournalOpen = { kind: "opened"; journal: UnifiedMutationJournal } |
+export type JournalOpen = { kind: "installed_pending_operator_receipt"; reason: string; databaseWitness: string; legacySha: string; legacyCount: number } |
   { kind: "refused"; reason: string } | { kind: "committed_unknown"; reason: string };
 export class CommitOutcomeUnknown extends Error {
   constructor() { super("commit_outcome_unknown_requires_reconciliation; do not retry or resend"); this.name = "CommitOutcomeUnknown"; }
@@ -97,8 +97,8 @@ export class UnifiedMutationJournal {
         throw Error("unresolved provisioning stage; operator reconciliation required");
       const initializing = options.mode === "initialize";
       const migration = initializing ? validateLegacy(options.migration) : undefined;
-      if (!initializing && !existsSync(finalFile)) throw Error("missing production journal");
-      if (initializing && existsSync(finalFile)) throw Error("journal already exists; do not replace");
+      if (!initializing) throw Error("native operator receipt required for operational journal");
+      if (existsSync(finalFile)) throw Error("journal already exists; do not replace");
       const file = initializing ? finalFile + ".staged-" + randomUUID() : finalFile;
       const localOptions: JournalOptions = initializing ? { ...options, databasePath: file } : options;
       if (initializing) {
@@ -123,7 +123,8 @@ export class UnifiedMutationJournal {
       db.exec("COMMIT");
       committed = true;
       journal.checkBackend();
-      if (!initializing) return { kind: "opened", journal };
+      // All source-only initializations are non-operational. There is no
+      // native approved open route until a separate SCM receipt gate exists.
       // Do not attempt a hard-link install with a writable SQLite connection.
       // A same-volume hard link creates the final path without replacing it.
       // The native installer must separately attest directory durability/ACLs.
@@ -145,7 +146,14 @@ export class UnifiedMutationJournal {
       installed.checkBackend();
       unlinkSync(file);
       installed.checkBackend();
-      return { kind: "opened", journal: installed };
+      installed.close();
+      db = undefined;
+      // The native installer must separately flush directory metadata, prove
+      // credential custody and persist a witness-bound operator receipt.
+      // Returning a journal here would silently authorize provider admission.
+      return { kind: "installed_pending_operator_receipt",
+        reason: "directory_durability_and_native_operator_receipt_required",
+        databaseWitness: witness, legacySha: migration!.sha, legacyCount: migration!.count };
     } catch (error) {
       if (!commitAttempted) { try { db?.exec("ROLLBACK"); } catch {} }
       try { db?.close(); } catch {}

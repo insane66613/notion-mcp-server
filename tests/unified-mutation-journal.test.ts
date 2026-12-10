@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
-import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -10,6 +10,16 @@ import { CommitOutcomeUnknown } from "../src/coordination/unified-mutation-journ
 import { UnifiedMutationJournal, type JournalOptions, type MigrationWitness } from "../src/coordination/unified-mutation-journal.js";
 const id = () => randomUUID().replace(/-/g, "");
 const hash = (s:string) => createHash("sha256").update(s).digest("hex");
+// This helper exercises internal journal transitions in unit tests only.
+// The released open() API must refuse operational access without the native
+// operator receipt; no bypass factory is exported by src/.
+function offlineUnitJournal(options:JournalOptions):UnifiedMutationJournal {
+  const db=new DatabaseSync(options.databasePath);
+  db.exec("PRAGMA foreign_keys=ON;PRAGMA synchronous=FULL;PRAGMA trusted_schema=OFF");
+  const st=statSync(options.databasePath);
+  const ctor=UnifiedMutationJournal as unknown as new(db:DatabaseSync,options:JournalOptions,file:string,witness:string)=>UnifiedMutationJournal;
+  return new ctor(db,options,options.databasePath,String(st.dev)+":"+String(st.ino));
+}
 function setup(historical=false, targetClaims:Record<string,string>={}) {
   const dir=realpathSync.native(mkdtempSync(path.join(tmpdir(),"pr39-v4-journal-")));
   const scope={workspaceId:id(),principalId:id()},file=path.join(dir,"journal.sqlite");
@@ -27,14 +37,73 @@ function setup(historical=false, targetClaims:Record<string,string>={}) {
     scope,callerKey,operation,fingerprint:hash("intent-"+callerKey),
     phases:names.map(kind=>({kind,digest:hash(kind)}))
   });
-  const opened=UnifiedMutationJournal.open(options("initialize",proof));
-  if(opened.kind!=="opened")throw Error("fixture init: "+opened.reason);
-  const journal=opened.journal;
+  const installed=UnifiedMutationJournal.open(options("initialize",proof));
+  if(installed.kind!=="installed_pending_operator_receipt")throw Error("fixture init: "+installed.reason);
+  const journal=offlineUnitJournal(options("open"));
   return {file,scope,proof,intent,journal,options,
-    reopen(){const v=UnifiedMutationJournal.open(options("open"));if(v.kind!=="opened")throw Error(v.reason);return v.journal;},
+    reopen(){return offlineUnitJournal(options("open"));},
     dispose(){journal.close();rmSync(dir,{recursive:true,force:true});}};
 }
 describe("offline no-replace journal provisioning",()=>{
+  it("never issues an operational journal before a native operator receipt",()=>{
+    const f=setup();
+    try {
+      expect(UnifiedMutationJournal.open(f.options("open")))
+        .toMatchObject({kind:"refused",reason:"native operator receipt required for operational journal"});
+      const file=path.join(path.dirname(f.file),"pending-receipt.sqlite");
+      const result=UnifiedMutationJournal.open({...f.options("initialize",f.proof),databasePath:file});
+      expect(result).toMatchObject({kind:"installed_pending_operator_receipt",
+        reason:"directory_durability_and_native_operator_receipt_required"});
+      expect(Object.hasOwn(result,"journal")).toBe(false);
+      expect(UnifiedMutationJournal.inspectProvisioning({...f.options("open",f.proof),databasePath:file}))
+        .toMatchObject({kind:"schema_verified_pending_operator_receipt"});
+      expect(UnifiedMutationJournal.open({...f.options("open",f.proof),databasePath:file})).toMatchObject({kind:"refused"});
+    } finally { f.dispose(); }
+  });
+
+  it("holds both final and stage after a post-link verification failure",()=>{
+    const f=setup();
+    try{
+      const file=path.join(path.dirname(f.file),"postlink.sqlite");
+      const original=(UnifiedMutationJournal.prototype as any).checkBackend;
+      const spy=vi.spyOn(UnifiedMutationJournal.prototype as any,"checkBackend")
+        .mockImplementation(function(this:any){
+          if(this.file===file)throw Error("synthetic crash after publishing final name");
+          return original.call(this);
+        });
+      const result=UnifiedMutationJournal.open({...f.options("initialize",f.proof),databasePath:file});
+      expect(result).toMatchObject({kind:"committed_unknown",reason:"installation_outcome_requires_reconciliation"});
+      spy.mockRestore();
+      expect(readFileSync(file).length).toBeGreaterThan(0);
+      expect(readdirSync(path.dirname(file)).some(name=>name.startsWith("postlink.sqlite.staged-"))).toBe(true);
+      expect(UnifiedMutationJournal.inspectProvisioning({...f.options("open"),databasePath:file}))
+        .toMatchObject({kind:"unknown_hold",reason:"staged_provisioning_requires_native_reconciliation"});
+      expect(UnifiedMutationJournal.open({...f.options("initialize",f.proof),databasePath:file})).toMatchObject({kind:"refused"});
+    } finally {vi.restoreAllMocks();f.dispose();}
+  });
+  it("holds a final-only database when a failure follows staged-name removal",()=>{
+    const f=setup();
+    try{
+      const file=path.join(path.dirname(f.file),"postunlink.sqlite");
+      const original=(UnifiedMutationJournal.prototype as any).checkBackend;
+      let finalChecks=0;
+      const spy=vi.spyOn(UnifiedMutationJournal.prototype as any,"checkBackend")
+        .mockImplementation(function(this:any){
+          if(this.file===file&&++finalChecks===2)throw Error("synthetic failure after stage deletion");
+          return original.call(this);
+        });
+      const result=UnifiedMutationJournal.open({...f.options("initialize",f.proof),databasePath:file});
+      expect(result).toMatchObject({kind:"committed_unknown",reason:"installation_outcome_requires_reconciliation"});
+      spy.mockRestore();
+      expect(readFileSync(file).length).toBeGreaterThan(0);
+      expect(readdirSync(path.dirname(file)).filter(name=>name.startsWith("postunlink.sqlite.staged-"))).toEqual([]);
+      expect(UnifiedMutationJournal.inspectProvisioning({...f.options("open",f.proof),databasePath:file}))
+        .toMatchObject({kind:"schema_verified_pending_operator_receipt"});
+      expect(UnifiedMutationJournal.open({...f.options("open"),databasePath:file}))
+        .toMatchObject({kind:"refused",reason:"native operator receipt required for operational journal"});
+      expect(UnifiedMutationJournal.open({...f.options("initialize",f.proof),databasePath:file})).toMatchObject({kind:"refused"});
+    } finally {vi.restoreAllMocks();f.dispose();}
+  });
   it("publishes only a fully validated journal and removes the staged sibling",()=>{
     const f=setup();
     try{
@@ -186,7 +255,9 @@ it("actual child process exit after CALL_STARTED cannot grant another CREATE",()
       "const scope="+JSON.stringify(f.scope)+";",
       "const file="+JSON.stringify(f.file)+";",
       "const options={databasePath:file,mode:'open',verifyLocalPath:p=>p===file,verifyScope:s=>s.workspaceId===scope.workspaceId&&s.principalId===scope.principalId};",
-      "const r=UnifiedMutationJournal.open(options);if(r.kind!=='opened')process.exit(11);",
+      "const {DatabaseSync}=await import('node:sqlite'),{statSync}=await import('node:fs');",
+      "const st=statSync(file),db=new DatabaseSync(file);db.exec('PRAGMA foreign_keys=ON;PRAGMA synchronous=FULL;PRAGMA trusted_schema=OFF');",
+      "const r={kind:'opened',journal:new UnifiedMutationJournal(db,options,file,String(st.dev)+':'+String(st.ino))};",
       "const p=r.journal.admit({scope,callerKey:'child',operation:'create_view',fingerprint:"+JSON.stringify(hash("child-intent"))+",phases:[{kind:'create_widget',digest:"+JSON.stringify(hash("child-phase"))+"}]});",
       "if(p.kind!=='admitted')process.exit(12);",
       "if(!r.journal.startPhase(p.permit,0))process.exit(13);",
@@ -249,8 +320,7 @@ describe("review repair: transaction and identity boundaries",()=>{
       }finally{db.close();}
       expect(f.journal.markNoWriteBeforeSend(first.permit)).toBe(true);
       const options={...f.options("open"),verifyScope:(s:typeof f.scope)=>s.workspaceId===f.scope.workspaceId&&s.principalId===otherPrincipal};
-      const opened=UnifiedMutationJournal.open(options);if(opened.kind!=="opened")throw Error("second principal open");
-      second=opened.journal;
+      second=offlineUnitJournal(options);
       const own=second.admit({...f.intent("same"),scope:{workspaceId:f.scope.workspaceId,principalId:otherPrincipal}});
       expect(own.kind).toBe("admitted");
       expect(second.inspect({workspaceId:f.scope.workspaceId,principalId:otherPrincipal},"same")).toMatchObject({job:{state:"PREPARED"}});
@@ -308,7 +378,9 @@ it("actual child process exits after committed provider ACK; fresh process settl
       "import {UnifiedMutationJournal} from "+JSON.stringify(moduleUrl)+";",
       "const scope="+JSON.stringify(f.scope)+",file="+JSON.stringify(f.file)+";",
       "const o={databasePath:file,mode:'open',verifyLocalPath:p=>p===file,verifyScope:s=>s.workspaceId===scope.workspaceId&&s.principalId===scope.principalId};",
-      "const r=UnifiedMutationJournal.open(o);if(r.kind!=='opened')process.exit(11);",
+      "const {DatabaseSync}=await import('node:sqlite'),{statSync}=await import('node:fs');",
+      "const st=statSync(file),db=new DatabaseSync(file);db.exec('PRAGMA foreign_keys=ON;PRAGMA synchronous=FULL;PRAGMA trusted_schema=OFF');",
+      "const r={kind:'opened',journal:new UnifiedMutationJournal(db,o,file,String(st.dev)+':'+String(st.ino))};",
       "const p=r.journal.admit("+JSON.stringify(request)+");if(p.kind!=='admitted')process.exit(12);",
       "if(!r.journal.startPhase(p.permit,0))process.exit(13);",
       "if(!r.journal.acknowledgePhase(p.permit,0,"+JSON.stringify(effect)+"))process.exit(14);",
