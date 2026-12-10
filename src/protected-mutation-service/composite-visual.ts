@@ -64,6 +64,7 @@ export function createCompositeVisualHandler(deps:{policy:CompositeVisualPolicy;
   if(!page||!workspace||!principal||!/^S-1-5-80-(?:[0-9]{1,10}-){4}[0-9]{1,10}$/.test(gateway)||p.allowTrustedHtml!==true||!(deps.store instanceof CompositeMutationReceipts)||!approved.size||approved.size>256||[...approved].some(x=>!(/^[a-f0-9]{64}$/).test(x))||[...existing].some(([k,v])=>!token(k)||!canonicalId(v))||new Set([...existing.values()].map(canonicalId)).size!==existing.size||!Number.isSafeInteger(timeoutMs)||timeoutMs<1||timeoutMs>60000||!deps.credential.trim())throw Error("invalid composite policy");
   const store=deps.store, unifiedAdmission=deps.unifiedAdmission;
   if(unifiedAdmission!==undefined&&(!(unifiedAdmission instanceof UnifiedMutationAdmission)||!unifiedAdmission.matchesCompositeStore(store)))throw Error("unified composite binding mismatch");
+  if(unifiedAdmission)store.bindUnifiedAdmission(unifiedAdmission);
   const client=new Client({auth:deps.credential,retry:false,timeoutMs,logger:()=>{},fetch:async(url,init)=>{
     const target=new URL(url),method=init?.method?.toUpperCase(),route=target.pathname;
     const id="[a-f0-9-]{32,36}";
@@ -131,7 +132,7 @@ export function createCompositeVisualHandler(deps:{policy:CompositeVisualPolicy;
     }catch{return refuse();}
     const unifiedLease=unifiedAdmission?.admit(scope,key,operation,fp);
     if(unifiedAdmission&&!unifiedLease)return refuse();
-    const result=await executeComposite({store,scope,key,operation,fingerprint:fp,phases,timeoutMs,...(unifiedAdmission&&unifiedLease?{active:()=>unifiedAdmission.active(unifiedLease)}:{})});
+    const result=await executeComposite({store,scope,key,operation,fingerprint:fp,phases,timeoutMs,...(unifiedAdmission&&unifiedLease?{active:()=>unifiedAdmission.active(unifiedLease),parent:unifiedLease}:{})});
     if(result.kind!=="verified")return {...envelope,state:"hold",...(result.receiptId?{receipt_id:result.receiptId}:{})};
     if(unifiedAdmission&&(!unifiedLease||!unifiedAdmission.settleComposite(unifiedLease,result.receiptId)))return {...envelope,state:"hold",receipt_id:result.receiptId};
     const completed=outputs.map(o=>({component_id:o.id,action:o.action,file_upload_id:result.effects[o.index].id,block_id:result.effects[o.index+2].id,metadata:o.metadata,byte_size:o.byte_size}));

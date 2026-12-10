@@ -157,3 +157,50 @@ describe("strict production transport authority",()=>{
     }finally{f.dispose();}
   });
 });
+describe("parent-fenced composite child execution",()=>{
+  it("denies stale composite child phase after parent owner rotation, including reopened stores",()=>{
+    const f=setup();try{
+      f.stores.composites.bindUnifiedAdmission(f.gate);
+      const parent=f.gate.admit(scope,"composite-parent","render_visual_component",visualFp)!;
+      expect(parent).toMatchObject({epoch:1});
+      const plan=[{kind:"upload_create",descriptor:compositeDigest("first")},{kind:"upload_send",descriptor:compositeDigest("second")}];
+      const child=f.stores.composites.admit(scope,"composite-parent","render_visual_component",visualFp,plan,parent)!;
+      expect(child).toMatchObject({parent:{owner:parent.owner,epoch:1,token:parent.token}});
+      expect(f.stores.composites.start(child,0)).toBe(true);
+      const childStores=f.openChildren("open");
+      const recovered=f.openGate("open",childStores,{verifyOldExecutorExcluded:(owner,epoch)=>owner===parent.owner&&epoch===1});
+      childStores.composites.bindUnifiedAdmission(recovered);
+      const rotated=recovered.quarantineAbandoned(scope,parent.keyDigest,parent.token)!;
+      expect(rotated).toMatchObject({epoch:2});
+      expect(f.gate.active(parent)).toBe(false);
+      expect(f.stores.composites.start(child,1)).toBe(false);
+      expect(f.stores.composites.acknowledge(child,0,{phase:"upload_create",id:uid()})).toBe(false);
+      expect(f.stores.composites.ambiguous(child,0)).toBe(false);
+      expect(f.stores.composites.verify(child,0)).toBe(false);
+      expect(childStores.composites.start(child,1)).toBe(false);
+      expect(childStores.composites.acknowledge(child,0,{phase:"upload_create",id:uid()})).toBe(false);
+      expect(childStores.composites.ambiguous(child,0)).toBe(false);
+      expect(childStores.composites.verify(child,0)).toBe(false);
+      expect(childStores.composites.admit(scope,"forged","render_visual_component",visualFp,plan,parent)).toBeUndefined();
+      const db=new DatabaseSync(f.options("composite.sqlite").databasePath,{readOnly:true});
+      try{expect(db.prepare("SELECT phase_index,state,effects,plan FROM composite_jobs").get()).toMatchObject({phase_index:0,state:"CALL_STARTED",effects:"[]"});
+        const persisted=db.prepare("SELECT plan FROM composite_jobs").get()!.plan as string;
+        expect(JSON.parse(persisted).parent).toMatchObject({owner:parent.owner,epoch:1,token:parent.token,operation:parent.operation,fingerprint:visualFp});
+      }finally{db.close();}
+      expect(recovered.settleQuarantined(rotated,{kind:"composite",receiptId:child.receiptId})).toBe(false);
+    }finally{f.dispose();}
+  });
+  it("rejects a direct composite store admission that omits parent authority once unified gate is bound",()=>{
+    const f=setup();try{
+      f.stores.composites.bindUnifiedAdmission(f.gate);
+      const plan=[{kind:"upload_create",descriptor:compositeDigest("only")}];
+      expect(f.stores.composites.admit(scope,"unbound","render_visual_component",visualFp,plan)).toBeUndefined();
+      const parent=f.gate.admit(scope,"parent","render_visual_component",visualFp)!;
+      const child=f.stores.composites.admit(scope,"parent","render_visual_component",visualFp,plan,parent)!;
+      expect(child).toBeDefined();
+      expect(f.stores.composites.start({...child,parent:undefined},0)).toBe(false);
+      expect(f.stores.composites.start({...child,parent:{...parent,epoch:99}},0)).toBe(false);
+      expect(f.stores.composites.start(child,0)).toBe(true);
+    }finally{f.dispose();}
+  });
+});

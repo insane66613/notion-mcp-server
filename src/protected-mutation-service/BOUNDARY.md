@@ -287,3 +287,24 @@ and child composite execution-generation linkage remain unproven. Do not treat
 this as authority to start a new provider mutation or assume an old worker has
 stopped. Existing protected JSON unknowns and legacy compatibility failures
 remain hard release gates.
+## Composite child generation binding checkpoint
+
+The service-owned composite journal now binds new worker-submitted phase plans
+to the exact unified owner, epoch, token, caller key digest, scope, operation
+and fingerprint. This parent witness is persisted under the plan digest and
+validated before each child PREPARED/CALL_STARTED/ACK/VERIFIED/AMBIGUOUS
+transition. A store already bound to the unified gate refuses child admission
+without that parent. Across reopened stores, the stale old parent cannot
+advance a child lease after a simulated unified recovery rotation. The parent
+key digest is independently verified against the submitted caller key.
+Unbound legacy composite fixtures continue to exercise the old no-production
+authority contract without weakening their assertions.
+
+This is NOT a cross-database atomic transaction. A stale process may race a
+unified epoch rotation between separate store locks unless actual native
+process-tree/credential exclusion and a single authorized production bootstrap
+are independently demonstrated. The recovery callback presently accepts an
+external boolean witness; no native SCM process exclusion implementation or
+PID-reuse-resistant proof was deployed. Production remains HOLD pending these
+controls, historical native evidence, full compatibility, independent review,
+and runtime acceptance.

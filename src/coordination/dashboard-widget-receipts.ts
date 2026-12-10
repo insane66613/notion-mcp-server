@@ -565,12 +565,22 @@ const compositeDDL = `CREATE TABLE composite_jobs (
 export type CompositeOperation = "apply_dashboard_manifest" | "reconcile_dashboard" | "render_visual_component";
 export type CompositeEffect = Readonly<{ phase: string; id: string }>;
 export type CompositePlanStep = Readonly<{ kind: string; descriptor: string }>;
-export type CompositeLease = Readonly<{ receiptId: string; scope: ReceiptScope; keyDigest: string; planDigest: string; count: number }>;
+export type CompositeLease = Readonly<{ receiptId: string; scope: ReceiptScope; keyDigest: string; planDigest: string; count: number; parent?: UnifiedLease }>;
+function compositeParentWitness(parent:UnifiedLease) {
+  return {owner:parent.owner,epoch:parent.epoch,token:parent.token,keyDigest:parent.keyDigest,
+    operation:parent.operation,fingerprint:parent.fingerprint,
+    workspaceId:parent.scope.workspaceId,principalId:parent.scope.principalId};
+}
 export class CompositeMutationReceipts {
   private usable = true;
   private readonly db: DatabaseSync;
   private readonly options: LedgerOptions;
   private readonly fileId: string;
+  private unified?: UnifiedMutationAdmission;
+  bindUnifiedAdmission(gate:UnifiedMutationAdmission):void {
+    if(!(gate instanceof UnifiedMutationAdmission)||!gate.matchesCompositeStore(this)||(this.unified!==undefined&&this.unified!==gate))throw Error("composite authority mismatch");
+    this.unified=gate;
+  }
   private constructor(db: DatabaseSync, options: LedgerOptions, fileId: string) { this.db=db; this.options=options; this.fileId=fileId; }
   static open(options: LedgerOptions): { kind: "opened"; store: CompositeMutationReceipts } | Refusal {
     const SQLite = loadSQLite(); if (!SQLite) return refused("unsupported_runtime");
@@ -618,15 +628,25 @@ export class CompositeMutationReceipts {
     try{const scope=this.scope(input);if(!this.admissionStamp())return false;
       const row=this.db.prepare("SELECT phase_count,phase_index,plan_digest,plan,effects FROM composite_jobs WHERE workspace=? AND principal=? AND receipt_id=? AND operation=? AND fingerprint=? AND state='VERIFIED'").get(scope.workspaceId,scope.principalId,receiptId,operation,fingerprint);
       if(!row||row.phase_count!==row.phase_index||typeof row.plan!=="string"||typeof row.effects!=="string"||digest("notionawkoy:composite-plan:v1\0"+row.plan)!==row.plan_digest)return false;
-      const plan=JSON.parse(row.plan),effects=JSON.parse(row.effects);
+      const parsed:unknown=JSON.parse(row.plan),effects=JSON.parse(row.effects);
+      const linked=parsed!==null&&typeof parsed==="object"&&!Array.isArray(parsed)?parsed as {parent?:unknown;phases?:unknown}:undefined;
+      const plan=linked?.phases??parsed;
+      if(linked){
+        const p=linked.parent as Record<string,unknown>|undefined;
+        if(!p||typeof p.owner!=="string"||typeof p.token!=="string"||typeof p.epoch!=="number"||p.epoch<1||!Number.isSafeInteger(p.epoch)||
+          p.workspaceId!==scope.workspaceId||p.principalId!==scope.principalId||p.operation!==operation||p.fingerprint!==fingerprint||typeof p.keyDigest!=="string")return false;
+      }
       return Array.isArray(plan)&&Array.isArray(effects)&&plan.length===row.phase_count&&effects.length===plan.length&&effects.every((e,i)=>e.phase===plan[i].kind&&!/^0{32}$/.test(uuid(e.id)));
     }catch{return false;}
   }
-  admit(input:ReceiptScope,key:unknown,operation:CompositeOperation,fingerprint:string,plan:readonly CompositePlanStep[]): CompositeLease | undefined {
+  admit(input:ReceiptScope,key:unknown,operation:CompositeOperation,fingerprint:string,plan:readonly CompositePlanStep[],parent?:UnifiedLease): CompositeLease | undefined {
     try {
       const scope=this.scope(input),count=plan.length;
       if(!Array.isArray(plan)||plan.some(p=>!p||!(/^[a-z_]{1,64}$/).test(p.kind)||!(/^[a-f0-9]{64}$/).test(p.descriptor)))return;
-      const planText=JSON.stringify(plan.map(p=>({kind:p.kind,descriptor:p.descriptor})));
+      if(this.unified&&!parent)return;
+      if(parent&&(!this.unified||parent.operation!==operation||parent.fingerprint!==fingerprint||parent.keyDigest!==digest("notionawkoy:unified-key:v1\0"+key)||parent.scope.workspaceId!==scope.workspaceId||parent.scope.principalId!==scope.principalId||!this.unified.active(parent)))return;
+      const phases=plan.map(p=>({kind:p.kind,descriptor:p.descriptor}));
+      const planText=JSON.stringify(parent?{parent:compositeParentWitness(parent),phases}:phases);
       const planDigest=digest("notionawkoy:composite-plan:v1\0"+planText);
       if(!validCallerMutationKey(key)||!["apply_dashboard_manifest","reconcile_dashboard","render_visual_component"].includes(operation)||!(/^[a-f0-9]{64}$/).test(fingerprint)||!(/^[a-f0-9]{64}$/).test(planDigest)||!Number.isSafeInteger(count)||count<1||count>64)return;
       const keyDigest=digest("notionawkoy:composite-key:v1\0"+key), receiptId=randomUUID();
@@ -636,20 +656,27 @@ export class CompositeMutationReceipts {
         if(this.db.prepare("SELECT 1 FROM composite_jobs WHERE workspace=? AND (key_digest=? OR (operation=? AND fingerprint=?) OR state!='VERIFIED') LIMIT 1").get(scope.workspaceId,keyDigest,operation,fingerprint))return;
         const inserted=this.db.prepare("INSERT INTO composite_jobs VALUES(?,?,?,?,?,?,?,?,?,0,'PREPARED','[]')").run(scope.workspaceId,keyDigest,scope.principalId,receiptId,operation,fingerprint,planDigest,planText,count);
         if(Number(inserted.changes)!==1)throw Error("admission write unconfirmed");
-        return Object.freeze({receiptId,scope,keyDigest,planDigest,count});
+        return Object.freeze({receiptId,scope,keyDigest,planDigest,count,...(parent?{parent}:{})});
       });
     }catch{return;}
   }
   private change(lease:CompositeLease,index:number,from:string,to:string,effect?:CompositeEffect,advance=false): boolean {
     try{
       const scope=this.scope(lease.scope);
+      if(this.unified&&!lease.parent)return false;
+      if(lease.parent&&(!this.unified||!this.unified.active(lease.parent)))return false;
       if(!Number.isSafeInteger(index)||index<0||index>=lease.count)return false;
       return this.transaction(()=>{
         const args=[scope.workspaceId,lease.keyDigest,scope.principalId,lease.receiptId,lease.planDigest,lease.count,index,from] as const;
         const where="workspace=? AND key_digest=? AND principal=? AND receipt_id=? AND plan_digest=? AND phase_count=? AND phase_index=? AND state=?";
         const row=this.db.prepare("SELECT effects,plan FROM composite_jobs WHERE "+where).get(...args);
         if(!row || typeof row.effects!=="string"||typeof row.plan!=="string")return false;
-        const plan=JSON.parse(row.plan) as CompositePlanStep[];
+        const persisted:unknown=JSON.parse(row.plan);
+        const linked=persisted!==null&&typeof persisted==="object"&&!Array.isArray(persisted)?persisted as {parent?:unknown;phases?:unknown}:undefined;
+        if(lease.parent){
+          if(!this.unified||!this.unified.active(lease.parent)||!linked||JSON.stringify(linked.parent)!==JSON.stringify(compositeParentWitness(lease.parent)))return false;
+        }else if(!Array.isArray(persisted))return false;
+        const plan=linked?.phases??persisted;
         if(!Array.isArray(plan)||plan.length!==lease.count||digest("notionawkoy:composite-plan:v1\0"+row.plan)!==lease.planDigest||plan.some(p=>!p||!(/^[a-z_]{1,64}$/).test(p.kind)||!(/^[a-f0-9]{64}$/).test(p.descriptor)))throw Error("invalid phase plan");
         const effects=JSON.parse(row.effects) as CompositeEffect[];
         if(!Array.isArray(effects)||effects.length!==(from==="PROVIDER_ACK"?index+1:index))throw Error("invalid phase history");
@@ -763,7 +790,8 @@ export class UnifiedMutationAdmission {
       const keyDigest=digest("notionawkoy:unified-key:v1\0"+key);
       return this.transaction(()=>!!this.db.prepare("SELECT 1 FROM unified_jobs WHERE workspace=? AND key_digest=? AND principal=? AND operation=? AND fingerprint=? LIMIT 1").get(scope.workspaceId,keyDigest,scope.principalId,operation,fingerprint))===true;
     }catch{return false;}
-  }  private args(lease:UnifiedLease){const s=this.scope(lease.scope);return [s.workspaceId,lease.keyDigest,s.principalId,lease.token,lease.owner,lease.epoch,lease.operation,lease.fingerprint] as const;}
+  }
+  private args(lease:UnifiedLease){const s=this.scope(lease.scope);return [s.workspaceId,lease.keyDigest,s.principalId,lease.token,lease.owner,lease.epoch,lease.operation,lease.fingerprint] as const;}
   private static readonly predicate="workspace=? AND key_digest=? AND principal=? AND token=? AND owner=? AND epoch=? AND operation=? AND fingerprint=? AND state='ACTIVE'";
   active(lease:UnifiedLease):boolean{try{return this.transaction(()=>lease.owner===this.owner&&this.historyClear()&&!!this.db.prepare("SELECT 1 FROM unified_jobs WHERE "+UnifiedMutationAdmission.predicate).get(...this.args(lease)))===true;}catch{return false;}}
   private settle(lease:UnifiedLease,effect:string,verify:()=>boolean):boolean{
@@ -808,7 +836,7 @@ export class UnifiedMutationAdmission {
         if(receipt.kind==="widget"&&(lease.operation==="create_view"||lease.operation==="ensure_dashboard_widget")){
           id=uuid(receipt.providerId);
           const result=this.stores.widgets.inspect(scope,receipt.key);
-          if(result.kind!=="observed"||result.receipt.state!=="VERIFIED"||result.receipt.providerId!==id||result.receipt.fingerprint.sha256!==lease.fingerprint||receipt.fingerprint.sha256!==lease.fingerprint)return false;
+          if(result.kind!=="observed"||result.receipt.state!=="VERIFIED"||result.receipt.providerId!==id||result.receipt.fingerprint.sha256!==lease.fingerprint||receipt.fingerprint.sha256!==lease.fingerprint||result.receipt.fingerprint.version!==receipt.fingerprint.version)return false;
         }else if(receipt.kind==="composite"&&lease.operation!=="create_view"&&lease.operation!=="ensure_dashboard_widget"){
           id=uuid(receipt.receiptId);
           if(!this.stores.composites.admissionVerified(scope,id,lease.operation,lease.fingerprint))return false;
@@ -817,5 +845,6 @@ export class UnifiedMutationAdmission {
         return Number(this.db.prepare("UPDATE unified_jobs SET state='VERIFIED',effect_id=? WHERE "+where).run(id,...this.args(lease)).changes)===1;
       })===true;
     }catch{return false;}
-  }  close():void{if(this.usable){this.usable=false;this.db.close();}}
+  }
+  close():void{if(this.usable){this.usable=false;this.db.close();}}
 }

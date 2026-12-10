@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { CompositeMutationReceipts, type CompositeEffect, type CompositeOperation, type ReceiptScope } from "../coordination/dashboard-widget-receipts.js";
+import { CompositeMutationReceipts, type CompositeEffect, type CompositeOperation, type ReceiptScope, type UnifiedLease } from "../coordination/dashboard-widget-receipts.js";
 import { stableStringify } from "../utils/stable-json.js";
 import { canonicalId } from "./protocol.js";
 
@@ -20,7 +20,7 @@ async function bounded<T>(callback: () => Promise<T>, ms: number): Promise<{ ok:
   try { return { ok: true, value: await Promise.race([Promise.resolve().then(callback), new Promise<never>((_, reject) => { timer = setTimeout(() => reject(Error("phase deadline")), ms); })]) }; }
   catch { return { ok: false }; } finally { if (timer !== undefined) clearTimeout(timer); }
 }
-export async function executeComposite(deps: { store: CompositeMutationReceipts; scope: ReceiptScope; key: string; operation: CompositeOperation; fingerprint: string; phases: readonly CompositePhase[]; timeoutMs: number; active?: () => boolean }): Promise<CompositeExecution> {
+export async function executeComposite(deps: { store: CompositeMutationReceipts; scope: ReceiptScope; key: string; operation: CompositeOperation; fingerprint: string; phases: readonly CompositePhase[]; timeoutMs: number; active?: () => boolean; parent?: UnifiedLease }): Promise<CompositeExecution> {
   const effects: CompositeEffect[] = [];
   const snapshot = () => Object.freeze(effects.map(e => Object.freeze({ ...e })));
   const hold = (stage: Extract<CompositeExecution,{kind:"hold"}>["stage"], receiptId?: string): CompositeExecution => ({ kind: "hold", stage, ...(receiptId ? { receiptId } : {}), effects: snapshot() });
@@ -29,7 +29,7 @@ export async function executeComposite(deps: { store: CompositeMutationReceipts;
   const phases = deps.phases.map(p => Object.freeze({ kind:p.kind, descriptor:p.descriptor, beforeSend:p.beforeSend, send:p.send, verify:p.verify }));
   if(phases.some(p=>!(/^[a-z_]{1,64}$/).test(p.kind)||!(/^[a-f0-9]{64}$/).test(p.descriptor)||typeof p.send!=="function"||typeof p.verify!=="function"||(p.beforeSend!==undefined&&typeof p.beforeSend!=="function")))return hold("admission");
   const plan=phases.map(p=>({kind:p.kind,descriptor:p.descriptor}));
-  const lease=store.admit(deps.scope,key,operation,fingerprint,plan);
+  const lease=store.admit(deps.scope,key,operation,fingerprint,plan,deps.parent);
   if(!lease)return hold("admission");
   for(const [index,phase] of phases.entries()) {
     const prior=snapshot();
