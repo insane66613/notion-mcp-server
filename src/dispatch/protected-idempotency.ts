@@ -1259,6 +1259,7 @@ export async function completeIdempotentRequest(context, result) {
             items.every(([rawIndex, progress]) => {
                 const index = Number(rawIndex);
                 return Number.isSafeInteger(index) && index >= 0 &&
+                    String(index) === rawIndex &&
                     (itemCount === null || index < itemCount) &&
                     progress?.status === "settled" &&
                     (progress.safe_for_resume === true ||
@@ -1273,6 +1274,35 @@ export async function completeIdempotentRequest(context, result) {
                     progress.outcome && typeof progress.outcome.ok === "boolean" &&
                     progress.outcome.index === index;
             });
+        // Do not trust an aggregate status independent of the durable item
+        // observations. A final success requires a full contiguous item set,
+        // and every recorded item must have succeeded.
+        const finalSuccess = result?.ok === true;
+        const settled = entry.item_progress ?? {};
+        const contiguous = itemCount === null || (items.length === itemCount &&
+            Array.from({ length: itemCount }, (_, index) =>
+                Object.prototype.hasOwnProperty.call(settled, String(index))).every(Boolean));
+        const successEvidence = !finalSuccess || (contiguous &&
+            items.every(([, progress]) => progress?.outcome?.ok === true));
+        // A negative partial batch may be cached only if every missing item
+        // has an explicit, indexed, non-mutating failure in the final batch.
+        // This exception never authorizes success or replay of unknown sends.
+        const negativePartial = !finalSuccess && itemCount !== null &&
+            Array.isArray(result?.results) && result.results.length === itemCount &&
+            result?.summary?.total === itemCount &&
+            result.results.every((item, index) =>
+                item?.index === index && typeof item.ok === "boolean" &&
+                (Object.prototype.hasOwnProperty.call(settled, String(index))
+                    ? settled[index]?.outcome?.ok === item.ok
+                    : item.ok === false && typeof item.error?.code === "string" &&
+                      !item.error?.partly_applied &&
+                      (item.error.code === "validation_error" ||
+                       item.error.code.startsWith("not_started_"))));
+        const completeItems = contiguous || negativePartial;
+        const reportedMatches = !Array.isArray(result?.results) ||
+            result.results.every((item) => !item || !Number.isSafeInteger(item.index) ||
+                !Object.prototype.hasOwnProperty.call(settled, String(item.index)) ||
+                settled[item.index]?.outcome?.ok === item.ok);
         const phases = Object.entries(entry.phase_progress ?? {});
         const validPhases = phases.every(([rawSequence, phase]) => {
             const sequence = Number(rawSequence);
@@ -1281,7 +1311,8 @@ export async function completeIdempotentRequest(context, result) {
                 phase.status === "response_verified" &&
                 typeof phase.settled_at === "string";
         });
-        if (!validItems || !validPhases ||
+        if (!validItems || !validPhases || !completeItems ||
+            !successEvidence || !reportedMatches ||
             entry.downstream_write_count !== items.length) {
             throw Object.assign(new Error(
                 "Durable item or provider-phase evidence is not settled; completion requires reconciliation."),

@@ -87,6 +87,36 @@ describe("protected Dashboard create idempotency", () => {
     expect(stub.blocks.children.append).not.toHaveBeenCalled();
   });
 
+  it("rejects inherited and accessor keys before any protected provider access", async () => {
+    const { view_id: _dashboardId, ...ordinary } = request;
+    const linked = { ...ordinary, create_database: {
+      parent: { type: "page_id", page_id: "3ab5030f-c6e5-801e-b170-cd93167dd607" },
+    } };
+    for (const value of [request, ordinary, linked, { ...ordinary, dry_run: true }]) {
+      const inherited = Object.assign(
+        Object.create({ idempotency_key: "inherited-key-not-durable" }), value,
+      );
+      expect(await dispatch("create_view", inherited)).toMatchObject({
+        ok: false, error: { code: "dashboard_idempotency_key_required" },
+      });
+    }
+    const getter = { ...request };
+    Object.defineProperty(getter, "idempotency_key", {
+      enumerable: true, get() { throw new Error("unsafe-key-getter"); },
+    });
+    expect(await dispatch("create_view", getter)).toMatchObject({
+      ok: false, error: { code: "dashboard_idempotency_key_required" },
+    });
+    const own = await dispatch("create_view", { ...request, idempotency_key: "own-durable-key" });
+    expect(own).toMatchObject({
+      ok: false, error: { code: "dashboard_widget_coordination_hold" },
+      idempotency_receipt: { decision: "accepted", durable: true },
+    });
+    expect(stub.dataSources.retrieve).not.toHaveBeenCalled();
+    expect(stub.views.create).not.toHaveBeenCalled();
+    expect(stub.blocks.children.append).not.toHaveBeenCalled();
+  });
+
   it.each([true, false])("refuses single-write resume_pending:%s without an implicit retry", async (resume_pending) => {
     const result = await dispatch("create_view", {
       ...request, idempotency_key: "single-resume-prohibited", resume_pending,
@@ -127,6 +157,45 @@ describe("protected Dashboard create idempotency", () => {
       code: "idempotency_completion_unsettled",
     });
     expect(stub.views.create).not.toHaveBeenCalled();
+  });
+
+  it("cannot terminally complete a batch missing declared durable items", async () => {
+    const { recordItemOutcome, completeIdempotentRequest } =
+      await import("../src/dispatch/protected-idempotency.js");
+    const items = [request, { ...request, name: "B" }, { ...request, name: "C" }];
+    const payload = { items, idempotency_key: "incomplete-batch-never-success" };
+    const admission = await beginIdempotentRequest("create_view", payload, payload.idempotency_key);
+    if (admission.action !== "execute") throw Error("expected initial admission");
+    await markDownstreamAttempt(admission.context, 0, items[0]);
+    const first = { index: 0, ok: true as const, data: { id: "recorded" } };
+    await recordItemOutcome(admission.context, 0, first);
+    await expect(completeIdempotentRequest(admission.context, {
+      ok: true, summary: { total: 3, succeeded: 3, failed: 0 },
+      results: [first],
+    })).rejects.toMatchObject({ code: "idempotency_completion_unsettled" });
+  });
+
+  it("cannot report final success over a durable negative item outcome", async () => {
+    const { recordItemOutcome, completeIdempotentRequest } =
+      await import("../src/dispatch/protected-idempotency.js");
+    const payload = { items: [request], idempotency_key: "negative-item-never-success" };
+    const admission = await beginIdempotentRequest("create_view", payload, payload.idempotency_key);
+    if (admission.action !== "execute") throw Error("expected initial admission");
+    await markDownstreamAttempt(admission.context, 0, request);
+    const negative = { index: 0, ok: false as const, error: {
+      code: "provider_rejected", message: "definitive no-write", fix: "correct request",
+      send_state: "not_sent" as const,
+    } };
+    await recordItemOutcome(admission.context, 0, negative);
+    await expect(completeIdempotentRequest(admission.context, {
+      ok: true, summary: { total: 1, succeeded: 1, failed: 0 },
+      results: [negative],
+    })).rejects.toMatchObject({ code: "idempotency_completion_unsettled" });
+    const receipt = await completeIdempotentRequest(admission.context, {
+      ok: false, summary: { total: 1, succeeded: 0, failed: 1 }, results: [negative],
+    });
+    expect(receipt).toMatchObject({ decision: "accepted", durable: true,
+      operation_result_ok: false });
   });
 
   it("denies a keyed Dashboard CREATE without operator approval and durably deduplicates the HOLD", async () => {
@@ -296,6 +365,16 @@ describe("R43 existing-ledger cross-key target fence", () => {
     attach_to_page_id: PAGE,
   };
   const packet = (visual: unknown, key: string) => ({ items: [visual], idempotency_key: key });
+  async function completeRecordedVisual(context: any) {
+    const { recordItemOutcome, completeIdempotentRequest } =
+      await import("../src/dispatch/protected-idempotency.js");
+    const item = { index: 0, ok: true as const, data: { action: "created" } };
+    await markDownstreamAttempt(context, 0, original);
+    await recordItemOutcome(context, 0, item);
+    await completeIdempotentRequest(context, {
+      ok: true, summary: { total: 1, succeeded: 1, failed: 0 }, results: [item],
+    });
+  }
 
   it("atomically refuses another key for the same normalized visual identity before any SDK call", async () => {
     const first = await beginIdempotentRequest("render_visual_component", packet(original, "R43-alpha"), "R43-alpha");
@@ -325,8 +404,7 @@ describe("R43 existing-ledger cross-key target fence", () => {
     const first = await beginIdempotentRequest("render_visual_component", packet(original, "R43-done"), "R43-done");
     expect(first.action).toBe("execute");
     if (first.action !== "execute") throw Error("Expected target owner");
-    const { completeIdempotentRequest } = await import("../src/dispatch/protected-idempotency.js");
-    await completeIdempotentRequest(first.context, { ok: true, data: { action: "created" } });
+    await completeRecordedVisual(first.context);
     const replay = await beginIdempotentRequest("render_visual_component", packet(original, "R43-other"), "R43-other");
     expect(replay).toMatchObject({
       action: "rejected", error: { code: "target_reconciliation_required" },
@@ -406,11 +484,10 @@ describe("R43 existing-ledger cross-key target fence", () => {
 
   it("does not TTL-prune the only evidence for a protected target claim", async () => {
     const { readFile, writeFile } = await import("node:fs/promises");
-    const { completeIdempotentRequest } = await import("../src/dispatch/protected-idempotency.js");
     const first = await beginIdempotentRequest("render_visual_component", packet(original, "R43-ttl-owner"), "R43-ttl-owner");
     expect(first.action).toBe("execute");
     if (first.action !== "execute") throw Error("missing target owner");
-    await completeIdempotentRequest(first.context, { ok: true, data: { action: "created" } });
+    await completeRecordedVisual(first.context);
     const path = process.env.NOTION_MCP_IDEMPOTENCY_STATE_PATH!;
     const ledger = JSON.parse(await readFile(path, "utf8"));
     const owner = Object.values(ledger.target_claims)[0] as string;

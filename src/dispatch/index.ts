@@ -125,6 +125,15 @@ function unknownOperationError(name: string): OperationError {
 // This does not coordinate independent Notion credentials or external writers.
 // One authoritative incumbent protected ledger handles keyed composite
 // mutations. A new widget/HTML-specific ledger is not introduced.
+// Security checks and single-write routing must agree on the same own
+// data property. An inherited key or getter cannot authorize a provider call.
+function ownIdempotencyKey(payload: unknown): string | undefined {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
+  const descriptor = Object.getOwnPropertyDescriptor(payload, "idempotency_key");
+  return descriptor && "value" in descriptor && typeof descriptor.value === "string" &&
+    descriptor.value.trim().length > 0 ? descriptor.value : undefined;
+}
+
 const KEYED_VISUAL_MUTATIONS = new Set([
   "render_visual_component", "apply_dashboard_manifest", "reconcile_dashboard",
 ]);
@@ -182,8 +191,7 @@ async function dispatchWithinRequest(
   }
 
   if (protectedRuntimeEnabled() && requiresProtectedDashboardKey(operationName, payload) &&
-      !(typeof (payload as { idempotency_key?: unknown }).idempotency_key === "string" &&
-        (payload as { idempotency_key: string }).idempotency_key.trim().length > 0)) {
+      ownIdempotencyKey(payload) === undefined) {
     return { ok: false, error: {
       code: "dashboard_idempotency_key_required",
       message: "Protected Dashboard and visual publication require a stable idempotency_key before provider mutation.",
@@ -280,16 +288,16 @@ async function runSingle(
     } };
   }
   if (protectedRuntimeEnabled() && def.access === "write" &&
-      payload && typeof payload === "object" && !Array.isArray(payload) &&
-      Object.prototype.hasOwnProperty.call(payload, "idempotency_key")) {
+      ownIdempotencyKey(payload) !== undefined) {
     if (!def.batchable && !KEYED_VISUAL_MUTATIONS.has(def.name)) return { ok: false, error: {
       code: "single_idempotency_unsupported",
       message: `Operation "${def.name}" does not support idempotent single-write mode.`,
       fix: "Do not retry automatically; reconcile the Notion state before making another write.",
     } };
-    const { idempotency_key, ...item } = payload as Record<string, unknown>;
+    const idempotency_key = ownIdempotencyKey(payload)!;
+    const { idempotency_key: _key, ...item } = payload as Record<string, unknown>;
     const batch = await runBatch(def, {
-      items: [item], idempotency_key: idempotency_key as string, concurrency: 1,
+      items: [item], idempotency_key, concurrency: 1,
     });
     if (!("summary" in batch)) return batch;
     const first = batch.results[0];
