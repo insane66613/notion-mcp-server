@@ -7,7 +7,7 @@ import {
   TAB_BLOCK_REQUEST_SCHEMA,
   TEXT_BLOCK_REQUEST_SCHEMA,
 } from "../src/schema/blocks.js";
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { z } from "zod";
 import { emitJsonSchema, registerSharedRef } from "../src/schema/emit.js";
 
@@ -87,6 +87,24 @@ describe("BLOCK_INPUT_SCHEMA", () => {
   });
 });
 
+describe("uploaded embed canonical input and permission", () => {
+  const uploaded = { type: "embed", embed: { type: "file_upload", file_upload: { id: "43833259-72ae-404e-8441-b6577f3159b4" } } };
+  it("requires operator enablement even in a nested structured block", () => {
+    vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS", "");
+    try {
+      expect(BLOCK_INPUT_SCHEMA.safeParse(uploaded).success).toBe(false);
+      expect(BLOCK_INPUT_SCHEMA.safeParse({type:"paragraph",paragraph:{rich_text:[],children:[uploaded]}}).success).toBe(false);
+      expect(BLOCK_INPUT_SCHEMA.safeParse({type:"paragraph",paragraph:{rich_text:[],children:[{embed:uploaded.embed}]}}).success).toBe(false);
+      expect(BLOCK_INPUT_SCHEMA.safeParse({type:"paragraph",paragraph:{rich_text:[],children:[{paragraph:{rich_text:[],children:[{embed:uploaded.embed}]}}]}}).success).toBe(false);
+      expect(BLOCK_INPUT_SCHEMA.safeParse({type:"embed",embed:{url:"https://example.com"}}).success).toBe(true);
+      vi.stubEnv("NOTION_ALLOW_HTML_EMBEDS","true");
+      expect(BLOCK_INPUT_SCHEMA.safeParse(uploaded).success).toBe(true);
+      expect(EMBED_BLOCK_REQUEST_SCHEMA.safeParse({...uploaded,embed:{...uploaded.embed,url:"https://example.com"}}).success).toBe(false);
+      expect(BLOCK_INPUT_SCHEMA.safeParse({...uploaded,embed:{...uploaded.embed,url:"https://example.com"}}).success).toBe(false);
+    } finally { vi.unstubAllEnvs(); }
+  });
+});
+
 describe("tabs and modern layout block schemas", () => {
   it("validates native tab blocks with paragraph items and nested children", () => {
     const tab = {
@@ -114,8 +132,8 @@ describe("tabs and modern layout block schemas", () => {
       type: "column_list",
       column_list: {
         children: [
-          { type: "column", column: { width_ratio: 0.3, children: [] } },
-          { type: "column", column: { width_ratio: 0.7, children: [] } },
+          { type: "column", column: { width_ratio: 0.3, children: [{ type: "equation", equation: { expression: "x^2" } }] } },
+          { type: "column", column: { width_ratio: 0.7, children: [{ type: "divider", divider: {} }] } },
         ],
       },
     };
@@ -164,9 +182,122 @@ describe("tabs and modern layout block schemas", () => {
     expect(
       EMBED_BLOCK_REQUEST_SCHEMA.safeParse({
         type: "embed",
-        embed: { type: "file_upload", file_upload: { id: "fu-123" } },
+        embed: { type: "file_upload", file_upload: { id: "43833259-72ae-404e-8441-b6577f3159b4" } },
       }).success
     ).toBe(true);
+  });
+});
+
+describe("active block input validation", () => {
+  it("rejects malformed modern native types on the actual BLOCK_INPUT_SCHEMA", () => {
+    for (const block of [
+      { type: "tab", tab: { children: [] } },
+      { type: "column_list", column_list: { children: [
+        { type: "column", column: { children: [] } },
+        { type: "column", column: { children: [{ type: "divider", divider: {} }] } },
+      ] } },
+      { type: "embed", embed: { url: "javascript:alert(1)" } },
+      { type: "synced_block", synced_block: {
+        synced_from: { block_id: "b-1" },
+        children: [{ type: "divider", divider: {} }],
+      } },
+    ]) {
+      expect(BLOCK_INPUT_SCHEMA.safeParse(block).success).toBe(false);
+    }
+  });
+
+  it("preserves older and future Notion block types without a closed union", () => {
+    for (const block of [
+      { type: "table", table: { table_width: 2, children: [] } },
+      { type: "bookmark", bookmark: { url: "https://example.org" } },
+      { type: "video", video: { type: "external", external: { url: "https://example.org/a.mp4" } } },
+      { type: "future_native", future_native: { feature: true } },
+    ]) expect(BLOCK_INPUT_SCHEMA.safeParse(block).success).toBe(true);
+  });
+
+  it("enforces depth limits on recursive paragraph and callout roots", () => {
+    for (const type of ["paragraph", "callout"] as const) {
+      const chain = (count: number) => {
+        let block: any = { type, [type]: { rich_text: [] } };
+        for (let n = 0; n < count; n++)
+          block = { type, [type]: { rich_text: [], children: [block] } };
+        return block;
+      };
+      expect(BLOCK_INPUT_SCHEMA.safeParse(chain(12)).success).toBe(true);
+      expect(BLOCK_INPUT_SCHEMA.safeParse(chain(13)).success).toBe(false);
+    }
+  });
+
+  it("rejects programmatic cycles without confusing repeated siblings with cycles", () => {
+    for (const type of ["paragraph", "callout"] as const) {
+      const node: any = { type, [type]: { rich_text: [], children: [] } };
+      node[type].children.push(node);
+      expect(BLOCK_INPUT_SCHEMA.safeParse(node).success).toBe(false);
+      const nested: any = { type, [type]: { rich_text: [], children: [] } };
+      nested[type].children.push(node);
+      expect(BLOCK_INPUT_SCHEMA.safeParse(nested).success).toBe(false);
+      const shared = { type: "paragraph", paragraph: { rich_text: [] } };
+      expect(BLOCK_INPUT_SCHEMA.safeParse({
+        type, [type]: { rich_text: [], children: [shared, shared] }
+      }).success).toBe(true);
+    }
+  });
+
+  it.each(["paragraph", "callout", "bulleted_list_item"] as const)(
+    "rejects invalid native descendants below a %s root", (type) => {
+      const block = { type, [type]: { rich_text: [], children: [
+        { type: "toggle", toggle: { rich_text: [], children: [
+          { type: "embed", embed: { url: "javascript:alert(1)" } },
+        ] } },
+      ] } };
+      expect(BLOCK_INPUT_SCHEMA.safeParse(block).success).toBe(false);
+    }
+  );
+
+  it("rejects a malformed nested required container before writing a parent", () => {
+    const block = { type: "paragraph", paragraph: { rich_text: [], children: [
+      { type: "tab", tab: { children: [] } },
+    ] } };
+    expect(BLOCK_INPUT_SCHEMA.safeParse(block).success).toBe(false);
+  });
+
+  it("rejects null native container bodies without throwing", () => {
+    expect(BLOCK_INPUT_SCHEMA.safeParse({ type: "tab", tab: null }).success).toBe(false);
+  });
+
+  it("keeps legacy list-item overflow available for chunked writes", () => {
+    const legacy = { type: "bulleted_list_item",
+      bulleted_list_item: { rich_text: [], children: Array.from({ length: 150 }, () =>
+        ({ type: "paragraph", paragraph: { rich_text: [] } })) } };
+    expect(BLOCK_INPUT_SCHEMA.safeParse(legacy).success).toBe(true);
+  });
+
+  it("permits file_upload icons on callout blocks", () => {
+    const parsed = TEXT_BLOCK_REQUEST_SCHEMA.safeParse({
+      type: "callout",
+      callout: { rich_text: [],
+        icon: { type: "file_upload", file_upload: { id: "43833259-72ae-404e-8441-b6577f3159b4" } } },
+    });
+    expect(parsed.success).toBe(true);
+  });
+
+  it("rejects deep native containers the writer cannot initialize", () => {
+    const nested = {
+      type: "tab", tab: { children: [
+        { type: "paragraph", paragraph: { rich_text: [], children: [
+          { type: "column_list", column_list: { children: [
+            { type: "column", column: { children: [
+              { type: "equation", equation: { expression: "x^2" } },
+            ] } },
+            { type: "column", column: { children: [
+              { type: "divider", divider: {} },
+            ] } },
+          ] } },
+        ] } },
+      ] },
+    };
+    const result = BLOCK_INPUT_SCHEMA.safeParse(nested);
+    expect(result.success).toBe(false);
   });
 });
 
@@ -203,8 +334,31 @@ describe("nested block request safety", () => {
     expect(EMBED_BLOCK_REQUEST_SCHEMA.safeParse({
       type: "embed", embed: {
         url: "https://example.com",
-        type: "file_upload", file_upload: { id: "fu-123" },
+        type: "file_upload", file_upload: { id: "43833259-72ae-404e-8441-b6577f3159b4" },
       },
     }).success).toBe(false);
+  });
+});
+
+import { VIEW_CONFIGURATION_SCHEMA } from "../src/schema/view-config.js";
+
+describe("chart mutation schema parity", () => {
+  it("advertises closed typed chart objects and a distinct discriminator-free legacy alternative", () => {
+    const schema = emitJsonSchema(VIEW_CONFIGURATION_SCHEMA);
+    const typed = (schema.anyOf as any[])[0];
+    const chart = (typed.oneOf ?? typed.anyOf).find((s: any) => s.properties?.type?.const === "chart" || s.properties?.type?.enum?.includes("chart"));
+    expect(chart.additionalProperties).toBe(false);
+    expect(chart.required).toEqual(expect.arrayContaining(["type", "chart_type"]));
+    const walk = (v: any) => {
+      if (!v || typeof v !== "object") return;
+      if (v.type === "object") expect(v.additionalProperties).toBe(false);
+      for (const child of Object.values(v)) walk(child);
+    };
+    walk(chart);
+    const legacy = (schema.anyOf as any[])[1];
+    expect(legacy.additionalProperties).not.toBe(false);
+    expect(legacy.properties.type).toBeDefined();
+    expect(VIEW_CONFIGURATION_SCHEMA.safeParse({ type: "chart", chart_type: "bad" }).success).toBe(false);
+    expect(VIEW_CONFIGURATION_SCHEMA.safeParse({ chart_type: "donut", provider_extension: true }).success).toBe(true);
   });
 });

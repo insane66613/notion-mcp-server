@@ -6,7 +6,6 @@ import type {
 } from "@modelcontextprotocol/server";
 import { ResourceTemplate, isInputRequiredResult } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { fileURLToPath } from "node:url";
 import { readNotionResource } from "./resources.js";
 import { getOperation } from "../operations/index.js";
 import type { OperationAccess } from "../operations/types.js";
@@ -17,6 +16,8 @@ import {
   enabledOperations,
 } from "../operations/access.js";
 import { dispatch } from "../dispatch/index.js";
+import { getReceiptById } from "../dispatch/idempotency.js";
+import { protectedRuntimeEnabled } from "../dispatch/protected-runtime.js";
 import { emitJsonSchema } from "../schema/emit.js";
 import { registerAllPrompts } from "../prompts/index.js";
 import { confirmDestructiveCall } from "./confirm.js";
@@ -45,18 +46,35 @@ function mcpContentOf(value: unknown): CallToolResult["content"] | undefined {
     : undefined;
 }
 
+/** Mirror the projected text envelope for protected consumers, never provider objects. */
+function projectedStructuredContent(text: string): Record<string, unknown> | undefined {
+  if (!protectedRuntimeEnabled()) return undefined;
+  try {
+    const value: unknown = JSON.parse(text);
+    if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
+  } catch {
+    // Text-only values need not be JSON objects.
+  }
+  return undefined;
+}
+
 function jsonContent(value: unknown): CallToolResult {
   const content = mcpContentOf(value);
-  if (content) return { content };
+  if (content) {
+    // Keep non-text transport content out of the metadata mirror.
+    return { content, ...(protectedRuntimeEnabled() ? { structuredContent: { ok: true } } : {}) };
+  }
   // Compact JSON keeps the wire response small. Agents parse JSON either way,
   // and the ~30% bloat from indentation isn't worth paying for in every reply.
   const text = typeof value === "string" ? value : JSON.stringify(value);
-  return { content: [{ type: "text", text }] };
+  const structuredContent = projectedStructuredContent(text);
+  return { content: [{ type: "text", text }], ...(structuredContent ? { structuredContent } : {}) };
 }
 
 function errorContent(value: unknown): CallToolResult {
   const text = typeof value === "string" ? value : JSON.stringify(value);
-  return { isError: true, content: [{ type: "text", text }] };
+  const structuredContent = projectedStructuredContent(text);
+  return { isError: true, content: [{ type: "text", text }], ...(structuredContent ? { structuredContent } : {}) };
 }
 
 /** The MCP tool that runs an operation of the given access class. */
@@ -68,18 +86,6 @@ export const TOOL_BY_ACCESS: Record<OperationAccess, string> = {
 const PAYLOAD_FIELD = TOOL_PAYLOAD_SCHEMA.describe(
   "Operation parameters. Pass an object for a single operation or batch. JSON-encoded object strings are also accepted for client compatibility."
 );
-
-const CONNECTOR_FILE = z
-  .string()
-  .meta({ format: "file" })
-  .describe(
-    "A user-supplied file transferred by the MCP client. Use this argument for ChatGPT file uploads."
-  );
-
-function connectorPath(file: string): string {
-  const trimmed = file.trim();
-  return trimmed.startsWith("file://") ? fileURLToPath(trimmed) : trimmed;
-}
 
 // The error a client sees when it names an operation the enum does not carry.
 // The SDK reports a schema mismatch as an InvalidParams JSON-RPC error whose
@@ -226,56 +232,166 @@ function registerOperationTool(server: McpServer, access: OperationAccess): void
   );
 }
 
+
+const ConnectorAttachment = z.strictObject({
+  download_url: z.string(),
+  file_id: z.string().min(1),
+  mime_type: z.string().optional(),
+  file_name: z.string().optional(),
+});
+
+// The published OpenAI file-download example uses an HTTPS file-ID path and
+// expiring Azure SAS read-only parameters. This is *structural* admission, not
+// cryptographic SAS validation: the issuing file service validates sig on fetch.
+// Unsupported future native URL forms must HOLD, not fall back to host-only trust.
+// Source: https://developers.openai.com/api/docs/actions/sending-files
+const SAS_FIELDS = new Set(["se", "sp", "sv", "sr", "sig", "rscc", "rscd", "rsce", "rscl", "rsct", "st"]);
+const FILE_ID = /^file[-_][A-Za-z0-9]{10,80}$/;
+const SAS_DATE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
+
+export function trustedConnectorAttachmentUrl(value: string, fileId: string): boolean {
+  // Check the raw spelling before URL normalization: no encoded host, userinfo,
+  // explicit port, subdomain, dot segment, fragment or arbitrary native path.
+  if (typeof value !== "string" || typeof fileId !== "string" ||
+      value.length > 4096 || !FILE_ID.test(fileId) ||
+      !/^https:\/\/files\.oaiusercontent\.com\/file-[A-Za-z0-9]{10,80}\?/.test(value)) return false;
+  try {
+    const url = new URL(value);
+    if (url.origin !== "https://files.oaiusercontent.com" || url.username ||
+        url.password || url.port || url.hash ||
+        url.pathname !== "/" + fileId.replace(/^file_/, "file-")) return false;
+    const params = url.searchParams;
+    const keys = Array.from(params.keys());
+    if (keys.length < 5 || keys.some((key) =>
+      !SAS_FIELDS.has(key) || params.getAll(key).length !== 1)) return false;
+    const sig = params.get("sig");
+    const expiry = params.get("se");
+    const version = params.get("sv");
+    if (params.get("sp") !== "r" || params.get("sr") !== "b" ||
+        !sig || !expiry || !version ||
+        !/^\d{4}-\d{2}-\d{2}$/.test(version) ||
+        !SAS_DATE.test(expiry)) return false;
+    // SAS signatures are base64 SHA-256 HMACs (32 bytes); percent-escaped
+    // plus/slash are decoded by URLSearchParams. Reject a fake/short token.
+    if (!/^[A-Za-z0-9+/]{43}=$/.test(sig) ||
+        Buffer.from(sig, "base64").length !== 32) return false;
+    const until = Date.parse(expiry);
+    const now = Date.now();
+    if (!Number.isFinite(until) || until <= now + 30_000 ||
+        until > now + 24 * 60 * 60_000) return false;
+    const start = params.get("st");
+    if (start !== null && (!SAS_DATE.test(start) ||
+        !Number.isFinite(Date.parse(start)) ||
+        Date.parse(start) > now + 30_000 || Date.parse(start) >= until)) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function redactConnectorResult(result: CallToolResult | InputRequiredResult, source: string) {
+  const url = new URL(source);
+  // Remove the complete signed source and credential values from every output
+  // string, including textual JSON. Never reuse the signed URL as a diagnostic.
+  const query = Array.from(url.searchParams.values()).filter((part) => part.length >= 8);
+  const candidates = [source, url.href, url.search, ...query, ...query.map(encodeURIComponent)]
+    .filter(Boolean).sort((a, b) => b.length - a.length);
+  const scrub = (property: unknown): unknown => {
+    if (typeof property === "string") {
+      let text = property;
+      for (const secret of candidates) text = text.replaceAll(secret, "[redacted signed source]");
+      return text;
+    }
+    if (Array.isArray(property)) return property.map(scrub);
+    if (property && typeof property === "object") {
+      return Object.fromEntries(Object.entries(property).map(([key, value]) => [key, scrub(value)]));
+    }
+    return property;
+  };
+  return scrub(result) as typeof result;
+}
+
+function connectorEnvelope(result: CallToolResult | InputRequiredResult, source?: string) {
+  if (isInputRequiredResult(result)) return source ? redactConnectorResult(result, source) : result;
+  const first = result.content[0];
+  if (first?.type === "text") {
+    try {
+      const value: unknown = JSON.parse(first.text);
+      if (value && typeof value === "object" && !Array.isArray(value) && "ok" in value) {
+        const envelope = { ...result, structuredContent: value as Record<string, unknown> };
+        if (!source) return envelope;
+        const sanitized = redactConnectorResult(envelope, source);
+        return { ...sanitized, content: [{ type: "text" as const, text: JSON.stringify(sanitized.structuredContent) }] };
+      }
+    } catch {
+      // Never fall back to raw source-bearing diagnostic text.
+    }
+  }
+  const error = { ok: false, error: { code: "connector_unverified_response", message: "Attachment result could not be verified. Check Notion before retrying." } };
+  return { ...errorContent(error), structuredContent: error };
+}
+
 function registerConnectorFileTool(server: McpServer): void {
   if (!isOperationAllowed("upload_file")) return;
-  server.registerTool(
-    "notion_upload_file",
-    {
-      title: "Upload File to Notion",
-      description:
-        "Upload a file transferred by the MCP client. This compatibility tool marks `file` with JSON Schema format `file`, then delegates to the normal upload_file operation so ChatGPT can transfer local attachments without base64 encoding.",
-      inputSchema: z.object({
-        file: CONNECTOR_FILE,
-        mode: z.enum(["single", "multi"]).optional(),
-        page_id: z.string().optional().describe("Optional page or block to attach the uploaded file to."),
-        filename: z.string().optional().describe("Optional filename override."),
-        content_type: z.string().optional().describe("Optional MIME type override."),
-        caption: z.string().optional().describe("Optional caption when page_id is supplied."),
-        position: z.enum(["start", "end"]).optional().describe("Optional placement when page_id is supplied."),
-        after: z.string().optional().describe("Optional block id to insert after when page_id is supplied."),
-      }),
-      annotations: {
-        title: "Upload File to Notion",
-        readOnlyHint: false,
-        destructiveHint: false,
-        idempotentHint: false,
-        openWorldHint: true,
-      },
-    },
-    ({ file, mode, page_id, filename, content_type, caption, position, after }, ctx) => {
-      const attach_to = page_id
-        ? {
-            block_id: page_id,
-            ...(caption ? { caption } : {}),
-            ...(position ? { position } : {}),
-            ...(after ? { after } : {}),
-          }
-        : undefined;
-      return runOperation(server, ctx, "notion_upload_file", "upload_file", {
-        source: { type: "path", path: connectorPath(file) },
-        ...(mode ? { mode } : {}),
-        ...(filename ? { filename } : {}),
-        ...(content_type ? { content_type } : {}),
-        ...(attach_to ? { attach_to } : {}),
-      });
+  server.registerTool("notion_upload_file", {
+    title: "Upload File to Notion",
+    description: "Upload a user-selected ChatGPT attachment; use notion_write upload_file for other source types.",
+    inputSchema: z.strictObject({
+      file: ConnectorAttachment,
+      mode: z.enum(["single", "multi"]).optional(),
+      page_id: z.string().optional(),
+      filename: z.string().optional(),
+      content_type: z.string().optional(),
+      caption: z.string().optional(),
+      position: z.enum(["start", "end"]).optional(),
+      after: z.string().optional(),
+    }),
+    outputSchema: z.object({ ok: z.boolean() }).passthrough(),
+    _meta: { "openai/fileParams": ["file"] },
+    annotations: { title: "Upload File to Notion", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  }, async ({ file, mode, page_id, filename, content_type, caption, position, after }, ctx) => {
+    if (!trustedConnectorAttachmentUrl(file.download_url, file.file_id)) {
+      return connectorEnvelope(errorContent({ ok: false, error: {
+        code: "invalid_chatgpt_file_url", message: "Select a new attachment directly from ChatGPT.",
+      } }));
     }
-  );
+    if (!page_id && (caption !== undefined || position !== undefined || after !== undefined)) {
+      return connectorEnvelope(errorContent({ ok: false, error: { code: "invalid_attachment_placement", message: "Provide page_id with placement fields." } }));
+    }
+    const attach_to = page_id ? { block_id: page_id, caption, position, after } : undefined;
+    const mime = content_type || (file.mime_type !== "application/octet-stream" ? file.mime_type : undefined);
+    const result = await runOperation(server, ctx, "notion_upload_file", "upload_file", {
+      source: { type: "url", url: file.download_url },
+      ...(mode ? { mode } : {}),
+      ...(filename || file.file_name ? { filename: filename || file.file_name } : {}),
+      ...(mime ? { content_type: mime } : {}),
+      ...(attach_to ? { attach_to } : {}),
+    });
+    return connectorEnvelope(result, file.download_url);
+  });
 }
 
 export function registerAllTools(server: McpServer): void {
   registerOperationTool(server, "read");
   registerOperationTool(server, "write");
+  // Preserve the public connector-attachment tool from fork main. Its own
+  // authorization and signed-source validation gate execution in every mode.
   registerConnectorFileTool(server);
+  if (protectedRuntimeEnabled()) {
+    server.registerTool(
+      "notion_idempotency_receipt",
+      {
+        title: "Notion Idempotency Receipt",
+        description: "Read a sanitized durable receipt and non-authorizing per-item recovery classification by receipt_id. Includes settled, unresolved-started and no-checkpoint indexes where history is complete. Does not return mutation payloads or authorize replay; started/uncertain items require native reconciliation.",
+        inputSchema: z.object({ receipt_id: z.string().uuid() }),
+        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      },
+      async ({ receipt_id }): Promise<CallToolResult> => {
+        const result = await getReceiptById(receipt_id);
+        return result.ok ? jsonContent(result) : errorContent(result);
+      }
+    );
+  }
 
   // notion_describe takes a plain string: the read and write enums above are
   // already the menu, and repeating all of them here would cost every session

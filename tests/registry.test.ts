@@ -6,9 +6,9 @@ beforeAll(async () => {
 });
 
 describe("operations registry", () => {
-  it("registers every operation including scoped page read and page update (53 total)", () => {
+  it("registers every operation including scoped page read, protected widgets, and advanced visuals (83 total)", () => {
     const names = operationNames();
-    expect(names.length).toBe(53);
+    expect(names.length).toBe(83);
     expect(names).toContain("update_page");
     expect(names).toContain("ensure_dashboard_widget");
     expect(names).toContain("trash_page");
@@ -29,8 +29,15 @@ describe("operations registry", () => {
       "delete_view", "list_comments", "add_page_comment", "add_discussion_comment",
       "get_comment", "update_comment", "delete_comment", "list_users",
       "get_user", "get_bot_user", "get_self", "upload_file",
-      "upload_to_property", "list_file_uploads", "get_file_upload",
-      "get_file_url", "get_image",
+      "upload_to_property", "list_file_uploads", "get_file_upload", "get_file_url",
+      "apply_dashboard_manifest", "build_relation_graph", "compare_dashboard_layout", "create_callout",
+      "create_column_layout", "create_equation", "create_html_block", "create_mermaid_diagram",
+      "create_synced_block", "create_tab_container", "create_toggle_section", "ensure_html_block",
+      "export_dashboard_layout", "get_html_block", "get_visual_component", "get_visual_refresh_status",
+      "inspect_dashboard", "inspect_relations", "list_html_blocks", "list_visual_components",
+      "plan_dashboard", "process_visual_refresh_event", "reconcile_dashboard", "refresh_html_block",
+      "register_visual_dependency", "render_visual_component", "update_html_block", "update_tab",
+      "validate_dashboard_manifest", "validate_html_block", "get_image",
     ];
     const names = operationNames();
     expect(names).toHaveLength(expectedNames.length);

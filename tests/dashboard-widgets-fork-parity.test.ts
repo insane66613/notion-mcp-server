@@ -38,8 +38,9 @@ const stub = {
   },
 };
 
+let activeClient = { ...stub };
 vi.mock("../src/services/notion.js", () => ({
-  getClient: async () => stub,
+  getClient: async () => activeClient,
   // Retry behavior is covered with the real paced SDK in retry-http.test.ts.
   withSingleAttemptNotionWrite: async <T>(create: () => Promise<T>) => create(),
 }));
@@ -49,6 +50,7 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
+  activeClient = { ...stub };
   for (const group of Object.values(stub)) {
     for (const fn of Object.values(group)) fn.mockReset();
   }
@@ -71,6 +73,30 @@ afterEach(() => {
   rmSync(fixtureDirectory, { recursive: true, force: true });
 });
 
+
+import { strictLegacyWidgetFixture } from "./fixtures/strict-legacy-widget.js";
+import type { WidgetIntent } from "../src/protected-mutation-service/protocol.js";
+const workerRoute = vi.hoisted(() => ({current:undefined as ReturnType<typeof import("../src/coordination/protected-mutation-client.js").createProtectedMutationClient>|undefined}));
+vi.mock("../src/coordination/protected-mutation-client.js",async original=>{
+  const real=await original<typeof import("../src/coordination/protected-mutation-client.js")>();
+  return {...real,gatewayProtectedMutationClient:(...args:Parameters<typeof real.gatewayProtectedMutationClient>)=>(workerRoute.current??real.gatewayProtectedMutationClient)(...args)};
+});
+const bare=(s:string)=>fixtureUuid(s).replace(/-/g,"");
+const fw={view_id:bare("dash-1"),data_source_id:bare("source-1"),name:"Open Items",type:"table" as const};
+const child=bare("worker-child"),other=bare("other-child");
+const filterStatus={property:"Status",status:{equals:"Open"}};
+const filterSelect={property:"Status",select:{equals:"Open"}};
+const fwDashboard=(rows:string[][]=[])=>({object:"view",id:fw.view_id,type:"dashboard",configuration:{type:"dashboard",rows:rows.map(ids=>({widgets:ids.map(view_id=>({view_id}))}))}});
+const saved=(id:string,changes:Record<string,unknown>={})=>({id,name:fw.name,type:fw.type,data_source_id:fw.data_source_id,dashboard_view_id:fw.view_id,filter:null,...changes});
+const rowIds=(count:number,row=0)=>Array.from({length:count},(_,i)=>bare("member-"+row+"-"+i));
+let boundWorker:ReturnType<typeof strictLegacyWidgetFixture>|undefined;
+function bindWorker(approved:readonly WidgetIntent[]){
+  if(boundWorker)throw Error("worker already bound");
+  boundWorker=strictLegacyWidgetFixture(approved,stub);
+  workerRoute.current=boundWorker.route;
+}
+afterEach(()=>{workerRoute.current=undefined;boundWorker?.dispose();boundWorker=undefined;});
+
 const dashboard = (counts: number[] = []) => ({
   object: "view",
   id: fixtureUuid("dash-1"),
@@ -92,29 +118,19 @@ const widget = {
 
 describe("create_view Dashboard widgets", () => {
   it("creates a widget using view_id and placement, not database_id", async () => {
-    // v3.6 uses native data-source type hints rather than inferring status as select.
-    stub.dataSources.retrieve.mockResolvedValue({
-      id: fixtureUuid("source-1"), properties: { Status: { id: "status", type: "status" } },
-    });
-    stub.views.retrieve.mockResolvedValue(dashboard([1]));
-    stub.views.create.mockResolvedValue({
-      id: fixtureUuid("widget-1"), name: "Open Items", type: "table", dashboard_view_id: fixtureUuid("dash-1"),
-    });
-    const result = await dispatch("create_view", {
-      ...widget,
-      placement: { type: "existing_row", row_index: 0 },
-      where: { Status: "Open" },
-    });
+    const intent={...fw,placement:{type:"existing_row",row_index:0} as const,filter:filterStatus};
+    bindWorker([intent]);
+    stub.dataSources.retrieve.mockResolvedValue({id:fw.data_source_id,properties:{Status:{id:"status",type:"status"}}});
+    let committed=false;
+    stub.views.retrieve.mockImplementation(async({view_id})=>view_id===fw.view_id?
+      fwDashboard([committed?[other,child]:[other]]):view_id===other?saved(other,{name:"Other widget"}):saved(child,{filter:filterStatus}));
+    stub.views.create.mockImplementation(async()=>{committed=true;return saved(child,{filter:filterStatus});});
+    const result=await dispatch("create_view",{...fw,placement:intent.placement,where:{Status:"Open"},idempotency_key:"fork-placement"});
     expect(result.ok).toBe(true);
-    expect(result).toMatchObject({
-      data: { id: fixtureUuid("widget-1"), dashboard_view_id: fixtureUuid("dash-1") },
-    });
-    expect(stub.views.create).toHaveBeenCalledWith(expect.objectContaining({
-      view_id: fixtureUuid("dash-1"),
-      data_source_id: fixtureUuid("source-1"),
-      placement: { type: "existing_row", row_index: 0 },
-    }));
+    expect(result).toMatchObject({data:{id:fixtureUuid("worker-child"),dashboard_view_id:fw.view_id}});
+    expect(stub.views.create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({view_id:fw.view_id,data_source_id:fw.data_source_id,placement:intent.placement}));
     expect(stub.views.create.mock.calls[0][0]).not.toHaveProperty("database_id");
+    expect(boundWorker!.inspect(intent)).toMatchObject({kind:"observed",receipt:{state:"VERIFIED",providerId:child}});
   });
 
   it("rejects ambiguous, invalid, or unsafe targets before creation", async () => {
@@ -133,57 +149,53 @@ describe("create_view Dashboard widgets", () => {
   });
 
   it("rejects a non-Dashboard target", async () => {
-    stub.views.retrieve.mockResolvedValue({ object: "view", id: fixtureUuid("dash-1"), type: "table" });
-    const result = await dispatch("create_view", widget);
-    expect(result).toMatchObject({ ok: false, error: { code: "not_dashboard" } });
+    bindWorker([fw]);
+    stub.views.retrieve.mockResolvedValue({object:"view",id:fw.view_id,type:"table"});
+    const result=await dispatch("create_view",{...fw,idempotency_key:"fork-not-dashboard"});
+    expect(result).toMatchObject({ok:false,error:{code:"not_dashboard",send_state:"not_sent"}});
     expect(stub.views.create).not.toHaveBeenCalled();
   });
 
   it("fails closed if the Dashboard layout cannot be inspected", async () => {
-    stub.views.retrieve.mockResolvedValue({ object: "view", id: fixtureUuid("dash-1"), type: "dashboard" });
-    const result = await dispatch("create_view", widget);
-    expect(result).toMatchObject({
-      ok: false, error: { code: "dashboard_layout_unavailable" },
-    });
+    bindWorker([fw]);
+    stub.views.retrieve.mockResolvedValue({object:"view",id:fw.view_id,type:"dashboard"});
+    const result=await dispatch("create_view",{...fw,idempotency_key:"fork-no-layout"});
+    expect(result).toMatchObject({ok:false,error:{code:"dashboard_layout_unavailable",send_state:"not_sent"}});
     expect(stub.views.create).not.toHaveBeenCalled();
   });
 
   it("checks row indices and the four-widget row limit", async () => {
-    stub.views.retrieve.mockResolvedValue(dashboard([4, 1]));
-    let result = await dispatch("create_view", {
-      ...widget, placement: { type: "existing_row", row_index: 0 },
-    });
-    expect(result).toMatchObject({ ok: false, error: { code: "dashboard_row_full" } });
-    result = await dispatch("create_view", {
-      ...widget, placement: { type: "existing_row", row_index: 2 },
-    });
-    expect(result).toMatchObject({ ok: false, error: { code: "invalid_dashboard_row" } });
-    result = await dispatch("create_view", {
-      ...widget, placement: { type: "new_row", row_index: 3 },
-    });
-    expect(result).toMatchObject({ ok: false, error: { code: "invalid_dashboard_row" } });
+    const placements=[{type:"existing_row",row_index:0},{type:"existing_row",row_index:2},{type:"new_row",row_index:3}] as const;
+    bindWorker(placements.map(placement=>({...fw,placement})));
+    stub.views.retrieve.mockImplementation(async({view_id})=>view_id===fw.view_id?fwDashboard([rowIds(4),rowIds(1,1)]):saved(view_id,{name:"Other "+view_id}));
+    for(let i=0;i<placements.length;i++){
+      const result=await dispatch("create_view",{...fw,placement:placements[i],idempotency_key:"fork-row-"+i});
+      expect(result).toMatchObject({ok:false,error:{code:i===0?"dashboard_row_full":"invalid_dashboard_row",send_state:"not_sent"}});
+    }
     expect(stub.views.create).not.toHaveBeenCalled();
+    expect(boundWorker!.parentRows().map(r=>r.state)).toEqual(["NO_WRITE","NO_WRITE","NO_WRITE"]);
   });
 
   it("checks the 12-widget Dashboard limit", async () => {
-    stub.views.retrieve.mockResolvedValue(dashboard([4, 4, 4]));
-    const result = await dispatch("create_view", widget);
-    expect(result).toMatchObject({ ok: false, error: { code: "dashboard_full" } });
+    bindWorker([fw]);
+    stub.views.retrieve.mockImplementation(async({view_id})=>view_id===fw.view_id?
+      fwDashboard([rowIds(4,0),rowIds(4,1),rowIds(4,2)]):saved(view_id,{name:"Existing "+view_id}));
+    const result=await dispatch("create_view",{...fw,idempotency_key:"fork-full"});
+    expect(result).toMatchObject({ok:false,error:{code:"dashboard_full",send_state:"not_sent"}});
     expect(stub.views.create).not.toHaveBeenCalled();
   });
 
   it("allows a new row when the Dashboard has capacity", async () => {
-    stub.views.retrieve.mockResolvedValue(dashboard([4]));
-    stub.views.create.mockResolvedValue({
-      id: fixtureUuid("v"), name: "Open Items", type: "list", dashboard_view_id: fixtureUuid("dash-1"),
-    });
-    const result = await dispatch("create_view", {
-      ...widget, type: "list", placement: { type: "new_row", row_index: 1 },
-    });
+    const intent={...fw,type:"list" as const,placement:{type:"new_row",row_index:1} as const};
+    bindWorker([intent]);
+    const row=rowIds(4);let committed=false;
+    stub.views.retrieve.mockImplementation(async({view_id})=>view_id===fw.view_id?
+      fwDashboard(committed?[row,[child]]:[row]):view_id===child?saved(child,{type:"list"}):saved(view_id,{name:"Existing "+view_id}));
+    stub.views.create.mockImplementation(async()=>{committed=true;return saved(child,{type:"list"});});
+    const result=await dispatch("create_view",{...intent,idempotency_key:"fork-new-row"});
     expect(result.ok).toBe(true);
-    expect(stub.views.create).toHaveBeenCalledWith(expect.objectContaining({
-      placement: { type: "new_row", row_index: 1 },
-    }));
+    expect(stub.views.create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({placement:intent.placement}));
+    expect(boundWorker!.inspect(intent)).toMatchObject({kind:"observed",receipt:{state:"VERIFIED",providerId:child}});
   });
 });
 
@@ -191,76 +203,37 @@ describe("ensure_dashboard_widget", () => {
   const request = { ...widget, dry_run: false };
 
   it("reuses an exact widget without creating a duplicate", async () => {
-    const existing = {
-      id: "w-1",
-      name: "Open Items",
-      type: "table",
-      data_source_id: fixtureUuid("source-1"),
-      filter: null,
-      dashboard_view_id: fixtureUuid("dash-1"),
-    };
-    stub.views.retrieve.mockImplementation(async ({ view_id }) =>
-      view_id === fixtureUuid("dash-1")
-        ? { ...dashboard(), configuration: { rows: [{ widgets: [{ view_id: "w-1" }] }] } }
-        : existing
-    );
-    const result = await dispatch("ensure_dashboard_widget", request);
-    expect(result).toMatchObject({
-      ok: true,
-      data: { action: "existing", verified: true, widget: { id: "w-1" } },
-    });
+    bindWorker([fw]);
+    stub.views.retrieve.mockImplementation(async({view_id})=>view_id===fw.view_id?fwDashboard([[child]]):saved(child));
+    const result=await dispatch("ensure_dashboard_widget",{...fw,dry_run:false,idempotency_key:"fork-existing"});
+    expect(result).toMatchObject({ok:true,data:{action:"existing",verified:true,widget:{id:fixtureUuid("worker-child")}}});
     expect(stub.views.create).not.toHaveBeenCalled();
+    expect(boundWorker!.inspect(fw)).toMatchObject({kind:"observed",receipt:{state:"VERIFIED",providerId:child}});
   });
 
   it("equates requested property names with saved encoded property IDs", async () => {
-    stub.dataSources.retrieve.mockResolvedValue({
-      id: fixtureUuid("source-1"),
-      properties: { Status: { id: "%3DV%5BM", type: "select" } },
-    });
-    stub.views.retrieve.mockImplementation(async ({ view_id }) =>
-      view_id === fixtureUuid("dash-1")
-        ? { ...dashboard(), configuration: { rows: [{ widgets: [{ view_id: "w-1" }] }] } }
-        : {
-            id: "w-1",
-            name: "Open Items",
-            type: "table",
-            data_source_id: fixtureUuid("source-1"),
-            dashboard_view_id: fixtureUuid("dash-1"),
-            filter: { property: "=V[M", select: { equals: "Open" } },
-          }
-    );
-    const result = await dispatch("ensure_dashboard_widget", {
-      ...request,
-      filter: { property: "Status", select: { equals: "Open" } },
-    });
-    expect(result).toMatchObject({
-      ok: true, data: { action: "existing", widget: { id: "w-1" } },
-    });
-    expect(stub.dataSources.retrieve).toHaveBeenCalledWith({
-      data_source_id: fixtureUuid("source-1"),
-    });
+    const intent={...fw,filter:filterSelect};
+    bindWorker([intent]);
+    stub.dataSources.retrieve.mockResolvedValue({id:fw.data_source_id,properties:{Status:{id:"%3DV%5BM",type:"select"}}});
+    stub.views.retrieve.mockImplementation(async({view_id})=>view_id===fw.view_id?
+      fwDashboard([[child]]):saved(child,{filter:{property:"=V[M",select:{equals:"Open"}}}));
+    const result=await dispatch("ensure_dashboard_widget",{...intent,dry_run:false,idempotency_key:"fork-alias"});
+    expect(result).toMatchObject({ok:true,data:{action:"existing",widget:{id:fixtureUuid("worker-child")}}});
+    expect(stub.dataSources.retrieve).toHaveBeenCalledWith({data_source_id:fw.data_source_id});
     expect(stub.views.create).not.toHaveBeenCalled();
   });
 
   it("matches saved quick-filter property IDs to requested names", async () => {
-    stub.dataSources.retrieve.mockResolvedValue({
-      id: fixtureUuid("source-1"),
-      properties: { Status: { id: "%3DV%5BM", type: "select" } },
-    });
-    stub.views.retrieve.mockImplementation(async ({ view_id }) =>
-      view_id === fixtureUuid("dash-1")
-        ? { ...dashboard(), configuration: { rows: [{ widgets: [{ view_id: "w-1" }] }] } }
-        : {
-            id: "w-1", name: "Open Items", type: "table",
-            data_source_id: fixtureUuid("source-1"),
-            quick_filters: { "=V[M": { select: { equals: "Open" } } },
-          }
-    );
-    const result = await dispatch("ensure_dashboard_widget", {
-      ...request, quick_filters: { Status: { select: { equals: "Open" } } },
-    });
-    expect(result).toMatchObject({ ok: true, data: { action: "existing" } });
-    expect(stub.dataSources.retrieve).toHaveBeenCalledTimes(1);
+    const intent={...fw,quick_filters:{Status:{select:{equals:"Open"}}}};
+    bindWorker([intent]);
+    stub.dataSources.retrieve.mockResolvedValue({id:fw.data_source_id,properties:{Status:{id:"%3DV%5BM",type:"select"}}});
+    stub.views.retrieve.mockImplementation(async({view_id})=>view_id===fw.view_id?
+      fwDashboard([[child]]):saved(child,{quick_filters:{"=V[M":{select:{equals:"Open"}}}}));
+    const result=await dispatch("ensure_dashboard_widget",{...intent,dry_run:false,idempotency_key:"fork-quick-alias"});
+    expect(result).toMatchObject({ok:true,data:{action:"existing"}});
+    // Two independent native witnesses are required before durable adoption.
+    expect(stub.dataSources.retrieve).toHaveBeenCalledTimes(2);
+    expect(stub.dataSources.retrieve.mock.calls).toEqual([[{data_source_id:fw.data_source_id}],[{data_source_id:fw.data_source_id}]]);
     expect(stub.views.create).not.toHaveBeenCalled();
   });
 
@@ -274,69 +247,33 @@ describe("ensure_dashboard_widget", () => {
   });
 
   it("holds a same-name widget with mismatched quick filters", async () => {
-    stub.dataSources.retrieve.mockResolvedValue({
-      id: fixtureUuid("source-1"), properties: { Status: { id: "status", type: "select" } },
-    });
-    stub.views.retrieve.mockImplementation(async ({ view_id }) =>
-      view_id === fixtureUuid("dash-1")
-        ? { ...dashboard(), configuration: { rows: [{ widgets: [{ view_id: "w-1" }] }] } }
-        : {
-            id: "w-1", name: "Open Items", type: "table",
-            data_source_id: fixtureUuid("source-1"),
-            quick_filters: { status: { select: { equals: "Closed" } } },
-          }
-    );
-    const result = await dispatch("ensure_dashboard_widget", {
-      ...request, quick_filters: { Status: { select: { equals: "Open" } } },
-    });
-    expect(result).toMatchObject({
-      ok: false, error: { code: "dashboard_widget_conflict" },
-    });
+    const intent={...fw,quick_filters:{Status:{select:{equals:"Open"}}}};
+    bindWorker([intent]);
+    stub.dataSources.retrieve.mockResolvedValue({id:fw.data_source_id,properties:{Status:{id:"status",type:"select"}}});
+    stub.views.retrieve.mockImplementation(async({view_id})=>view_id===fw.view_id?
+      fwDashboard([[child]]):saved(child,{quick_filters:{status:{select:{equals:"Closed"}}}}));
+    const result=await dispatch("ensure_dashboard_widget",{...intent,dry_run:false,idempotency_key:"fork-quick-drift"});
+    expect(result).toMatchObject({ok:false,error:{code:"dashboard_widget_conflict",send_state:"not_sent"}});
     expect(stub.views.create).not.toHaveBeenCalled();
   });
 
   it("holds a same-name widget with mismatched source", async () => {
-    stub.views.retrieve.mockImplementation(async ({ view_id }) =>
-      view_id === fixtureUuid("dash-1")
-        ? { ...dashboard(), configuration: { rows: [{ widgets: [{ view_id: "w-2" }] }] } }
-        : {
-            id: "w-2",
-            name: "Open Items",
-            type: "table",
-            data_source_id: "other-source",
-            filter: null,
-          }
-    );
-    const result = await dispatch("ensure_dashboard_widget", request);
-    expect(result).toMatchObject({
-      ok: false, error: { code: "dashboard_widget_conflict" },
-    });
+    bindWorker([fw]);
+    stub.views.retrieve.mockImplementation(async({view_id})=>view_id===fw.view_id?
+      fwDashboard([[child]]):saved(child,{data_source_id:bare("other-source")}));
+    const result=await dispatch("ensure_dashboard_widget",{...fw,dry_run:false,idempotency_key:"fork-source-drift"});
+    expect(result).toMatchObject({ok:false,error:{code:"dashboard_widget_conflict",send_state:"not_sent"}});
     expect(stub.views.create).not.toHaveBeenCalled();
   });
 
   it("holds a same-name widget with a different saved filter", async () => {
-    stub.dataSources.retrieve.mockResolvedValue({
-      id: fixtureUuid("source-1"),
-      properties: { Status: { id: "%3DV%5BM", type: "select" } },
-    });
-    stub.views.retrieve.mockImplementation(async ({ view_id }) =>
-      view_id === fixtureUuid("dash-1")
-        ? { ...dashboard(), configuration: { rows: [{ widgets: [{ view_id: "w-1" }] }] } }
-        : {
-            id: "w-1",
-            name: "Open Items",
-            type: "table",
-            data_source_id: fixtureUuid("source-1"),
-            filter: { property: "=V[M", select: { equals: "Closed" } },
-          }
-    );
-    const result = await dispatch("ensure_dashboard_widget", {
-      ...request,
-      filter: { property: "Status", select: { equals: "Open" } },
-    });
-    expect(result).toMatchObject({
-      ok: false, error: { code: "dashboard_widget_conflict" },
-    });
+    const intent={...fw,filter:filterSelect};
+    bindWorker([intent]);
+    stub.dataSources.retrieve.mockResolvedValue({id:fw.data_source_id,properties:{Status:{id:"%3DV%5BM",type:"select"}}});
+    stub.views.retrieve.mockImplementation(async({view_id})=>view_id===fw.view_id?
+      fwDashboard([[child]]):saved(child,{filter:{property:"=V[M",select:{equals:"Closed"}}}));
+    const result=await dispatch("ensure_dashboard_widget",{...intent,dry_run:false,idempotency_key:"fork-filter-drift"});
+    expect(result).toMatchObject({ok:false,error:{code:"dashboard_widget_conflict",send_state:"not_sent"}});
     expect(stub.views.create).not.toHaveBeenCalled();
   });
 
@@ -352,48 +289,27 @@ describe("ensure_dashboard_widget", () => {
   });
 
   it("creates once and verifies Dashboard membership", async () => {
-    let dashboardReads = 0;
-    stub.views.retrieve.mockImplementation(async ({ view_id }) => {
-      if (view_id !== fixtureUuid("dash-1")) {
-        return {
-          id: fixtureUuid("new-widget"),
-          name: "Open Items",
-          type: "table",
-          data_source_id: fixtureUuid("source-1"),
-          dashboard_view_id: fixtureUuid("dash-1"),
-        };
-      }
-      dashboardReads++;
-      return dashboardReads === 1
-        ? dashboard([])
-        : {
-            ...dashboard(),
-            configuration: { rows: [{ widgets: [{ view_id: fixtureUuid("new-widget") }] }] },
-          };
-    });
-    stub.views.create.mockResolvedValue({
-      id: fixtureUuid("new-widget"), name: "Open Items", type: "table", dashboard_view_id: fixtureUuid("dash-1"),
-    });
-    const result = await dispatch("ensure_dashboard_widget", request);
-    expect(result).toMatchObject({
-      ok: true, data: { action: "created", verified: true },
-    });
+    bindWorker([fw]);let committed=false;
+    stub.views.retrieve.mockImplementation(async({view_id})=>view_id===fw.view_id?
+      fwDashboard(committed?[[child]]:[]):saved(child));
+    stub.views.create.mockImplementation(async()=>{committed=true;return saved(child);});
+    const result=await dispatch("ensure_dashboard_widget",{...fw,dry_run:false,idempotency_key:"fork-create"});
+    expect(result).toMatchObject({ok:true,data:{action:"created",verified:true}});
     expect(stub.views.create).toHaveBeenCalledTimes(1);
+    expect(boundWorker!.inspect(fw)).toMatchObject({kind:"observed",receipt:{state:"VERIFIED",providerId:child}});
   });
 
-  it("preserves the created ID when immediate readback is unavailable", async () => {
-    stub.views.retrieve.mockResolvedValueOnce(dashboard([]))
-      .mockRejectedValue(new Error("temporarily unavailable"));
-    stub.views.create.mockResolvedValue({
-      id: fixtureUuid("new-widget"), name: "Open Items", type: "table",
-    });
-    const result = await dispatch("ensure_dashboard_widget", request);
-    expect(result).toMatchObject({
-      ok: true,
-      data: {
-        action: "created", verified: false, verification_required: true,
-        widget: { id: fixtureUuid("new-widget") },
-      },
-    });
+  it("holds a created ID when native membership readback is unavailable, without replay", async () => {
+    bindWorker([fw]);
+    stub.views.retrieve.mockResolvedValueOnce(fwDashboard()).mockRejectedValue(new Error("temporarily unavailable"));
+    stub.views.create.mockResolvedValue(saved(child));
+    const input={...fw,dry_run:false,idempotency_key:"fork-pending"};
+    const result=await dispatch("ensure_dashboard_widget",input);
+    expect(result).toMatchObject({ok:false,error:{code:"dashboard_widget_verification_pending"}});
+    expect(stub.views.create).toHaveBeenCalledTimes(1);
+    const retry=await dispatch("ensure_dashboard_widget",input);
+    expect(retry.ok).toBe(false);
+    expect(stub.views.create).toHaveBeenCalledTimes(1);
+    expect(boundWorker!.inspect(fw)).toMatchObject({kind:"observed",receipt:{state:"PROVIDER_ACK",providerId:child}});
   });
 });

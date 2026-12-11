@@ -1015,7 +1015,13 @@ describe("create_view", () => {
 // ────────────────────────────────────────────────────────────────────────
 
 describe("update_view", () => {
-  it("updates name and compiles where", async () => {
+  it("updates name and compiles where against the authenticated source schema", async () => {
+    notionStub.views.retrieve.mockResolvedValue({
+      object: "view", id: "v-1", type: "table", data_source_id: "source-1",
+    });
+    notionStub.dataSources.retrieve.mockResolvedValue({
+      properties: { Status: { id: "status-id", type: "status" } },
+    });
     notionStub.views.update.mockImplementation(async (args) => {
       calls.push({ method: "views.update", args });
       return { object: "view", id: "v-1", name: "Renamed", type: "table" };
@@ -1028,7 +1034,16 @@ describe("update_view", () => {
     expect(res.ok).toBe(true);
     const call = calls[0].args as Record<string, unknown>;
     expect(call).toMatchObject({ view_id: "v-1", name: "Renamed" });
-    expect(call).toHaveProperty("filter");
+    expect(call).toMatchObject({ filter: { property: "Status", status: { equals: "Done" } } });
+    expect(notionStub.dataSources.retrieve).toHaveBeenCalledWith({ data_source_id: "source-1" });
+  });
+
+  it("rejects typed view filters without a verified data source before provider writes", async () => {
+    notionStub.views.retrieve.mockResolvedValue({ object: "view", id: "v-1", type: "table", data_source_id: null });
+    const result = await dispatch("update_view", { view_id: "v-1", where: { Status: "Done" } });
+    expect(result).toMatchObject({ ok: false, error: { code: "view_filter_schema_unavailable" } });
+    expect(notionStub.views.update).not.toHaveBeenCalled();
+    expect(notionStub.dataSources.retrieve).not.toHaveBeenCalled();
   });
 
   it("updates and explicitly clears pinned quick filters", async () => {
@@ -1399,7 +1414,7 @@ describe("typed view and advanced chart configuration", () => {
     expect(calls[0].args).toMatchObject({ configuration: config });
   });
 
-  it("rejects mismatched configuration.type, invalid y_axis range, and number chart without value", async () => {
+  it("rejects mismatched chart types and invalid axes, while permitting aggregation-free number charts", async () => {
     const mismatch = await dispatch("create_view", {
       database_id: "db-1",
       data_source_id: "ds-1",
@@ -1432,8 +1447,11 @@ describe("typed view and advanced chart configuration", () => {
       type: "chart",
       configuration: { type: "chart", chart_type: "number" },
     });
-    expect(missingNumberValue).toMatchObject({ ok: false });
-    expect(notionStub.views.create).not.toHaveBeenCalled();
+    // Pinned SDK allows chart_type=number without a value aggregation.
+    expect(missingNumberValue.ok).toBe(true);
+    expect(notionStub.views.create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      configuration: { type: "chart", chart_type: "number" },
+    }));
   });
 
   it.each([undefined, "", " ", 42])(

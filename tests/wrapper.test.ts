@@ -81,8 +81,8 @@ describe("MCP wrapper: listTools", () => {
     expect(names).toEqual(["notion_read", "notion_write", "notion_upload_file", "notion_describe"]);
     const upload = tools.find((t) => t.name === "notion_upload_file");
     expect((upload?.inputSchema as { properties?: Record<string, unknown> }).properties?.file).toMatchObject({
-      type: "string",
-      format: "file",
+      type: "object",
+      required: expect.arrayContaining(["download_url", "file_id"]),
     });
   });
 
@@ -110,45 +110,33 @@ describe("MCP wrapper: listTools", () => {
 });
 
 describe("MCP wrapper: notion_upload_file", () => {
-  it("turns an MCP-transferred file path into the upstream upload_file path source", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "notion-mcp-upload-"));
-    const path = join(dir, "probe.pdf");
-    await writeFile(path, Buffer.from("%PDF-1.4\nprobe"));
-    // v3.6 explicitly confines path uploads; MCP-transferred temp files need
-    // a per-invocation root, not a global exception for AppData paths.
-    const priorUploadRoot = process.env.NOTION_UPLOAD_ROOT;
-    process.env.NOTION_UPLOAD_ROOT = dir;
-    notionStub.fileUploads.create.mockResolvedValue({ id: "fu-probe", status: "pending" });
-    notionStub.fileUploads.send.mockResolvedValue({
-      id: "fu-probe",
-      status: "uploaded",
-      filename: "probe.pdf",
-      content_type: "application/pdf",
+  it("rejects arbitrary local paths in place of native attachment objects", async () => {
+    const result = await client.callTool({
+      name: "notion_upload_file",
+      arguments: { file: "C:/Users/untrusted/probe.pdf" },
     });
-    try {
-      const result = await client.callTool({
-        name: "notion_upload_file",
-        arguments: { file: path },
-      });
-      expect(result.isError).toBeFalsy();
-      expect(readJson(result as Parameters<typeof readJson>[0])).toMatchObject({
-        ok: true,
-        data: { file_upload_id: "fu-probe", status: "uploaded" },
-      });
-      expect(notionStub.fileUploads.create).toHaveBeenCalledWith({
-        mode: "single_part",
-        filename: "probe.pdf",
-        content_type: "application/pdf",
-      });
-      expect(notionStub.fileUploads.send).toHaveBeenCalledTimes(1);
-    } finally {
-      if (priorUploadRoot === undefined) delete process.env.NOTION_UPLOAD_ROOT;
-      else process.env.NOTION_UPLOAD_ROOT = priorUploadRoot;
-      await rm(dir, { recursive: true, force: true });
-    }
+    expect(result.isError).toBeTruthy();
+    expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
+    expect(notionStub.fileUploads.send).not.toHaveBeenCalled();
+  });
+
+  it("rejects a forged foreign download URL before any provider upload", async () => {
+    const result = await client.callTool({
+      name: "notion_upload_file",
+      arguments: { file: {
+        file_id: "synthetic-untrusted",
+        download_url: "https://example.com/private?signature=should-not-be-accepted",
+        mime_type: "application/pdf",
+      } },
+    });
+    expect(result.isError).toBeTruthy();
+    expect(readJson(result as Parameters<typeof readJson>[0])).toMatchObject({
+      ok: false, error: { code: "invalid_chatgpt_file_url" },
+    });
+    expect(notionStub.fileUploads.create).not.toHaveBeenCalled();
+    expect(notionStub.fileUploads.send).not.toHaveBeenCalled();
   });
 });
-
 describe("MCP wrapper: operation routed to the wrong tool", () => {
   it("notion_read refuses a write operation and names notion_write", async () => {
     const result = await client.callTool({

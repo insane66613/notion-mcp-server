@@ -53,6 +53,36 @@ export type OperationName =
   | "list_file_uploads"
   | "get_file_upload"
   | "get_file_url"
+  | "apply_dashboard_manifest"
+  | "build_relation_graph"
+  | "compare_dashboard_layout"
+  | "create_callout"
+  | "create_column_layout"
+  | "create_equation"
+  | "create_html_block"
+  | "create_mermaid_diagram"
+  | "create_synced_block"
+  | "create_tab_container"
+  | "create_toggle_section"
+  | "ensure_html_block"
+  | "export_dashboard_layout"
+  | "get_html_block"
+  | "get_visual_component"
+  | "get_visual_refresh_status"
+  | "inspect_dashboard"
+  | "inspect_relations"
+  | "list_html_blocks"
+  | "list_visual_components"
+  | "plan_dashboard"
+  | "process_visual_refresh_event"
+  | "reconcile_dashboard"
+  | "refresh_html_block"
+  | "register_visual_dependency"
+  | "render_visual_component"
+  | "update_html_block"
+  | "update_tab"
+  | "validate_dashboard_manifest"
+  | "validate_html_block"
   | "get_image";
 
 export type OperationAccess = "read" | "write";
@@ -65,17 +95,25 @@ export type OperationDomain =
   | "comments"
   | "users"
   | "files"
-  | "views";
+  | "views"
+  | "visuals";
 
 export type OperationResult<T = unknown> =
   | { ok: true; data: T; warnings?: string[] }
   | { ok: false; error: OperationError };
 
 export type OperationError = {
+  details?: unknown;
+  upload_state?: { phase: "create" | "send" | "complete"; outcome: "unknown" | "rejected"; file_upload_id?: string; part_number?: number };
   code: string;
   message: string;
   path?: (string | number)[];
   fix?: string;
+  retryable?: boolean;
+  retry_after?: string;
+  send_state?: "not_sent" | "sent_outcome_unknown" | "response_received";
+  http_status?: number;
+  partly_applied?: boolean;
 };
 
 export type BatchItemResult<T = unknown> =
@@ -93,6 +131,22 @@ export type BatchResult<T = unknown> = {
   summary: { total: number; succeeded: number; failed: number };
   results: BatchItemResult<T>[];
   rolled_back?: number;
+  /** Infrastructure rollback errors invalidate durable acceptance; all item outcomes remain visible. */
+  fatal_error?: OperationError;
+  /** Present only when a protected batch could not certify durable completion. */
+  error?: OperationError;
+  /** Per-item best-effort compensation, with a separate bounded rollback request budget. */
+  rollback_outcomes?: Array<{ index: number; state: "rolled_back" | "not_started_budget" | "not_started_infrastructure" | "failed" | "outcome_unknown"; error?: OperationError }>;
+  rollback_request?: { id: string; api_attempts: number; api_requests_reserved: number; api_request_limit: number; elapsed_ms: number; timeout_ms: number; budget_exhausted: boolean } | null;
+  /** Protected forecast, hard-budget, or uncertainty stop. No blind replay of a previously sent item. */
+  manual_resume?: {
+    automatic_replay: false;
+    not_started_indices: number[];
+    not_started_sha256: string[];
+    reconcile_before_resume_indices: number[];
+    pre_send_failed_indices?: number[];
+    instruction: string;
+  };
   /** Additive metadata for a keyed batch; omitted for unkeyed batches. */
   idempotency_receipt?: IdempotencyReceipt;
   /** Non-fatal notes about the envelope, e.g. an unknown top-level field that was ignored. */
@@ -103,6 +157,8 @@ export type BatchEnvelope<T> = {
   items: T[];
   atomic?: boolean;
   idempotency_key?: string;
+  /** Explicit same-key recovery, with durable safety checks and no uncertain-item replay. */
+  resume_pending?: true;
 };
 
 export type RollbackFn = (createdData: unknown) => Promise<void>;

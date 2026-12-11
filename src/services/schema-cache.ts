@@ -1,6 +1,7 @@
 import { isFullDatabase, isFullDataSource } from "../utils/notion-sdk-runtime.js";
 import type { DataSourceObjectResponse } from "@notionhq/client";
 import { getClient } from "./notion.js";
+import { clientAuthorizationPartition } from "./client-partition.js";
 
 /**
  * A data source's property schema, reduced to what the write and filter
@@ -20,7 +21,14 @@ export type DataSourceSchema = Record<string, PropertySchema>;
 const TTL_MS = 5 * 60 * 1000;
 
 type Entry = { at: number; schema: DataSourceSchema };
-const cache = new Map<string, Entry>();
+type AuthorizationPartition = ReturnType<typeof clientAuthorizationPartition>;
+const cache = new Map<AuthorizationPartition, Map<string, Entry>>();
+function partitionCache(client: object): Map<string, Entry> {
+  const key = clientAuthorizationPartition(client);
+  let entries = cache.get(key);
+  if (!entries) { entries = new Map(); cache.set(key, entries); }
+  return entries;
+}
 
 /** Option names of a select / multi_select / status definition, if any. */
 export function optionNames(def: { type: string; [key: string]: unknown }): string[] | undefined {
@@ -42,23 +50,38 @@ export function reduceDataSourceSchema(ds: DataSourceObjectResponse): DataSource
 
 /** Property schema of a data source, fetched at most once per TTL. */
 export async function getDataSourceSchema(dataSourceId: string): Promise<DataSourceSchema> {
-  const hit = cache.get(dataSourceId);
-  if (hit && Date.now() - hit.at < TTL_MS) return hit.schema;
+  // Resolve the authenticated client BEFORE looking up the schema cache.
+  // Identical data source IDs under different credentials must not share data.
   const notion = await getClient();
+  const entries = partitionCache(notion);
+  const hit = entries.get(dataSourceId);
+  if (hit && Date.now() - hit.at < TTL_MS) return hit.schema;
   const ds = await notion.dataSources.retrieve({ data_source_id: dataSourceId });
   if (!ds || !isFullDataSource(ds)) return {};
   const schema = reduceDataSourceSchema(ds);
-  cache.set(dataSourceId, { at: Date.now(), schema });
+  entries.set(dataSourceId, { at: Date.now(), schema });
   return schema;
 }
 
-/** Store a schema from a response the caller already has (an update, a retrieve). */
-export function rememberDataSourceSchema(ds: DataSourceObjectResponse): void {
-  cache.set(ds.id, { at: Date.now(), schema: reduceDataSourceSchema(ds) });
+/** Store a verified schema under the same authorization that returned it. */
+export function rememberDataSourceSchema(ds: DataSourceObjectResponse, client: object): void {
+  partitionCache(client).set(ds.id, { at: Date.now(), schema: reduceDataSourceSchema(ds) });
 }
 
-export function forgetDataSourceSchema(dataSourceId: string): void {
-  cache.delete(dataSourceId);
+export function forgetDataSourceSchema(dataSourceId: string, client: object): void {
+  partitionCache(client).delete(dataSourceId);
+}
+
+/** A reciprocal relation can mutate the target schema even if the write response is lost. */
+export function forgetReciprocalRelationTargets(properties: unknown, client: object): void {
+  if (!properties || typeof properties !== "object") return;
+  for (const value of Object.values(properties)) {
+    if (!value || typeof value !== "object" || value.type !== "relation") continue;
+    const relation = value.relation;
+    if (relation?.type === "dual_property" && typeof relation.data_source_id === "string") {
+      forgetDataSourceSchema(relation.data_source_id, client);
+    }
+  }
 }
 
 export function clearSchemaCache(): void {

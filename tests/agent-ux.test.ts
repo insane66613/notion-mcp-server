@@ -1,11 +1,11 @@
-import { describe, it, expect, beforeAll, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vitest";
 
 // Handler-level behaviour of the agent-facing improvements: plain property
 // values typed from the data source schema, schema-aware `where`, sort
 // shorthand, the `object` marker on search results, and partial block updates.
 
 const notionStub = {
-  databases: { retrieve: vi.fn() },
+  databases: { retrieve: vi.fn(), create: vi.fn() },
   dataSources: { retrieve: vi.fn(), query: vi.fn(), update: vi.fn() },
   pages: { retrieve: vi.fn(), create: vi.fn(), update: vi.fn() },
   blocks: { update: vi.fn() },
@@ -18,7 +18,8 @@ vi.mock("../src/services/notion.js", () => ({
 
 import { initOperations } from "../src/operations/index.js";
 import { dispatch } from "../src/dispatch/index.js";
-import { clearSchemaCache } from "../src/services/schema-cache.js";
+import { clearSchemaCache, getDataSourceSchema, forgetDataSourceSchema } from "../src/services/schema-cache.js";
+import { bindClientAuthorization } from "../src/services/client-partition.js";
 import { coerceProperties, coerceValue } from "../src/schema/property-shorthand.js";
 import { DATABASE_PROPERTY_SCHEMA } from "../src/schema/database.js";
 
@@ -61,6 +62,72 @@ beforeEach(() => {
     if (typeof group === "function") group.mockReset();
     else for (const fn of Object.values(group)) (fn as ReturnType<typeof vi.fn>).mockReset();
   }
+});
+
+describe("authorization-partitioned data-source schema cache", () => {
+  it("never serves credential A schema to B and invalidates only the active partition", async () => {
+    const a = { ...TASKS, properties: { Task: { type: "title", title: {} } } };
+    const b = { ...TASKS, properties: { Alternate: { type: "rich_text", rich_text: {} } } };
+    notionStub.dataSources.retrieve.mockResolvedValueOnce(a).mockResolvedValueOnce(b)
+      .mockResolvedValueOnce(b);
+    bindClientAuthorization(notionStub, "synthetic-account-A");
+    expect(await getDataSourceSchema("ds-tasks")).toHaveProperty("Task");
+    bindClientAuthorization(notionStub, "synthetic-account-B");
+    expect(await getDataSourceSchema("ds-tasks")).toHaveProperty("Alternate");
+    expect(await getDataSourceSchema("ds-tasks")).not.toHaveProperty("Task");
+    forgetDataSourceSchema("ds-tasks", notionStub);
+    bindClientAuthorization(notionStub, "synthetic-account-A");
+    expect(await getDataSourceSchema("ds-tasks")).toHaveProperty("Task");
+    expect(notionStub.dataSources.retrieve).toHaveBeenCalledTimes(2);
+    bindClientAuthorization(notionStub, "synthetic-account-B");
+    expect(await getDataSourceSchema("ds-tasks")).toHaveProperty("Alternate");
+    expect(notionStub.dataSources.retrieve).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe("reciprocal relation target cache", () => {
+  beforeEach(() => vi.stubEnv("NOTION_ALLOWED_RECIPROCAL_TARGETS", "ds-target"));
+  afterEach(() => vi.unstubAllEnvs());
+  it("invalidates target after an uncertain write without retrying", async () => {
+    const target = { ...TASKS, id: "ds-target", properties: { Name: { type: "title", title: {} } } };
+    const changed = { ...target, properties: {
+      ...target.properties, Backlinks: { type: "relation", relation: {} },
+    } };
+    notionStub.dataSources.retrieve.mockResolvedValueOnce(target).mockResolvedValueOnce(changed);
+    await getDataSourceSchema("ds-target");
+    notionStub.dataSources.update.mockRejectedValue(new Error("response lost"));
+    const result = await dispatch("update_data_source", { data_source_id: "ds-tasks", properties: {
+      Links: { type: "relation", relation: { type: "dual_property", data_source_id: "ds-target", dual_property: {} } },
+    } });
+    expect(result.ok).toBe(false);
+    expect(notionStub.dataSources.update).toHaveBeenCalledTimes(1);
+    expect(await getDataSourceSchema("ds-target")).toHaveProperty("Backlinks");
+  });
+
+  it.each(["create_database", "update_data_source"] as const)(
+    "invalidates the reciprocal target after %s", async (operation) => {
+      const target = { ...TASKS, id: "ds-target", properties: { Name: { type: "title", title: {} } } };
+      const changed = { ...target, properties: {
+        ...target.properties, Backlinks: { type: "relation", relation: {} },
+      } };
+      notionStub.dataSources.retrieve.mockResolvedValueOnce(target).mockResolvedValueOnce(changed);
+      expect(await getDataSourceSchema("ds-target")).not.toHaveProperty("Backlinks");
+      notionStub.databases.create.mockResolvedValue({ object: "database", id: "db-new" });
+      notionStub.dataSources.update.mockResolvedValue(TASKS);
+      const properties = { Name: { type: "title", title: {} }, Links: {
+        type: "relation", relation: {
+          type: "dual_property", data_source_id: "ds-target",
+          dual_property: { synced_property_name: "Backlinks" },
+        },
+      } };
+      const result = await dispatch(operation, operation === "create_database"
+        ? { parent: { type: "page_id", page_id: "p-1" }, title: "New", properties, verbose: true }
+        : { data_source_id: "ds-tasks", properties, verbose: true });
+      expect(result.ok).toBe(true);
+      expect(await getDataSourceSchema("ds-target")).toHaveProperty("Backlinks");
+      expect(notionStub.dataSources.retrieve).toHaveBeenCalledTimes(2);
+    }
+  );
 });
 
 describe("coerceValue", () => {

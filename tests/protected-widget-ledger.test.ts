@@ -55,6 +55,21 @@ describe("protected Dashboard ledger activation policy", () => {
     expect(parseApprovedWidgetPolicy(Buffer.alloc(8193))).toBeUndefined();
     expect(parseApprovedWidgetPolicy(Buffer.from("{bad json"))).toBeUndefined();
   });
+  it("rejects nil UUIDs at every operator approval and target boundary", () => {
+    const p = approved();
+    const nil = "00000000-0000-0000-0000-000000000000";
+    for (const field of ["approval_id", "workspace_id", "principal_id"] as const) {
+      expect(parseApprovedWidgetPolicy(bytes({ ...p, [field]: nil }))).toBeUndefined();
+      expect(parseApprovedWidgetPolicy(bytes({ ...p, [field]: nil.replace(/-/g, "") })))
+        .toBeUndefined();
+    }
+    expect(parseApprovedWidgetPolicy(bytes({ ...p, allowed_dashboard_view_ids: [nil] })))
+      .toBeUndefined();
+    expect(parseApprovedWidgetPolicy(bytes({ ...p,
+      allowed_dashboard_view_ids: [nil.replace(/-/g, "")],
+    }))).toBeUndefined();
+    expect(getApprovedDashboardWidgetLedger(nil)).toBeUndefined();
+  });
   it("never authorizes arbitrary or syntactically invalid Dashboard IDs", () => {
     expect(getApprovedDashboardWidgetLedger("")).toBeUndefined();
     expect(getApprovedDashboardWidgetLedger("../test")).toBeUndefined();

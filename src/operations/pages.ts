@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { compileScopedMarkdownContext, ScopedMarkdownError } from "../utils/scoped-markdown.js";
+import { selectMarkdownSection, compileScopedMarkdownContext, ScopedMarkdownError } from "../utils/scoped-markdown.js";
 import { isFullPage } from "../utils/notion-sdk-runtime.js";
 import type { PageObjectResponse } from "@notionhq/client";
 import { getClient } from "../services/notion.js";
@@ -22,7 +22,7 @@ import { parseMarkdownToBlocks } from "../markdown/parse.js";
 import { appendBlockTree, nextBlockRequest } from "../utils/write-blocks.js";
 import { PARENT_SCHEMA } from "../schema/page.js";
 import { ICON_SCHEMA } from "../schema/icon.js";
-import { FILE_SCHEMA } from "../schema/file.js";
+import { PAGE_COVER_SCHEMA } from "../schema/page-cover.js";
 import { RICH_TEXT_ITEM_REQUEST_SCHEMA } from "../schema/rich-text.js";
 import {
   asSdk,
@@ -45,7 +45,7 @@ import { normalizeNotionId, notionId } from "../schema/id.js";
 const VERBOSE = z.boolean().optional();
 
 const NOTIFICATIONS = z
-  .object({
+  .strictObject({
     mode: z
       .enum(["default", "silent"])
       .describe("`silent` skips page update, @mention and Person property notifications for this change. `default` is Notion's standard behaviour."),
@@ -138,26 +138,27 @@ const CreatePageParams = z
       .describe(
         "Row properties by name. Under a data_source_id parent plain values are enough: { Status: 'Done', Due: '2026-01-01', Tags: ['a', 'b'], Done: true }."
       ),
-    markdown: z.string().optional().describe("Page body as markdown. When markdown_version is omitted, converted locally to blocks (legacy behavior); when specified, sent to Notion for native Markdown parsing."),
+    markdown: z.string().optional().describe("Page body as GitHub-flavored Markdown (GFM): headings, lists, checkboxes, tables, code. With omitted markdown_version it converts locally to blocks (legacy); with an explicit version it is sent natively to Notion."),
     markdown_version: z.enum(["v1", "v2"]).optional().describe("With markdown only: opt into native Notion Markdown v2 or explicitly use v1 without local GFM conversion."),
+    allow_async: z.boolean().optional().describe("Create from native Markdown asynchronously; requires Markdown, not children or a template."),
     children: z.array(BLOCK_INPUT_SCHEMA).optional().describe("Structured Notion blocks. Mutually exclusive with markdown."),
     template: z
-      .object({
+      .strictObject({
         type: z.enum(["default", "none", "template_id"]).describe("`template_id` to apply a specific template, `default` for the data source's default template, `none` for no template."),
         template_id: notionId().optional().describe("Required when type is 'template_id'. Discover IDs via list_data_source_templates."),
         timezone: z.string().optional().describe("IANA tz (e.g. 'Asia/Hong_Kong') controlling @now/@today resolution inside the template."),
       })
       .optional()
-      .describe("Create the page from a Notion template. The API forbids `markdown`/`children` alongside a template; only data_source_id parents support templates."),
+      .describe("Apply a Notion template instead of explicit body content. Use type=none for no template; this is equivalent to omitting template."),
     icon: ICON_SCHEMA.nullable().optional(),
-    cover: FILE_SCHEMA.nullable().optional(),
+    cover: PAGE_COVER_SCHEMA.nullable().optional(),
     position: z
       .discriminatedUnion("type", [
         z.object({ type: z.literal("page_start") }).strict(),
         z.object({ type: z.literal("page_end") }).strict(),
         z.object({
           type: z.literal("after_block"),
-          after_block: z.object({ id: notionId("block") }),
+          after_block: z.strictObject({ id: notionId("block") }),
         }).strict(),
       ])
       .optional()
@@ -172,11 +173,17 @@ const CreatePageParams = z
   .refine((v) => !(v.markdown_version && v.markdown === undefined), {
     message: "markdown_version requires a markdown body.",
   })
-  .refine((v) => !(v.template !== undefined && (v.markdown !== undefined || v.children !== undefined)), {
+  .refine((v) => !(v.template !== undefined && v.template.type !== "none" && (v.markdown !== undefined || v.children !== undefined)), {
     message: "Pass either a `template` or body content (`markdown`/`children`), not both — the Notion API rejects children alongside a template.",
   })
   .refine((v) => !(v.template?.type === "template_id" && !v.template.template_id), {
     message: "template.template_id is required when template.type is 'template_id'.",
+  })
+  .refine((v) => !(v.template && v.template.type !== "template_id" && v.template.template_id !== undefined), {
+    message: "template.template_id is only valid when template.type is 'template_id'.",
+  })
+  .refine((v) => !(v.allow_async && (v.markdown === undefined || v.template !== undefined || v.children !== undefined)), {
+    message: "allow_async:true requires Markdown without template or children.",
   });
 
 register({
@@ -209,6 +216,7 @@ register({
   },
   rollback: async (data) => {
     if (typeof data !== "object" || data === null) return;
+    if ((data as { object?: string }).object === "async_task") return;
     const id = (data as { id?: string }).id;
     if (!id) return;
     const notion = await getClient();
@@ -309,9 +317,12 @@ register({
     // With an explicit markdown_version, use Notion's native Markdown API
     // rather than round-tripping Notion-flavored v2 through a local GFM parser.
     // Omitted markdown_version preserves the existing block conversion behavior.
-    const children = params.template || params.markdown_version !== undefined
+    // Explicit "none" is the same as omitting a template. Do not send
+    // a template field alongside explicit content in that case.
+    const template = params.template?.type === "none" ? undefined : params.template;
+    const children = template || params.markdown_version !== undefined || params.allow_async
       ? undefined
-      : params.markdown !== undefined
+      : params.markdown
         ? parseMarkdownToBlocks(params.markdown)
         : params.children;
 
@@ -332,10 +343,11 @@ register({
       parent: rowParent,
       properties,
       ...(inline.length ? { children: inline } : {}),
-      ...(params.markdown_version !== undefined
-        ? { markdown: params.markdown!, markdown_version: params.markdown_version }
+      ...(params.markdown_version !== undefined || params.allow_async
+        ? { markdown: params.markdown!, ...(params.markdown_version !== undefined ? { markdown_version: params.markdown_version } : {}) }
         : {}),
-      ...(params.template ? { template: params.template } : {}),
+      ...(params.allow_async ? { allow_async: true } : {}),
+      ...(template ? { template } : {}),
       ...(params.icon !== undefined ? { icon: params.icon } : {}),
       ...(params.cover !== undefined ? { cover: params.cover } : {}),
       ...(params.position !== undefined ? { position: params.position } : {}),
@@ -343,6 +355,9 @@ register({
       ...filterPropertiesQuery(params.filter_properties, !params.verbose),
     };
     const response = await notion.pages.create(asSdk<CreatePageBody>(body));
+    if ((response as { object?: string }).object === "async_task") {
+      return withWarnings({ ok: true, data: response }, warnings);
+    }
     if (tail.length) {
       const failed = await appendBlockTree(notion, response.id, tail, undefined, params.notifications).then(
         () => undefined,
@@ -592,17 +607,17 @@ register({
 
 const UpdatePageParams = z.preprocess(
   wrapTitleShorthandInProperties,
-  z.object({
+  z.strictObject({
     page_id: notionId(),
     properties: z
       .record(z.string(), PROPERTY_VALUE_SCHEMA)
       .optional()
       .describe("Optional property updates (same shorthand/typed format as set_page_properties)."),
     icon: ICON_SCHEMA.nullable().optional().describe("Set or clear (null) page icon (emoji, custom_emoji, native icon, external, or file_upload)."),
-    cover: FILE_SCHEMA.nullable().optional().describe("Set or clear (null) page cover image (external or file_upload)."),
+    cover: PAGE_COVER_SCHEMA.nullable().optional().describe("Set or clear (null) page cover image (external or file_upload)."),
     is_locked: z.boolean().optional().describe("Lock or unlock the page in Notion UI."),
     template: z
-      .object({
+      .strictObject({
         type: z.enum(["default", "template_id"]),
         template_id: notionId().optional(),
         timezone: z.string().optional(),
@@ -646,6 +661,19 @@ register({
     page_id, properties, icon, cover, is_locked, template, erase_content,
     notifications, filter_properties, verbose,
   }) => {
+    // Read modifiers and notification controls alone do not authorize an
+    // empty page PATCH. Reject syntactic no-ops too (empty properties or
+    // erase_content:false), while preserving explicit clear/false values on
+    // other update fields that genuinely request a transition.
+    if (!(properties && Object.keys(properties).length > 0) &&
+        icon === undefined && cover === undefined && is_locked === undefined &&
+        template === undefined && erase_content !== true) {
+      return { ok: false, error: {
+        code: "no_updates",
+        message: "update_page requires at least one page property or presentation change.",
+        fix: "Pass properties, icon, cover, is_locked, template or erase_content; use get_page to read without modifying.",
+      } };
+    }
     if (erase_content === true && destructiveGroupBlocked()) {
       return {
         ok: false,
@@ -1110,6 +1138,14 @@ const GetPageMarkdownParams = z.object({
     .describe("Opt into Notion-flavored Markdown v2; default remains the API's current v1 until migration."),
   include_transcript: z.boolean().optional()
     .describe("Include meeting-note transcripts in the rendered Markdown, if authorized."),
+  heading: z.string().trim().min(1).max(180).optional()
+    .describe("Return a unique top-level Markdown heading section instead of the whole page. Reads Notion once; single payload only, not batchable."),
+  heading_level: z.number().int().min(1).max(6).optional()
+    .describe("Disambiguate a heading by level, 1 through 6."),
+  max_chars: z.number().int().min(1).max(100_000).optional()
+    .describe("Maximum characters returned when heading is specified."),
+}).refine((v) => v.heading !== undefined || (v.heading_level === undefined && v.max_chars === undefined), {
+  message: "heading_level and max_chars require heading.",
 });
 
 /**
@@ -1137,11 +1173,11 @@ register({
   access: "read",
   domain: "pages",
   description:
-    "Return a page's body as Notion-rendered markdown. Server-side conversion; round-trips with update_page_markdown. `truncated: true` or a non-empty `unknown_block_ids` means part of the page is missing from the markdown.",
+    "Return a page's body as Notion-rendered markdown. Optional heading selects a unique top-level section from one API read (no block-revision or attachment-byte proof); heading-scoped reads require a single payload and are rejected before any read inside a batch, including mixed batches; ordinary unscoped batches remain supported. Invalid or ambiguous scope fails closed. `truncated: true` or non-empty `unknown_block_ids` means the page is incomplete.",
   batchable: true,
   schema: GetPageMarkdownParams,
   example: { page_id: "<page-id>" },
-  handler: tryHandler(async ({ page_id, markdown_version, include_transcript }) => {
+  handler: tryHandler(async ({ page_id, markdown_version, include_transcript, heading, heading_level, max_chars }) => {
     const notion = await getClient();
     const response = await notion.pages.retrieveMarkdown({
       page_id,
@@ -1150,15 +1186,35 @@ register({
     });
     const truncated = response.truncated ?? false;
     const unknownBlockIds = response.unknown_block_ids ?? [];
+    let scoped: ReturnType<typeof selectMarkdownSection> | undefined;
+    if (heading !== undefined) {
+      try {
+        scoped = selectMarkdownSection({
+          markdown: response.markdown,
+          // The pinned API requires these completeness fields. Do not use
+          // legacy unscoped defaults as evidence of a complete source.
+          truncated: response.truncated,
+          unknown_block_ids: response.unknown_block_ids,
+          // Optional warnings may be absent, but malformed values must reach
+          // the selector's validation rather than be hidden by a length test.
+          content_warnings: response.warnings,
+        }, heading, heading_level, max_chars);
+      } catch (error) {
+        if (error instanceof ScopedMarkdownError)
+          return { ok: false, error: { code: error.code, message: error.message, fix: error.fix } };
+        throw error;
+      }
+    }
     const warning = incompleteMarkdownWarning(truncated, unknownBlockIds);
     return withWarnings(
       {
         ok: true,
         data: {
           page_id,
-          markdown: response.markdown ?? "",
+          markdown: scoped?.markdown ?? response.markdown ?? "",
           truncated,
           unknown_block_ids: unknownBlockIds,
+          ...(scoped ? { heading_text: scoped.heading_text, heading_level: scoped.heading_level } : {}),
           ...(response.warnings?.length ? { content_warnings: response.warnings } : {}),
         },
       },
@@ -1256,8 +1312,8 @@ const UpdatePageMarkdownParams = z.object({
       z.discriminatedUnion("type", [
         z.object({ type: z.literal("start") }),
         z.object({ type: z.literal("end") }),
-        z.object({ type: z.literal("after_content"), anchor: z.string().min(1) }),
-        z.object({ type: z.literal("before_content"), anchor: z.string().min(1) }),
+        z.object({ type: z.literal("after_content"), anchor: z.string().refine((value) => value.trim().length > 0, "Anchor must contain non-whitespace content.") }),
+        z.object({ type: z.literal("before_content"), anchor: z.string().refine((value) => value.trim().length > 0, "Anchor must contain non-whitespace content.") }),
       ]),
     ]).optional().describe(
       'Use "start"/"end" or { type: "after_content" | "before_content", anchor: "## Exact heading" }. Anchored positions require markdown_version: "v2".'

@@ -23,6 +23,8 @@ RUN --mount=type=cache,id=npm-$TARGETARCH,target=/root/.npm,sharing=locked \
 
 COPY tsconfig.json ./
 COPY src/ ./src/
+# Build-time HTML policy bundling uses the pinned dev-only esbuild and licenses.
+COPY scripts/build-html-policy.mjs ./scripts/build-html-policy.mjs
 RUN npm run build
 
 FROM node:24-alpine@sha256:e67514e5d0f6c46656005e1b693b2ec9d52e80b641307de684d4a015ba7a4eaf AS release

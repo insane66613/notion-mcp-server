@@ -216,7 +216,7 @@ The read/write split lets you approve reads once and keep writes behind a prompt
 { "permissions": { "allow": ["mcp__notion__notion_read", "mcp__notion__notion_describe"] } }
 ```
 
-### Operations menu (50 ops, plus two aliases)
+### Operations menu (83 registered operation names: 81 canonical operations and 2 aliases)
 
 | Area | Operations |
 | --- | --- |
