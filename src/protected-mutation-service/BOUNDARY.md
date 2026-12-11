@@ -2,9 +2,16 @@
 
 The SCM-only Windows executable and `build/protected-mutation-service/native-entry.js`
 are implemented in source and covered by disposable native fixtures.
-Production still requires a separately authorized SCM service, operator-pinned
-bootstrap receipt, dedicated Notion integration, frozen journal and exclusive
-mutation authority. The Node entry reads the fixed approved worker receipt,
+The gateway-side `NotionAwkoyGatewayClient` native helper and fixed-path
+`native-gateway-transport.ts` are also source-implemented. The helper accepts
+no caller-selected pipe, SID, endpoint or credential, requires an assembly-pinned
+`approved-native-gateway-v1.json` operator receipt, and verifies the **actual**
+gateway Windows service token against the distinct approved service SID before
+the native pipe call. An unprovisioned or interactive gateway remains unbound.
+Production still requires two separately authorized SCM identities (gateway
+and worker), both operator-pinned bootstrap receipts, immutable client
+artifacts, a dedicated Notion integration, frozen journal, exclusive mutation
+authority, and native per-request attribution. Neither service is installed. The Node entry reads the fixed approved worker receipt,
 checks credential and history receipts, and opens only preexisting stores.
 Missing authorization fails closed and never invokes Notion writes. The live
 R47b gateway credential must be independently denied protected resource writes

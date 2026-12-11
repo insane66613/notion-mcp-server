@@ -27,7 +27,8 @@ $base = @(
 $cases = @(
     @{ Name = 'NativePipeFixture'; Sources = @('native/protected-mutation-pipe/StdioWorkerChannel.cs', 'tests/native/protected-mutation-pipe/Program.cs'); Marker = 'NATIVE_FIXTURE_PASS=15' },
     @{ Name = 'SuspendedFixture'; Sources = @('tests/native/suspended-custody/SuspendedFixture.cs'); Marker = 'SUSPENDED_FIXTURE_PASS=12' },
-    @{ Name = 'ScmBootstrapFixture'; Sources = @('native/protected-mutation-pipe/ServiceProgram.cs', 'native/protected-mutation-pipe/StdioWorkerChannel.cs', 'tests/native/scm-bootstrap/ServiceBootstrapFixture.cs'); Marker = 'NATIVE_SCM_BOOTSTRAP_FIXTURE_PASS=13'; Main = 'NotionAwkoy.ProtectedMutation.Qa.ServiceBootstrapFixture' }
+    @{ Name = 'ScmBootstrapFixture'; Sources = @('native/protected-mutation-pipe/ServiceProgram.cs', 'native/protected-mutation-pipe/StdioWorkerChannel.cs', 'tests/native/scm-bootstrap/ServiceBootstrapFixture.cs'); Marker = 'NATIVE_SCM_BOOTSTRAP_FIXTURE_PASS=13'; Main = 'NotionAwkoy.ProtectedMutation.Qa.ServiceBootstrapFixture' },
+    @{ Name = 'GatewayClientFixture'; Sources = @('native/protected-gateway-client/GatewayClientProgram.cs', 'tests/native/gateway-client/GatewayClientFixture.cs'); Marker = 'NATIVE_GATEWAY_FIXTURE_PASS=9'; Main = 'NotionAwkoy.ProtectedMutation.Qa.GatewayClientFixture' }
 )
 $runtime = Join-Path $workspace 'Fixture.runtimeconfig.json'
 [IO.File]::WriteAllText($runtime, '{"runtimeOptions":{"tfm":"net9.0","framework":{"name":"Microsoft.NETCore.App","version":"9.0.23"}}}' + "`n", [Text.UTF8Encoding]::new($false))
@@ -56,4 +57,4 @@ foreach ($test in $cases) {
     Write-Output ("SHA256=" + (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash + " " + $test.Name)
 }
 Remove-Item Env:SC_NATIVE_FIXTURE_NODE -ErrorAction SilentlyContinue
-Write-Output 'NATIVE_PROTECTED_ACCEPTANCE_PASS=40'
+Write-Output 'NATIVE_PROTECTED_ACCEPTANCE_PASS=49'

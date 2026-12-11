@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>NotionAwkoyGatewayClient</AssemblyName>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <GatewayReceiptSha256 Condition="'$(GatewayReceiptSha256)' == ''">UNPROVISIONED</GatewayReceiptSha256>
+    <GatewaySourceSha Condition="'$(GatewaySourceSha)' == ''">UNPROVISIONED</GatewaySourceSha>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../protected-mutation-pipe/AuthenticatedPipeHost.cs" Link="AuthenticatedPipeHost.cs" />
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+      <_Parameter1>NotionAwkoyGatewayReceiptSha256</_Parameter1>
+      <_Parameter2>$(GatewayReceiptSha256)</_Parameter2>
+    </AssemblyAttribute>
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+      <_Parameter1>NotionAwkoyGatewaySourceSha</_Parameter1>
+      <_Parameter2>$(GatewaySourceSha)</_Parameter2>
+    </AssemblyAttribute>
+  </ItemGroup>
+</Project>

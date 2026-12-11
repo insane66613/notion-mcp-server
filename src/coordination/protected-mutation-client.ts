@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { createOperatorGatewayTransport } from "./native-gateway-transport.js";
 import { canonicalId, minimalGatewayWidgetIntent, canonicalTypedGatewayWidgetRequest, matchResolvedTypedIntent } from "../protected-mutation-service/protocol.js";
 import type { BatchResult, OperationResult } from "../operations/types.js";
 
@@ -266,8 +267,10 @@ export function createProtectedMutationClient(transport?: ProtectedMutationTrans
   };
 }
 
-// Deliberately unbound until the manager integrates the independently
-// authenticated service-owned IPC. There is no local SDK fallback, env URL,
-// mutable global setter, or caller-selectable transport.
-export const gatewayProtectedMutationClient = createProtectedMutationClient();
+// Bind only when the fixed operator-owned gateway receipt, client binary and
+// Windows service identity exist. Unprovisioned/interactive R47b stays
+// unavailable (not_sent). There is no env URL, mutable global setter, local
+// SDK fallback or request-selected transport.
+export const gatewayProtectedMutationClient =
+  createProtectedMutationClient(createOperatorGatewayTransport());
 
