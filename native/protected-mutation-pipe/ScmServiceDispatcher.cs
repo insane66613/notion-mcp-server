@@ -10,7 +10,7 @@ public static class ScmServiceDispatcher
 {
     public const string ServiceName = "NotionAwkoyDashboardMutation";
     private static int dispatched;
-    public static void Run(Func<Action, CancellationToken, Task> approvedBootstrap)
+    public static void Run(Func<Action<Func<bool>>, CancellationToken, Task> approvedBootstrap)
     {
         ArgumentNullException.ThrowIfNull(approvedBootstrap);
         if (!OperatingSystem.IsWindows() || Interlocked.Exchange(ref dispatched, 1) != 0) throw new InvalidOperationException("SCM dispatcher unavailable");
@@ -19,7 +19,7 @@ public static class ScmServiceDispatcher
     }
     private sealed class Lifetime : IDisposable
     {
-        private readonly Func<Action, CancellationToken, Task> bootstrap;
+        private readonly Func<Action<Func<bool>>, CancellationToken, Task> bootstrap;
         private readonly CancellationTokenSource stop = new();
         private readonly object stateLock = new();
         private readonly ServiceMain main;
@@ -28,7 +28,7 @@ public static class ScmServiceDispatcher
         private uint state = 2; // START_PENDING
         private bool ready;
         private int result;
-        public Lifetime(Func<Action, CancellationToken, Task> bootstrap) { this.bootstrap = bootstrap; main = OnMain; handler = OnControl; }
+        public Lifetime(Func<Action<Func<bool>>, CancellationToken, Task> bootstrap) { this.bootstrap = bootstrap; main = OnMain; handler = OnControl; }
         public void Dispatch()
         {
             var table = new[] { new ServiceTableEntry { Name = ServiceName, Main = main }, new ServiceTableEntry() };
@@ -45,12 +45,22 @@ public static class ScmServiceDispatcher
             if (statusHandle == IntPtr.Zero || !SetServiceStatus(statusHandle, ref status)) throw new Win32Exception(Marshal.GetLastWin32Error(), "SCM status update failed");
             state = next;
         }
-        private void Ready()
+        private void Ready(Func<bool> workerLive)
         {
+            // The actual SCM status transition owns the liveness predicate;
+            // callers cannot announce readiness by a prior stale observation.
             lock (stateLock)
             {
-                if (ready || state != 2 || stop.IsCancellationRequested) throw new InvalidOperationException("SCM ready transition refused");
+                if (ready || state != 2 || stop.IsCancellationRequested || !workerLive())
+                    throw new InvalidOperationException("SCM ready transition refused");
                 Report(4); ready = true;
+                if (!workerLive())
+                {
+                    result = 1;
+                    Report(3, failed: true);
+                    _ = stop.CancelAsync();
+                    throw new InvalidOperationException("SCM worker exited during ready transition");
+                }
             }
         }
         private void OnMain(uint argc, IntPtr argv)

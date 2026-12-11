@@ -13,7 +13,7 @@ internal static class ServiceBootstrapFixture
         bool refused = false;
         try
         {
-            ProtectedServiceBootstrap.RunAsync(() => ready = true, CancellationToken.None)
+            ProtectedServiceBootstrap.RunAsync(_ => ready = true, CancellationToken.None)
                 .GetAwaiter().GetResult();
         }
         catch (InvalidOperationException error) when (
@@ -112,13 +112,29 @@ internal static class ServiceBootstrapFixture
             var announced = false;
             var refusedDeadWorker = false;
             try { ProtectedServiceBootstrap.ConfirmReady(() => dead.CanSend,
-                () => announced = true, CancellationToken.None); }
+                _ => announced = true, CancellationToken.None); }
             catch (InvalidOperationException) { refusedDeadWorker = true; }
             if (!refusedDeadWorker || announced)
                 throw new InvalidOperationException("dead worker incorrectly caused SCM readiness");
             }
         }
-        Console.WriteLine("NATIVE_SCM_BOOTSTRAP_FIXTURE_PASS=10");
+        // Simulate worker death between an earlier liveness check and SCM
+        // transition. The SCM-owned callback checks the predicate inside
+        // the transition instead of trusting its predecessor's observation.
+        var checks = 0;
+        var raceReady = false;
+        var raceRefused = false;
+        try
+        {
+            ProtectedServiceBootstrap.ConfirmReady(
+                () => Interlocked.Increment(ref checks) == 1,
+                live => { if (!live()) throw new InvalidOperationException("worker exited"); raceReady = true; },
+                CancellationToken.None);
+        }
+        catch (InvalidOperationException) { raceRefused = true; }
+        if (!raceRefused || raceReady || checks < 2)
+            throw new InvalidOperationException("ready callback accepted worker death race");
+        Console.WriteLine("NATIVE_SCM_BOOTSTRAP_FIXTURE_PASS=11");
         return 0;
     }
 }

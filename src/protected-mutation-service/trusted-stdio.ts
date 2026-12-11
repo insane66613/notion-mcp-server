@@ -4,6 +4,17 @@ import { isUnifiedGatewayFrameHandler, type createUnifiedGatewayFrameHandler } f
 
 const MAX_HOST_FRAME = 16 * 1024;
 const SID = /^S-1-(?:[0-9]+-){1,15}[0-9]+$/;
+const SOURCE_SHA = /^[a-f0-9]{40}$/;
+const DIGEST = /^[a-f0-9]{64}$/;
+const PROBE = '{"version":1,"operation":"native_bootstrap_probe"}';
+
+// This proof can only come from operator-verified service bootstrap, not IPC.
+// It does not contain or expose the Notion credential itself.
+export type NativeBootstrapProof = Readonly<{
+  gatewaySid: string; sourceSha: string; ledgerSha256: string;
+  credentialReceiptSha256: string; exclusiveNativeWorker: true;
+}>;
+export type NativeBootstrapCheck = () => Promise<NativeBootstrapProof>;
 
 // Only the immutable native service host may construct these private frames.
 // This is inherited anonymous stdio, NOT a public socket or an authorization
@@ -11,7 +22,8 @@ const SID = /^S-1-(?:[0-9]+-){1,15}[0-9]+$/;
 // identity with independently verified credentials and ledger. No standalone
 // production executable or environment-selected credential fallback is supplied.
 export async function runTrustedStdioWorker(input: Readable, output: Writable,
-  handle: ReturnType<typeof createUnifiedGatewayFrameHandler>): Promise<void> {
+  handle: ReturnType<typeof createUnifiedGatewayFrameHandler>,
+  bootstrap?: NativeBootstrapCheck): Promise<void> {
   if(!isUnifiedGatewayFrameHandler(handle))throw Error("unified authority required");
   let pending = Buffer.alloc(0);
   for await (const chunk of input) {
@@ -31,7 +43,22 @@ export async function runTrustedStdioWorker(input: Readable, output: Writable,
     const frame = Buffer.from(envelope.frame_b64, "base64");
     if (!frame.length || frame.length > MAX_MUTATION_FRAME_BYTES || frame.toString("base64") !== envelope.frame_b64) throw Error("host frame invalid");
     pending = Buffer.alloc(0);
-    const reply = await handle({ transport: "windows_named_pipe", remote: false, sid: envelope.gateway_sid }, frame);
+    let reply: unknown;
+    if (frame.toString("utf8") === PROBE) {
+      // The SCM host may probe twice. This read-only path never calls Notion.
+      if (!bootstrap) throw Error("native worker not provisioned");
+      const proof = await bootstrap();
+      if (!proof || proof.gatewaySid !== envelope.gateway_sid || !SID.test(proof.gatewaySid) ||
+          !SOURCE_SHA.test(proof.sourceSha) || !DIGEST.test(proof.ledgerSha256) ||
+          !DIGEST.test(proof.credentialReceiptSha256) || proof.exclusiveNativeWorker !== true)
+        throw Error("native bootstrap proof unavailable");
+      reply = { version: 1, kind: "native_bootstrap_verified",
+        source_sha: proof.sourceSha, ledger_sha256: proof.ledgerSha256,
+        credential_receipt_sha256: proof.credentialReceiptSha256,
+        exclusive_native_worker: true };
+    } else {
+      reply = await handle({ transport: "windows_named_pipe", remote: false, sid: envelope.gateway_sid }, frame);
+    }
     if (!reply) throw Error("worker reply unavailable");
     const payload = Buffer.from(JSON.stringify(reply));
     if (!payload.length || payload.length > MAX_MUTATION_FRAME_BYTES) throw Error("worker reply bounds");

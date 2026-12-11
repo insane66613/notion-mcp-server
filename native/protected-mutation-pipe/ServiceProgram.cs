@@ -89,15 +89,38 @@ internal static class ProtectedServiceBootstrap
     }
     // Positive liveness is required immediately on both sides of SCM ready.
     // A prior successful reply or an unclosed job is never readiness proof.
-    internal static void ConfirmReady(Func<bool> isLive, Action ready, CancellationToken stop)
+    internal static void ConfirmReady(Func<bool> isLive, Action<Func<bool>> ready, CancellationToken stop)
     {
         if (stop.IsCancellationRequested || !isLive())
             throw new InvalidOperationException("bootstrap worker not live before SCM ready");
-        ready();
+        ready(isLive);
         if (stop.IsCancellationRequested || !isLive())
             throw new InvalidOperationException("bootstrap worker lost after SCM ready");
     }
-    public static async Task RunAsync(Action ready, CancellationToken stop)
+    internal static void VerifyProbeReply(byte[] response, ApprovedWorkerRuntime approved)
+    {
+        using var body = JsonDocument.Parse(response);
+        var root = body.RootElement;
+        if (root.ValueKind != JsonValueKind.Object ||
+            !root.TryGetProperty("version", out var version) || version.GetInt32() != 1 ||
+            !root.TryGetProperty("kind", out var kind) || kind.GetString() != "native_bootstrap_verified" ||
+            !root.TryGetProperty("source_sha", out var source) || source.GetString() != approved.SourceSha ||
+            !root.TryGetProperty("ledger_sha256", out var ledger) || ledger.GetString() != approved.LedgerSha256 ||
+            !root.TryGetProperty("credential_receipt_sha256", out var credential) ||
+                credential.GetString() != approved.CredentialReceiptSha256 ||
+            !root.TryGetProperty("exclusive_native_worker", out var exclusive) ||
+                exclusive.ValueKind != JsonValueKind.True)
+            throw new InvalidOperationException("native provider and journal bootstrap unverified");
+    }
+    private static async Task VerifyProbeAsync(StdioWorkerChannel child,
+        ApprovedWorkerRuntime approved, CancellationToken stop)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        VerifyProbeReply(await child.InvokeAsync(approved.GatewaySid, Probe, deadline.Token), approved);
+        if (!child.CanSend) throw new InvalidOperationException("native worker dead after probe");
+    }
+    public static async Task RunAsync(Action<Func<bool>> ready, CancellationToken stop)
     {
         ArgumentNullException.ThrowIfNull(ready);
         var approved = ReadPinnedOperatorReceipt();
@@ -112,37 +135,53 @@ internal static class ProtectedServiceBootstrap
         pinned.PinFile(approved.ScriptPath, approved.ScriptSha256);
         pinned.PinDirectory(approved.WorkingDirectory);
         using var child = new StdioWorkerChannel(approved.NodePath, approved.ScriptPath, approved.WorkingDirectory);
+        using var workerLost = new CancellationTokenSource();
+        using var active = CancellationTokenSource.CreateLinkedTokenSource(stop, workerLost.Token);
+        // Observe a dead worker even while the public named pipe is idle.
+        // Cancellation makes the SCM service fail, not fail over to the old writer.
+        var monitor = Task.Run(async () =>
+        {
+            try
+            {
+                while (!active.IsCancellationRequested)
+                {
+                    if (!child.CanSend)
+                    {
+                        if (!stop.IsCancellationRequested) workerLost.Cancel();
+                        return;
+                    }
+                    await Task.Delay(20, active.Token);
+                }
+            }
+            catch (OperationCanceledException) { }
+        });
         try
         {
-            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
-            deadline.CancelAfter(TimeSpan.FromSeconds(15));
-            var response = await child.InvokeAsync(approved.GatewaySid, Probe, deadline.Token);
-            using var body = JsonDocument.Parse(response);
-            var root = body.RootElement;
-            if (root.ValueKind != JsonValueKind.Object ||
-                !root.TryGetProperty("version", out var version) || version.GetInt32() != 1 ||
-                !root.TryGetProperty("kind", out var kind) || kind.GetString() != "native_bootstrap_verified" ||
-                !root.TryGetProperty("source_sha", out var source) || source.GetString() != approved.SourceSha ||
-                !root.TryGetProperty("ledger_sha256", out var ledger) || ledger.GetString() != approved.LedgerSha256 ||
-                !root.TryGetProperty("credential_receipt_sha256", out var credential) ||
-                    credential.GetString() != approved.CredentialReceiptSha256 ||
-                !root.TryGetProperty("exclusive_native_worker", out var exclusive) ||
-                    exclusive.ValueKind != JsonValueKind.True)
-                throw new InvalidOperationException("native provider and journal bootstrap unverified");
+            await VerifyProbeAsync(child, approved, active.Token);
             using var host = new AuthenticatedPipeHost(approved.ServiceSid, approved.GatewaySid);
-            ConfirmReady(() => child.CanSend, ready, stop);
-            while (!stop.IsCancellationRequested)
+            // The first successful reply is not a readiness witness. A fresh,
+            // bounded non-mutating probe must complete after pipe creation.
+            await VerifyProbeAsync(child, approved, active.Token);
+            ConfirmReady(() => !active.IsCancellationRequested && child.CanSend, ready, active.Token);
+            while (!active.IsCancellationRequested)
             {
                 if (!child.CanSend) throw new InvalidOperationException("native worker no longer runnable");
                 await host.ServeOneAsync(
                     (sid, payload, cancellation) => child.InvokeAsync(sid, payload, cancellation),
-                    stop);
+                    active.Token);
             }
+            if (workerLost.IsCancellationRequested)
+                throw new InvalidOperationException("SCM native worker exited");
         }
         catch
         {
             // No fallback request routing. Unknown child state remains HOLD.
             throw;
+        }
+        finally
+        {
+            active.Cancel();
+            await monitor;
         }
     }
 }

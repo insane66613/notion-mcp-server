@@ -51,7 +51,10 @@ try {
       allowTrustedHtml:true,approvedRequestFingerprints:["a".repeat(64)],approvedPrimitives:["upload_file","append_blocks"]},
     credential:"synthetic-fixture-only",timeoutMs:1000});
   const transport=createUnifiedGatewayFrameHandler(handler,composite);
-  await runTrustedStdioWorker(process.stdin,process.stdout,transport);
+  const bootstrap = Object.freeze({gatewaySid:sid,sourceSha:"1".repeat(40),
+    ledgerSha256:"2".repeat(64),credentialReceiptSha256:"3".repeat(64),
+    exclusiveNativeWorker:true});
+  await runTrustedStdioWorker(process.stdin,process.stdout,transport,async()=>bootstrap);
 } finally {
   gate.admission.close();composites.store.close();keys.store.close();widget.ledger.close();
   writeFileSync(path.join(dir,"fixture-receipt.json"),JSON.stringify({calls,pid:process.pid,unified:true}),{flag:"wx"});

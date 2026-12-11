@@ -63,6 +63,18 @@ var channel = new StdioWorkerChannel(nodePath, workerScript, root);
 using (var server = NativePipe.CreateServer(name, sid, sid))
 using (channel)
 {
+    var probe = System.Text.Encoding.UTF8.GetBytes("{\"version\":1,\"operation\":\"native_bootstrap_probe\"}");
+    async Task ProbeReadOnly() {
+        var proof = await channel.InvokeAsync("S-1-5-80-100-200-300-400-500", probe, timeout.Token);
+        using var body = System.Text.Json.JsonDocument.Parse(proof);
+        Check(body.RootElement.GetProperty("kind").GetString() == "native_bootstrap_verified" &&
+              body.RootElement.GetProperty("source_sha").GetString() == new string('1', 40) &&
+              body.RootElement.GetProperty("ledger_sha256").GetString() == new string('2', 64) &&
+              body.RootElement.GetProperty("credential_receipt_sha256").GetString() == new string('3', 64) &&
+              body.RootElement.GetProperty("exclusive_native_worker").GetBoolean(),
+              "read-only pinned native bootstrap protocol attested");
+    }
+    await ProbeReadOnly(); await ProbeReadOnly();
     async Task<byte[]> Handler(string actual, byte[] frame, CancellationToken stop) {
         if (actual != sid) throw new UnauthorizedAccessException("fixture peer mismatch");
         return await channel.InvokeAsync("S-1-5-80-100-200-300-400-500", frame, stop);

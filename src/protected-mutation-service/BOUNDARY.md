@@ -1,10 +1,14 @@
-# Protected Dashboard mutation service — source-only / NOT ENABLED
+# Protected Dashboard mutation service — native entry implemented / NOT ENABLED
 
-Lane A reuses DashboardWidgetReceipts and executeWidgetCreate. No SCM
-registration, listener, credential read, ACL changes or live Notion writes.
-This source is deliberately not wired into production. The current gateway's
-general-purpose credential can bypass a local pipe; a new process alone does
-not isolate provider authority.
+The SCM-only Windows executable and `build/protected-mutation-service/native-entry.js`
+are implemented in source and covered by disposable native fixtures.
+Production still requires a separately authorized SCM service, operator-pinned
+bootstrap receipt, dedicated Notion integration, frozen journal and exclusive
+mutation authority. The Node entry reads the fixed approved worker receipt,
+checks credential and history receipts, and opens only preexisting stores.
+Missing authorization fails closed and never invokes Notion writes. The live
+R47b gateway credential must be independently denied protected resource writes
+before the worker is enabled; source tests are not production acceptance.
 
 ## Required Windows host and custody
 
