@@ -10,6 +10,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot 'Pr39-ScmIdentityChecks.ps1')
 
 # READ ONLY. SCM configuration and path existence are evidence, not operator
 # authorization, credential possession, or live provider acceptance.
@@ -44,6 +45,7 @@ function ServiceStatus([string] $name) {
             nameConfigured = $false
             installed = $false
             distinctVirtualIdentity = $false
+            serviceSidType = 'UNKNOWN'
             serviceSidTypeKnown = $false
             running = $false
         }
@@ -54,6 +56,7 @@ function ServiceStatus([string] $name) {
             nameConfigured = $true
             installed = $false
             distinctVirtualIdentity = $false
+            serviceSidType = 'UNKNOWN'
             serviceSidTypeKnown = $false
             running = $false
         }
@@ -63,14 +66,16 @@ function ServiceStatus([string] $name) {
     $virtual = $svc.StartName -ieq $expectedVirtualAccount
     # SCM SID type is diagnostic only. The child TokenUser must still be
     # independently attested by native service-process tests.
-    $sidOutput = @(& sc.exe qsidtype $name 2>$null)
-    $sidKnown = $LASTEXITCODE -eq 0 -and
-        [bool](@($sidOutput | Where-Object { $_ -match 'SERVICE_SID_TYPE_(UNRESTRICTED|RESTRICTED)' }).Count)
+    $sidOutput = (& sc.exe qsidtype $name 2>$null) | Out-String
+    $sidType = if ($LASTEXITCODE -eq 0) {
+        ConvertFrom-Pr39ScmSidType -Text $sidOutput
+    } else { 'UNKNOWN' }
     return [ordered]@{
         nameConfigured = $true
         installed = $true
         distinctVirtualIdentity = [bool]$virtual
-        serviceSidTypeKnown = [bool]$sidKnown
+        serviceSidType = $sidType
+        serviceSidTypeKnown = ($sidType -ne 'UNKNOWN')
         running = ($svc.State -eq 'Running')
     }
 }
@@ -78,12 +83,14 @@ $worker = ServiceStatus $workerServiceName
 $gateway = ServiceStatus $GatewayServiceName
 $distinctNames = $GatewayServiceName -ne '' -and $GatewayServiceName -ine $workerServiceName
 $requiredArtifacts = @($artifactStatus.Values | Where-Object { -not $_ }).Count -eq 0
-$scmProvisioned = $worker.installed -and $gateway.installed -and
-    $worker.distinctVirtualIdentity -and $gateway.distinctVirtualIdentity -and
-    $worker.serviceSidTypeKnown -and $gateway.serviceSidTypeKnown -and $distinctNames
+$scmProvisioned = Test-Pr39ScmIdentityProvisioned -Worker $worker -Gateway $gateway -DistinctNames $distinctNames
 $blocks = [System.Collections.Generic.List[string]]::new()
 if (-not $distinctNames) { $blocks.Add('approved_distinct_gateway_service_name_unavailable') }
 if (-not $scmProvisioned) { $blocks.Add('distinct_scm_virtual_service_identities_not_proven') }
+if (($worker.installed -and $worker.serviceSidType -ne 'RESTRICTED') -or
+    ($gateway.installed -and $gateway.serviceSidType -ne 'RESTRICTED')) {
+    $blocks.Add('scm_service_sid_type_not_restricted')
+}
 if (-not $requiredArtifacts) { $blocks.Add('approved_native_artifacts_not_present') }
 # SCM metadata cannot prove credential isolation, signed operator approval,
 # actual runtime TokenUser, provider exclusion, or unresolved-send handling.
