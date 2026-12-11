@@ -263,6 +263,40 @@ describe("strict production transport authority",()=>{
       await expect(runTrustedStdioWorker(Readable.from([]),new PassThrough(),trusted)).resolves.toBeUndefined();
     }finally{f.dispose();}
   });
+  it("refuses every malformed native bootstrap probe before protected mutation dispatch",async()=>{
+    const f=setup();try{
+      const trusted=createUnifiedGatewayFrameHandler(f.widgetHandler(f.gate),f.compositeHandler(f.gate));
+      const sid=peer.sid;
+      const pack=(frame:string)=>{
+        const raw=Buffer.from(JSON.stringify({version:1,gateway_sid:sid,frame_b64:Buffer.from(frame).toString("base64")}));
+        const header=Buffer.alloc(4);header.writeUInt32LE(raw.length,0);
+        return Buffer.concat([header,raw]);
+      };
+      const bad=[
+        '{"version":1,"operation":"native_bootstrap_probe"}',
+        '{"version":1,"operation":"native_bootstrap_probe","challenge":"'+ "A".repeat(64)+'"}',
+        '{"version":1,"operation":"native_bootstrap_probe","challenge":"'+ "a".repeat(63)+'"}',
+        '{"version":1,"operation":"native_bootstrap_probe","challenge":"'+ "a".repeat(64)+'","extra":true}',
+        '{"operation":"native_bootstrap_probe","version":1,"challenge":"'+ "a".repeat(64)+'"}',
+        '{"version":1,"operation":"native_bootstrap_probe",}',
+      ];
+      for(const invalid of bad){
+        await expect(runTrustedStdioWorker(Readable.from([pack(invalid)]),new PassThrough(),trusted))
+          .rejects.toThrow("native bootstrap probe invalid");
+      }
+      const challenge="b".repeat(64), output=new PassThrough(),proof=vi.fn(async()=>({
+        gatewaySid:sid,sourceSha:"1".repeat(40),ledgerSha256:"2".repeat(64),
+        credentialReceiptSha256:"3".repeat(64),startupEpoch:"4".repeat(32),
+        exclusiveNativeWorker:true as const,
+      }));
+      const valid='{"version":1,"operation":"native_bootstrap_probe","challenge":"'+challenge+'"}';
+      await runTrustedStdioWorker(Readable.from([pack(valid)]),output,trusted,proof);
+      const encoded=output.read() as Buffer,body=JSON.parse(encoded.subarray(4).toString());
+      expect(encoded.readUInt32LE(0)).toBe(encoded.length-4);
+      expect(body).toMatchObject({kind:"native_bootstrap_verified",challenge,worker_epoch:"4".repeat(32)});
+      expect(proof).toHaveBeenCalledTimes(1);
+    }finally{f.dispose();}
+  });
   it("settles a quarantined owner only after an independently VERIFIED exact child widget",()=>{
     const f=setup();try{
       const old=f.gate.admit(scope,"recover-widget","create_view",fp.fingerprint.sha256)!;

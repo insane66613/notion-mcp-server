@@ -46,7 +46,12 @@ export async function runTrustedStdioWorker(input: Readable, output: Writable,
     if (!frame.length || frame.length > MAX_MUTATION_FRAME_BYTES || frame.toString("base64") !== envelope.frame_b64) throw Error("host frame invalid");
     pending = Buffer.alloc(0);
     let reply: unknown;
-    const probe = CHALLENGED_PROBE.exec(frame.toString("utf8"));
+    const requestText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(frame);
+    const probe = CHALLENGED_PROBE.exec(requestText);
+    // Any malformed attempt at the reserved native control operation
+    // is a transport error, never a mutation-capable gateway frame.
+    if (!probe && requestText.includes("native_bootstrap_probe"))
+      throw Error("native bootstrap probe invalid");
     if (probe) {
       // Distinct native challenges defeat a cached earlier startup response.
       // The proof is recomputed here, without invoking a provider mutation.
