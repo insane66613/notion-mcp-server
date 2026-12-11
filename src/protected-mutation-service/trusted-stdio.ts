@@ -50,8 +50,19 @@ export async function runTrustedStdioWorker(input: Readable, output: Writable,
     const probe = CHALLENGED_PROBE.exec(requestText);
     // Any malformed attempt at the reserved native control operation
     // is a transport error, never a mutation-capable gateway frame.
-    if (!probe && requestText.includes("native_bootstrap_probe"))
-      throw Error("native bootstrap probe invalid");
+    if (!probe) {
+      // Escaped JSON operation names must not evade the reserved namespace.
+      let reserved = requestText.includes("native_bootstrap_probe");
+      if (!reserved) {
+        try {
+          const candidate: unknown = JSON.parse(requestText);
+          reserved = !!candidate && typeof candidate === "object" &&
+            !Array.isArray(candidate) &&
+            (candidate as Record<string, unknown>).operation === "native_bootstrap_probe";
+        } catch { /* Malformed non-probe JSON remains a normal refused frame. */ }
+      }
+      if (reserved) throw Error("native bootstrap probe invalid");
+    }
     if (probe) {
       // Distinct native challenges defeat a cached earlier startup response.
       // The proof is recomputed here, without invoking a provider mutation.

@@ -279,6 +279,7 @@ describe("strict production transport authority",()=>{
         '{"version":1,"operation":"native_bootstrap_probe","challenge":"'+ "a".repeat(64)+'","extra":true}',
         '{"operation":"native_bootstrap_probe","version":1,"challenge":"'+ "a".repeat(64)+'"}',
         '{"version":1,"operation":"native_bootstrap_probe",}',
+        String.raw`{"version":1,"operation":"native_bootstrap_\u0070robe","challenge":"${"a".repeat(64)}"}`,
       ];
       for(const invalid of bad){
         await expect(runTrustedStdioWorker(Readable.from([pack(invalid)]),new PassThrough(),trusted))
