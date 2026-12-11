@@ -222,13 +222,13 @@ register({
     };
     const response = await notion.dataSources.update(asSdk<UpdateDataSourceBody>(body))
       .finally(() => {
-        forgetDataSourceSchema(data_source_id);
-        forgetReciprocalRelationTargets(properties);
+        forgetDataSourceSchema(data_source_id, notion);
+        forgetReciprocalRelationTargets(properties, notion);
       });
     // The property schema may just have changed; the write and filter paths
     // read it from the cache.
-    if (response && isFullDataSource(response)) rememberDataSourceSchema(response);
-    else forgetDataSourceSchema(data_source_id);
+    if (response && isFullDataSource(response)) rememberDataSourceSchema(response, notion);
+    else forgetDataSourceSchema(data_source_id, notion);
     return { ok: true, data: slimDataSource(response, verbose ?? false) };
   }),
 });

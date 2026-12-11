@@ -147,6 +147,19 @@ describe("P0 interactive HTML blocks lifecycle", () => {
 });
 
 describe("P0 native layout convenience operations & linked database helper", () => {
+  it.each(["create_tab_container", "create_column_layout"] as const)(
+    "rejects contradictory position and after before any provider mutation: %s", async (operation) => {
+      const payload = operation === "create_tab_container"
+        ? { parent_id: PAGE, tabs: [{ label: "Overview" }] }
+        : { parent_id: PAGE, columns: [{ markdown: "First" }, { markdown: "Second" }] };
+      const result = await dispatch(operation, {
+        ...payload, position: "start", after: PAGE,
+      });
+      expect(result).toMatchObject({ ok: false });
+      expect(notionStub.blocks.children.append).not.toHaveBeenCalled();
+    }
+  );
+
   it("builds native tabs, asymmetric columns, callouts, toggles, synced blocks, mermaid, equations, and linked DBs", async () => {
     notionStub.blocks.children.append.mockResolvedValue({ results: [{ id: "blk-lay-1", type: "tab" }] });
     notionStub.blocks.update.mockResolvedValue({ id: "tab-p1", type: "paragraph" });
@@ -393,6 +406,45 @@ describe("P1 visual component registry, dashboard compiler, relations, and visua
         edges: [{ source: "row-1", target: "ex-1", label: "Exhibits" }],
       },
     });
+  });
+
+  it.each([
+    ["non-list response", { object: "property_item", results: [], has_more: false }, "invalid_relation_page"],
+    ["missing continuation", { object: "list", results: [], has_more: true, next_cursor: null }, "missing_or_repeated_cursor"],
+    ["malformed relation", { object: "list", results: [{}], has_more: false }, "invalid_relation_item"],
+  ])("does not report incomplete relation evidence as complete: %s", async (_label, page, reason) => {
+    notionStub.dataSources.retrieve.mockResolvedValue({ id: "ds-rel", properties: {} });
+    notionStub.pages.retrieve.mockResolvedValue({
+      id: "p-row", properties: {
+        Exhibits: { id: "ex_id", type: "relation", relation: [], has_more: true },
+      },
+    });
+    notionStub.pages.properties.retrieve.mockResolvedValue(page);
+    const result = await dispatch("inspect_relations", { data_source_id: "ds-rel", page_id: "p-row" });
+    expect(result).toMatchObject({
+      ok: true, data: { page_relations: { Exhibits: {
+        status: "truncated", has_more: true, error: reason,
+      } } },
+    });
+  });
+
+  it("rejects repeated relation cursors without completing or replaying", async () => {
+    notionStub.dataSources.retrieve.mockResolvedValue({ id: "ds-rel", properties: {} });
+    notionStub.pages.retrieve.mockResolvedValue({
+      id: "p-row", properties: {
+        Exhibits: { id: "ex_id", type: "relation", relation: [], has_more: true },
+      },
+    });
+    notionStub.pages.properties.retrieve
+      .mockResolvedValueOnce({ object: "list", results: [{ relation: { id: "ex-1" } }], has_more: true, next_cursor: "cursor-1" })
+      .mockResolvedValueOnce({ object: "list", results: [], has_more: true, next_cursor: "cursor-1" });
+    const result = await dispatch("inspect_relations", { data_source_id: "ds-rel", page_id: "p-row" });
+    expect(result).toMatchObject({
+      ok: true, data: { page_relations: { Exhibits: {
+        status: "truncated", ids: ["ex-1"], has_more: true, error: "missing_or_repeated_cursor",
+      } } },
+    });
+    expect(notionStub.pages.properties.retrieve).toHaveBeenCalledTimes(2);
   });
 
   it("rejects implicit or falsely signed refresh events and exposes process-only state", async () => {

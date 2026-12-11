@@ -47,6 +47,9 @@ register({
     position: z.enum(["start", "end"]).optional(),
     after: notionId("block").optional(),
     verbose: VERBOSE,
+  }).refine((input) => input.position === undefined || input.after === undefined, {
+    path: ["after"],
+    message: "position and after cannot be supplied together.",
   }),
   example: {
     parent_id: "<page-id>",
@@ -168,6 +171,9 @@ register({
     position: z.enum(["start", "end"]).optional(),
     after: notionId("block").optional(),
     verbose: VERBOSE,
+  }).refine((input) => input.position === undefined || input.after === undefined, {
+    path: ["after"],
+    message: "position and after cannot be supplied together.",
   }),
   example: {
     parent_id: "<page-id>",

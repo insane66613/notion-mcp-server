@@ -104,8 +104,10 @@ register({
         }
         try {
           const collected: string[] = [];
+          const seenCursors = new Set<string>();
           let cursor: string | undefined;
-          let more = true;
+          let incompleteReason: string | undefined;
+          let upstreamHasMore = false;
           do {
             const itemRes = (await notion.pages.properties.retrieve({
               page_id,
@@ -118,18 +120,36 @@ register({
               has_more?: boolean;
               next_cursor?: string | null;
             };
-            if (itemRes.object !== "list") break;
-            for (const row of itemRes.results ?? []) {
-              if (row.relation?.id) collected.push(row.relation.id);
+            if (itemRes.object !== "list" || !Array.isArray(itemRes.results) ||
+                typeof itemRes.has_more !== "boolean") {
+              incompleteReason = "invalid_relation_page";
+              break;
             }
-            more = Boolean(itemRes.has_more && itemRes.next_cursor && collected.length < max_items_per_relation);
-            cursor = itemRes.next_cursor ?? undefined;
-          } while (more);
-          const capped = collected.length >= max_items_per_relation && Boolean(cursor);
+            for (const row of itemRes.results) {
+              if (typeof row?.relation?.id !== "string" || !row.relation.id.trim()) {
+                incompleteReason = "invalid_relation_item";
+                break;
+              }
+              collected.push(row.relation.id);
+            }
+            if (incompleteReason) break;
+            upstreamHasMore = itemRes.has_more;
+            if (!upstreamHasMore || collected.length >= max_items_per_relation) break;
+            const next = itemRes.next_cursor;
+            if (typeof next !== "string" || !next.trim() || seenCursors.has(next)) {
+              incompleteReason = "missing_or_repeated_cursor";
+              break;
+            }
+            seenCursors.add(next);
+            cursor = next;
+          } while (true);
+          const capped = upstreamHasMore && collected.length >= max_items_per_relation;
+          const truncated = capped || incompleteReason !== undefined;
           pageRelations[name] = {
-            status: collected.length === 0 ? "empty" : capped ? "truncated" : "complete",
+            status: truncated ? "truncated" : collected.length === 0 ? "empty" : "complete",
             ids: collected,
-            has_more: capped,
+            has_more: truncated,
+            ...(incompleteReason ? { error: incompleteReason } : {}),
           };
         } catch (err) {
           pageRelations[name] = {

@@ -179,7 +179,7 @@ register({
       ...(params.cover !== undefined ? { cover: params.cover } : {}),
     };
     const response = await notion.databases.create(asSdk<CreateDatabaseBody>(body))
-      .finally(() => forgetReciprocalRelationTargets(params.properties));
+      .finally(() => forgetReciprocalRelationTargets(params.properties, notion));
     return { ok: true, data: slimDatabase(response, params.verbose ?? false) };
   }),
 });

@@ -18,7 +18,8 @@ vi.mock("../src/services/notion.js", () => ({
 
 import { initOperations } from "../src/operations/index.js";
 import { dispatch } from "../src/dispatch/index.js";
-import { clearSchemaCache, getDataSourceSchema } from "../src/services/schema-cache.js";
+import { clearSchemaCache, getDataSourceSchema, forgetDataSourceSchema } from "../src/services/schema-cache.js";
+import { bindClientAuthorization } from "../src/services/client-partition.js";
 import { coerceProperties, coerceValue } from "../src/schema/property-shorthand.js";
 import { DATABASE_PROPERTY_SCHEMA } from "../src/schema/database.js";
 
@@ -61,6 +62,27 @@ beforeEach(() => {
     if (typeof group === "function") group.mockReset();
     else for (const fn of Object.values(group)) (fn as ReturnType<typeof vi.fn>).mockReset();
   }
+});
+
+describe("authorization-partitioned data-source schema cache", () => {
+  it("never serves credential A schema to B and invalidates only the active partition", async () => {
+    const a = { ...TASKS, properties: { Task: { type: "title", title: {} } } };
+    const b = { ...TASKS, properties: { Alternate: { type: "rich_text", rich_text: {} } } };
+    notionStub.dataSources.retrieve.mockResolvedValueOnce(a).mockResolvedValueOnce(b)
+      .mockResolvedValueOnce(b);
+    bindClientAuthorization(notionStub, "synthetic-account-A");
+    expect(await getDataSourceSchema("ds-tasks")).toHaveProperty("Task");
+    bindClientAuthorization(notionStub, "synthetic-account-B");
+    expect(await getDataSourceSchema("ds-tasks")).toHaveProperty("Alternate");
+    expect(await getDataSourceSchema("ds-tasks")).not.toHaveProperty("Task");
+    forgetDataSourceSchema("ds-tasks", notionStub);
+    bindClientAuthorization(notionStub, "synthetic-account-A");
+    expect(await getDataSourceSchema("ds-tasks")).toHaveProperty("Task");
+    expect(notionStub.dataSources.retrieve).toHaveBeenCalledTimes(2);
+    bindClientAuthorization(notionStub, "synthetic-account-B");
+    expect(await getDataSourceSchema("ds-tasks")).toHaveProperty("Alternate");
+    expect(notionStub.dataSources.retrieve).toHaveBeenCalledTimes(3);
+  });
 });
 
 describe("reciprocal relation target cache", () => {
