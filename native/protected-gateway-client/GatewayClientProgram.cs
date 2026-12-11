@@ -18,6 +18,10 @@ public static class GatewayClientProgram
     private static readonly string ApprovedExecutable = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
         "SanityCloud", "NotionAwkoy", "gateway", "NotionAwkoyGatewayClient.exe");
+    // Assembly source SHA is descriptive provenance supplied by the build.
+    // It is NOT proof of Git ancestry or sufficient execution authority.
+    // The independent operator's exact-binary artifact digest and protected
+    // ACL are the activation authority. No receipt is self-authorizing.
     private static string? Metadata(string key) => typeof(GatewayClientProgram).Assembly
         .GetCustomAttributes<AssemblyMetadataAttribute>()
         .SingleOrDefault(a => a.Key == key)?.Value;

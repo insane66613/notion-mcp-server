@@ -18,6 +18,9 @@ const MAX_NATIVE_FRAME = MAX_MUTATION_FRAME_BYTES + 4;
 type GatewayApproval = Readonly<{SourceSha:string;ServiceSid:string;GatewaySid:string}>;
 export type GatewayArtifactManifest = Readonly<{
   schema:"notionawkoy-gateway-artifacts-v1";
+  // Exact operator-approved binary SHA256 is the executable authority.
+  // The source_sha field is an operator provenance assertion, not a proof.
+  approval_model:"exact_binary_only";
   source_sha:string;gateway_sid:string;worker_sid:string;
   gateway_receipt_sha256:string;client_sha256:string;
   package_kind:"framework-dependent-single-file";
@@ -29,6 +32,7 @@ export function verifyGatewayArtifactManifest(
   approval:GatewayApproval, manifest:GatewayArtifactManifest,
   receipt:Buffer, clientExe:Buffer):boolean {
   return manifest?.schema==="notionawkoy-gateway-artifacts-v1"&&
+    manifest.approval_model==="exact_binary_only"&&
     manifest.package_kind==="framework-dependent-single-file"&&
     SOURCE_SHA.test(approval.SourceSha)&&
     SERVICE_SID.test(approval.GatewaySid)&&SERVICE_SID.test(approval.ServiceSid)&&

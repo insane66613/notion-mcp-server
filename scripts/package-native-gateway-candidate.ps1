@@ -67,7 +67,9 @@ if ((& git -C $root rev-parse HEAD).Trim() -cne $sha -or
 [ordered]@{
     schema = 'notionawkoy-gateway-source-candidate-v1'
     status = 'SOURCE_CANDIDATE_ONLY'
+    approval_model = 'exact_binary_only'
     source_sha = $sha
+    source_sha_is_proven_by_binary = $false
     package_kind = 'framework-dependent-single-file'
     native_executable_sha256 = $hash
     file_count = 1

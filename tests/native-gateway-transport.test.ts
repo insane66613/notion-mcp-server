@@ -56,7 +56,7 @@ describe("exact immutable gateway artifact authority",()=>{
   const receipt=Buffer.from(JSON.stringify(approval));
   const exe=Buffer.from("test-only pinned single-file executable");
   const manifest:GatewayArtifactManifest={
-    schema:"notionawkoy-gateway-artifacts-v1",source_sha:approval.SourceSha,
+    schema:"notionawkoy-gateway-artifacts-v1",approval_model:"exact_binary_only",source_sha:approval.SourceSha,
     gateway_sid:approval.GatewaySid,worker_sid:approval.ServiceSid,
     gateway_receipt_sha256:sha256(receipt),client_sha256:sha256(exe),
     package_kind:"framework-dependent-single-file",
@@ -79,6 +79,8 @@ describe("exact immutable gateway artifact authority",()=>{
     expect(verifyGatewayArtifactManifest(approval,{...manifest,gateway_sid:approval.ServiceSid},receipt,exe)).toBe(false);
     expect(verifyGatewayArtifactManifest({...approval,GatewaySid:approval.ServiceSid},manifest,receipt,exe)).toBe(false);
     expect(verifyGatewayArtifactManifest(approval,{...manifest,schema:"wrong" as GatewayArtifactManifest["schema"]},receipt,exe)).toBe(false);
+    expect(verifyGatewayArtifactManifest(approval,{...manifest,approval_model:undefined as unknown as GatewayArtifactManifest["approval_model"]},receipt,exe)).toBe(false);
+    expect(verifyGatewayArtifactManifest(approval,{...manifest,approval_model:"source_label_only" as GatewayArtifactManifest["approval_model"]},receipt,exe)).toBe(false);
     expect(verifyGatewayArtifactManifest(approval,{...manifest,package_kind:"multi-file" as GatewayArtifactManifest["package_kind"]},receipt,exe)).toBe(false);
   });
 });

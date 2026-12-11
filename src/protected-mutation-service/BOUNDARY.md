@@ -18,12 +18,18 @@ framework-dependent **single-file** `NotionAwkoyGatewayClient.exe` with no
 adjacent application DLL, deps.json or runtimeconfig.json. The fixed
 `approved-native-gateway-artifacts-v1.json` (operator-owned and protected
 independently of the gateway service) must bind:
-`schema=notionawkoy-gateway-artifacts-v1`, `source_sha`, `gateway_sid`,
+`schema=notionawkoy-gateway-artifacts-v1`,
+`approval_model=exact_binary_only`, `source_sha`, `gateway_sid`,
 `worker_sid`, `gateway_receipt_sha256`, `client_sha256` and
-`package_kind=framework-dependent-single-file`. The runtime rehashes the
-complete executable and approved gateway receipt before binding, before each
-send, and after the child exits before accepting a result. A changed artifact
-returns unavailable or unknown, not a fabricated settled result.
+`package_kind=framework-dependent-single-file`. **The independently approved,
+complete executable SHA-256 and protected receipt hash, not an embedded Git
+label, are the activation authority.** `source_sha` is descriptive
+operator-asserted provenance: agreeing with embedded metadata alone does not
+prove which Git source was compiled. Verify source ancestry/build provenance
+separately from the operator's exact-binary authorization. The runtime rehashes
+the executable and receipt before binding, before each send, and after the child
+exits before accepting a result. A changed artifact returns unavailable or
+unknown, not a fabricated settled result.
 
 Operator preflight must separately verify the owner, DACL and ancestor
 DELETE_CHILD/replace rights for the receipt, manifest, executable and full
@@ -33,7 +39,8 @@ SHA-256 value from a gateway-writable directory is NOT operator approval.
 `scripts/package-native-gateway-candidate.ps1` produces a source-only,
 single-executable QA candidate without embedding authorization or installing
 anything. Exact operator-pinned release packaging and native service-token
-readback remain HOLD until independently approved; no role can authorize itself. The Node entry reads the fixed approved worker receipt,
+readback remain HOLD until independently approved; no role can authorize itself.
+The Node entry reads the fixed approved worker receipt,
 checks credential and history receipts, and opens only preexisting stores.
 Missing authorization fails closed and never invokes Notion writes. The live
 R47b gateway credential must be independently denied protected resource writes
