@@ -63,16 +63,23 @@ var channel = new StdioWorkerChannel(nodePath, workerScript, root);
 using (var server = NativePipe.CreateServer(name, sid, sid))
 using (channel)
 {
-    var probe = System.Text.Encoding.UTF8.GetBytes("{\"version\":1,\"operation\":\"native_bootstrap_probe\"}");
+    var challenges = new System.Collections.Generic.HashSet<string>();
     async Task ProbeReadOnly() {
+        var challenge = Convert.ToHexString(
+            System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+        if (!challenges.Add(challenge)) throw new Exception("native challenge reused");
+        var probe = System.Text.Encoding.UTF8.GetBytes(
+            "{\"version\":1,\"operation\":\"native_bootstrap_probe\",\"challenge\":\"" + challenge + "\"}");
         var proof = await channel.InvokeAsync("S-1-5-80-100-200-300-400-500", probe, timeout.Token);
         using var body = System.Text.Json.JsonDocument.Parse(proof);
         Check(body.RootElement.GetProperty("kind").GetString() == "native_bootstrap_verified" &&
               body.RootElement.GetProperty("source_sha").GetString() == new string('1', 40) &&
               body.RootElement.GetProperty("ledger_sha256").GetString() == new string('2', 64) &&
               body.RootElement.GetProperty("credential_receipt_sha256").GetString() == new string('3', 64) &&
+              body.RootElement.GetProperty("challenge").GetString() == challenge &&
+              body.RootElement.GetProperty("worker_epoch").GetString() == new string('4', 32) &&
               body.RootElement.GetProperty("exclusive_native_worker").GetBoolean(),
-              "read-only pinned native bootstrap protocol attested");
+              "fresh challenged native bootstrap without provider write");
     }
     await ProbeReadOnly(); await ProbeReadOnly();
     async Task<byte[]> Handler(string actual, byte[] frame, CancellationToken stop) {

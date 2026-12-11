@@ -53,7 +53,7 @@ try {
   const transport=createUnifiedGatewayFrameHandler(handler,composite);
   const bootstrap = Object.freeze({gatewaySid:sid,sourceSha:"1".repeat(40),
     ledgerSha256:"2".repeat(64),credentialReceiptSha256:"3".repeat(64),
-    exclusiveNativeWorker:true});
+    startupEpoch:"4".repeat(32),exclusiveNativeWorker:true});
   await runTrustedStdioWorker(process.stdin,process.stdout,transport,async()=>bootstrap);
 } finally {
   gate.admission.close();composites.store.close();keys.store.close();widget.ledger.close();

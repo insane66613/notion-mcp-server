@@ -43,8 +43,8 @@ internal static class ProtectedServiceBootstrap
     private static readonly string? ExpectedSourceSha = typeof(ServiceProgram).Assembly
         .GetCustomAttributes<AssemblyMetadataAttribute>()
         .SingleOrDefault(a => a.Key == "NotionAwkoySourceSha")?.Value;
-    private static readonly byte[] Probe = Encoding.UTF8.GetBytes(
-        "{\"version\":1,\"operation\":\"native_bootstrap_probe\"}");
+    // Every private readiness exchange has a new random challenge.
+    // The worker must bind both replies to the same startup epoch.
     private static bool Hex(string? value, int size) =>
         value is not null && value.Length == size && value.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
     private static ApprovedWorkerRuntime ReadPinnedOperatorReceipt()
@@ -97,7 +97,8 @@ internal static class ProtectedServiceBootstrap
         if (stop.IsCancellationRequested || !isLive())
             throw new InvalidOperationException("bootstrap worker lost after SCM ready");
     }
-    internal static void VerifyProbeReply(byte[] response, ApprovedWorkerRuntime approved)
+    internal static string VerifyProbeReply(byte[] response, ApprovedWorkerRuntime approved,
+        string challenge, string? expectedEpoch = null)
     {
         using var body = JsonDocument.Parse(response);
         var root = body.RootElement;
@@ -109,16 +110,29 @@ internal static class ProtectedServiceBootstrap
             !root.TryGetProperty("credential_receipt_sha256", out var credential) ||
                 credential.GetString() != approved.CredentialReceiptSha256 ||
             !root.TryGetProperty("exclusive_native_worker", out var exclusive) ||
-                exclusive.ValueKind != JsonValueKind.True)
+                exclusive.ValueKind != JsonValueKind.True ||
+            !root.TryGetProperty("challenge", out var returnedChallenge) ||
+                returnedChallenge.GetString() != challenge ||
+            !root.TryGetProperty("worker_epoch", out var epoch) ||
+                !Hex(epoch.GetString(), 32) ||
+            (expectedEpoch is not null && epoch.GetString() != expectedEpoch))
             throw new InvalidOperationException("native provider and journal bootstrap unverified");
+        return epoch.GetString()!;
     }
-    private static async Task VerifyProbeAsync(StdioWorkerChannel child,
-        ApprovedWorkerRuntime approved, CancellationToken stop)
+    private static async Task<string> VerifyProbeAsync(StdioWorkerChannel child,
+        ApprovedWorkerRuntime approved, CancellationToken stop, string? epoch = null)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
         deadline.CancelAfter(TimeSpan.FromSeconds(5));
-        VerifyProbeReply(await child.InvokeAsync(approved.GatewaySid, Probe, deadline.Token), approved);
+        var challenge = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+        var probe = Encoding.UTF8.GetBytes(
+            "{\"version\":1,\"operation\":\"native_bootstrap_probe\",\"challenge\":\"" +
+            challenge + "\"}");
+        var verifiedEpoch = VerifyProbeReply(
+            await child.InvokeAsync(approved.GatewaySid, probe, deadline.Token),
+            approved, challenge, epoch);
         if (!child.CanSend) throw new InvalidOperationException("native worker dead after probe");
+        return verifiedEpoch;
     }
     public static async Task RunAsync(Action<Func<bool>> ready, CancellationToken stop)
     {
@@ -157,11 +171,10 @@ internal static class ProtectedServiceBootstrap
         });
         try
         {
-            await VerifyProbeAsync(child, approved, active.Token);
+            var epoch = await VerifyProbeAsync(child, approved, active.Token);
             using var host = new AuthenticatedPipeHost(approved.ServiceSid, approved.GatewaySid);
-            // The first successful reply is not a readiness witness. A fresh,
-            // bounded non-mutating probe must complete after pipe creation.
-            await VerifyProbeAsync(child, approved, active.Token);
+            // Require a distinct nonce and the same live worker startup epoch.
+            await VerifyProbeAsync(child, approved, active.Token, epoch);
             ConfirmReady(() => !active.IsCancellationRequested && child.CanSend, ready, active.Token);
             while (!active.IsCancellationRequested)
             {

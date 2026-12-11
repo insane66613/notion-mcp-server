@@ -134,7 +134,27 @@ internal static class ServiceBootstrapFixture
         catch (InvalidOperationException) { raceRefused = true; }
         if (!raceRefused || raceReady || checks < 2)
             throw new InvalidOperationException("ready callback accepted worker death race");
-        Console.WriteLine("NATIVE_SCM_BOOTSTRAP_FIXTURE_PASS=11");
+        var approved = new ApprovedWorkerRuntime(new string('1', 40),
+            "S-1-5-80-100-200-300-400-500", "S-1-5-80-600-700-800-900-1000",
+            "node", new string('a', 64), "script", new string('b', 64),
+            "working", new string('2', 64), new string('3', 64));
+        var challenge = new string('a', 64);
+        var stamped = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new {
+            version=1,kind="native_bootstrap_verified",source_sha=new string('1',40),
+            ledger_sha256=new string('2',64),credential_receipt_sha256=new string('3',64),
+            challenge,worker_epoch=new string('4',32),exclusive_native_worker=true
+        });
+        var epoch = ProtectedServiceBootstrap.VerifyProbeReply(stamped, approved, challenge);
+        if (epoch != new string('4', 32)) throw new InvalidOperationException("worker epoch proof missing");
+        var replayRefused = false;
+        try { ProtectedServiceBootstrap.VerifyProbeReply(stamped, approved, new string('b',64), epoch); }
+        catch (InvalidOperationException) { replayRefused = true; }
+        if (!replayRefused) throw new InvalidOperationException("replayed challenge accepted");
+        var epochRefused = false;
+        try { ProtectedServiceBootstrap.VerifyProbeReply(stamped, approved, challenge, new string('5',32)); }
+        catch (InvalidOperationException) { epochRefused = true; }
+        if (!epochRefused) throw new InvalidOperationException("changed worker epoch accepted");
+        Console.WriteLine("NATIVE_SCM_BOOTSTRAP_FIXTURE_PASS=13");
         return 0;
     }
 }

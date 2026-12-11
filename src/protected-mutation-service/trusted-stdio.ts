@@ -6,13 +6,15 @@ const MAX_HOST_FRAME = 16 * 1024;
 const SID = /^S-1-(?:[0-9]+-){1,15}[0-9]+$/;
 const SOURCE_SHA = /^[a-f0-9]{40}$/;
 const DIGEST = /^[a-f0-9]{64}$/;
-const PROBE = '{"version":1,"operation":"native_bootstrap_probe"}';
+const CHALLENGED_PROBE = /^\{"version":1,"operation":"native_bootstrap_probe","challenge":"([a-f0-9]{64})"\}$/;
+const STARTUP_EPOCH = /^[a-f0-9]{32}$/;
 
 // This proof can only come from operator-verified service bootstrap, not IPC.
 // It does not contain or expose the Notion credential itself.
 export type NativeBootstrapProof = Readonly<{
   gatewaySid: string; sourceSha: string; ledgerSha256: string;
-  credentialReceiptSha256: string; exclusiveNativeWorker: true;
+  credentialReceiptSha256: string; startupEpoch: string;
+  exclusiveNativeWorker: true;
 }>;
 export type NativeBootstrapCheck = () => Promise<NativeBootstrapProof>;
 
@@ -44,17 +46,22 @@ export async function runTrustedStdioWorker(input: Readable, output: Writable,
     if (!frame.length || frame.length > MAX_MUTATION_FRAME_BYTES || frame.toString("base64") !== envelope.frame_b64) throw Error("host frame invalid");
     pending = Buffer.alloc(0);
     let reply: unknown;
-    if (frame.toString("utf8") === PROBE) {
-      // The SCM host may probe twice. This read-only path never calls Notion.
+    const probe = CHALLENGED_PROBE.exec(frame.toString("utf8"));
+    if (probe) {
+      // Distinct native challenges defeat a cached earlier startup response.
+      // The proof is recomputed here, without invoking a provider mutation.
       if (!bootstrap) throw Error("native worker not provisioned");
       const proof = await bootstrap();
       if (!proof || proof.gatewaySid !== envelope.gateway_sid || !SID.test(proof.gatewaySid) ||
           !SOURCE_SHA.test(proof.sourceSha) || !DIGEST.test(proof.ledgerSha256) ||
-          !DIGEST.test(proof.credentialReceiptSha256) || proof.exclusiveNativeWorker !== true)
+          !DIGEST.test(proof.credentialReceiptSha256) ||
+          !STARTUP_EPOCH.test(proof.startupEpoch) ||
+          proof.exclusiveNativeWorker !== true)
         throw Error("native bootstrap proof unavailable");
       reply = { version: 1, kind: "native_bootstrap_verified",
         source_sha: proof.sourceSha, ledger_sha256: proof.ledgerSha256,
         credential_receipt_sha256: proof.credentialReceiptSha256,
+        challenge: probe[1], worker_epoch: proof.startupEpoch,
         exclusive_native_worker: true };
     } else {
       reply = await handle({ transport: "windows_named_pipe", remote: false, sid: envelope.gateway_sid }, frame);

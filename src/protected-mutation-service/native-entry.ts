@@ -1,5 +1,5 @@
 // SCM-owned production worker. No CLI-selected identity, token or ledger.
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { CallerKeyBindings, CompositeMutationReceipts, DashboardWidgetReceipts,
@@ -119,14 +119,17 @@ async function run():Promise<void>{
       approvedPrimitives:p.approvedPrimitives,approvedExistingEmbeds:p.approvedExistingEmbeds},
       credential,store:v.store,unifiedAdmission:g.admission});
     const transport=createUnifiedGatewayFrameHandler(widget,composite);
+    const startupEpoch=randomBytes(16).toString("hex");
     const bootstrap=async():Promise<NativeBootstrapProof>=>{
-      assert(digest(protectedFile(p.credentialReceiptFile,8192))===r.CredentialReceiptSha256&&
+      const freshScope=parseWidgetReceiptScope(await provider.identity());
+      assert(freshScope.workspaceId===p.workspaceId&&freshScope.principalId===p.principalId&&
+        digest(protectedFile(p.credentialReceiptFile,8192))===r.CredentialReceiptSha256&&
         digest(protectedFile(p.exclusionReceiptFile,8192))===p.exclusionReceiptSha256&&
         digest(protectedFile(p.unifiedDatabase,64*1024*1024))===r.LedgerSha256,
         "native worker changed before SCM readiness");
       return {gatewaySid:r.GatewaySid,sourceSha:r.SourceSha,
         ledgerSha256:r.LedgerSha256,credentialReceiptSha256:r.CredentialReceiptSha256,
-        exclusiveNativeWorker:true};
+        startupEpoch,exclusiveNativeWorker:true};
     };
     await runTrustedStdioWorker(process.stdin,process.stdout,transport,bootstrap);
   } finally {for(const h of handles.reverse())h.close();}
