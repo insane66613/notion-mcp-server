@@ -155,7 +155,14 @@ describe("P0 native layout convenience operations & linked database helper", () 
       const result = await dispatch(operation, {
         ...payload, position: "start", after: PAGE,
       });
-      expect(result).toMatchObject({ ok: false });
+      expect(result).toMatchObject({
+        ok: false,
+        error: {
+          code: "validation_error",
+          message: expect.stringContaining("position and after cannot be supplied together"),
+          issues: [expect.objectContaining({ path: ["after"] })],
+        },
+      });
       expect(notionStub.blocks.children.append).not.toHaveBeenCalled();
     }
   );
@@ -426,6 +433,7 @@ describe("P1 visual component registry, dashboard compiler, relations, and visua
         status: "truncated", has_more: true, error: reason,
       } } },
     });
+    expect(notionStub.pages.properties.retrieve).toHaveBeenCalledTimes(1);
   });
 
   it("rejects repeated relation cursors without completing or replaying", async () => {
@@ -445,6 +453,72 @@ describe("P1 visual component registry, dashboard compiler, relations, and visua
       } } },
     });
     expect(notionStub.pages.properties.retrieve).toHaveBeenCalledTimes(2);
+    expect(notionStub.pages.properties.retrieve.mock.calls[0]?.[0]).not.toHaveProperty("start_cursor");
+    expect(notionStub.pages.properties.retrieve).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      page_id: "p-row", property_id: "ex_id", start_cursor: "cursor-1",
+    }));
+  });
+
+  it("enforces the local cap when the first relation page over-delivers", async () => {
+    notionStub.dataSources.retrieve.mockResolvedValue({ id: "ds-rel", properties: {} });
+    notionStub.pages.retrieve.mockResolvedValue({
+      id: "p-row", properties: {
+        Exhibits: { id: "ex_id", type: "relation", relation: [], has_more: true },
+      },
+    });
+    notionStub.pages.properties.retrieve.mockResolvedValue({
+      object: "list",
+      results: Array.from({ length: 7 }, (_, i) => ({ relation: { id: `ex-${i + 1}` } })),
+      has_more: false,
+    });
+    const result = await dispatch("inspect_relations", {
+      data_source_id: "ds-rel", page_id: "p-row", max_items_per_relation: 3,
+    });
+    expect(result).toMatchObject({
+      ok: true, data: { page_relations: { Exhibits: {
+        status: "truncated", has_more: true, ids: ["ex-1", "ex-2", "ex-3"],
+      } } },
+    });
+    expect(notionStub.pages.properties.retrieve).toHaveBeenCalledTimes(1);
+    expect(notionStub.pages.properties.retrieve).toHaveBeenCalledWith(
+      expect.objectContaining({ page_size: 3 }),
+    );
+  });
+
+  it("enforces the local cap on an over-delivered continuation page", async () => {
+    notionStub.dataSources.retrieve.mockResolvedValue({ id: "ds-rel", properties: {} });
+    notionStub.pages.retrieve.mockResolvedValue({
+      id: "p-row", properties: {
+        Exhibits: { id: "ex_id", type: "relation", relation: [], has_more: true },
+      },
+    });
+    notionStub.pages.properties.retrieve
+      .mockResolvedValueOnce({
+        object: "list",
+        results: Array.from({ length: 20 }, (_, i) => ({ relation: { id: `ex-${i + 1}` } })),
+        has_more: true,
+        next_cursor: "cursor-20",
+      })
+      .mockResolvedValueOnce({
+        object: "list",
+        results: Array.from({ length: 10 }, (_, i) => ({ relation: { id: `ex-${i + 21}` } })),
+        has_more: false,
+      });
+    const result = await dispatch("inspect_relations", {
+      data_source_id: "ds-rel", page_id: "p-row", max_items_per_relation: 25,
+    });
+    expect(result).toMatchObject({
+      ok: true, data: { page_relations: { Exhibits: {
+        status: "truncated", has_more: true,
+        ids: Array.from({ length: 25 }, (_, i) => `ex-${i + 1}`),
+      } } },
+    });
+    expect(notionStub.pages.properties.retrieve).toHaveBeenCalledTimes(2);
+    expect(notionStub.pages.properties.retrieve).toHaveBeenNthCalledWith(
+      2, expect.objectContaining({
+        page_id: "p-row", property_id: "ex_id", start_cursor: "cursor-20", page_size: 5,
+      }),
+    );
   });
 
   it("rejects implicit or falsely signed refresh events and exposes process-only state", async () => {

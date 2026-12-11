@@ -125,7 +125,14 @@ register({
               incompleteReason = "invalid_relation_page";
               break;
             }
+            let omittedRows = false;
             for (const row of itemRes.results) {
+              // The provider may return more rows than the requested page size.
+              // Enforce the caller's local bound even on an over-delivered page.
+              if (collected.length >= max_items_per_relation) {
+                omittedRows = true;
+                break;
+              }
               if (typeof row?.relation?.id !== "string" || !row.relation.id.trim()) {
                 incompleteReason = "invalid_relation_item";
                 break;
@@ -133,7 +140,7 @@ register({
               collected.push(row.relation.id);
             }
             if (incompleteReason) break;
-            upstreamHasMore = itemRes.has_more;
+            upstreamHasMore = itemRes.has_more || omittedRows;
             if (!upstreamHasMore || collected.length >= max_items_per_relation) break;
             const next = itemRes.next_cursor;
             if (typeof next !== "string" || !next.trim() || seenCursors.has(next)) {
