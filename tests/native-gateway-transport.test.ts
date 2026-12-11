@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { encodeGatewayFrame, decodeGatewayFrame } from "../src/coordination/native-gateway-transport.js";
+import { encodeGatewayFrame, decodeGatewayFrame, verifyGatewayArtifactManifest, approvedSingleFilePackage, type GatewayArtifactManifest } from "../src/coordination/native-gateway-transport.js";
 import type { ProtectedMutationRequest } from "../src/coordination/protected-mutation-client.js";
 
 const request: ProtectedMutationRequest = {
@@ -44,5 +45,40 @@ describe("receipt-bound native gateway IPC framing",()=>{
       expect(()=>decodeGatewayFrame(packed(invalid))).toThrow();
     const bad=Buffer.concat([Buffer.from([2,0,0,0]),Buffer.from([0xc3,0x28])]);
     expect(()=>decodeGatewayFrame(bad)).toThrow();
+  });
+});
+
+const sha256=(bytes:Buffer)=>createHash("sha256").update(bytes).digest("hex");
+describe("exact immutable gateway artifact authority",()=>{
+  const approval={SourceSha:"1".repeat(40),
+    ServiceSid:"S-1-5-80-100-200-300-400-500",
+    GatewaySid:"S-1-5-80-600-700-800-900-1000"};
+  const receipt=Buffer.from(JSON.stringify(approval));
+  const exe=Buffer.from("test-only pinned single-file executable");
+  const manifest:GatewayArtifactManifest={
+    schema:"notionawkoy-gateway-artifacts-v1",source_sha:approval.SourceSha,
+    gateway_sid:approval.GatewaySid,worker_sid:approval.ServiceSid,
+    gateway_receipt_sha256:sha256(receipt),client_sha256:sha256(exe),
+    package_kind:"framework-dependent-single-file",
+  };
+  it("rejects extra .NET application DLL/dependency/runtime files",()=>{
+    expect(approvedSingleFilePackage(["NotionAwkoyGatewayClient.exe"])).toBe(true);
+    for(const extra of ["NotionAwkoyGatewayClient.dll",
+      "NotionAwkoyGatewayClient.deps.json","NotionAwkoyGatewayClient.runtimeconfig.json"])
+      expect(approvedSingleFilePackage(["NotionAwkoyGatewayClient.exe",extra])).toBe(false);
+    expect(approvedSingleFilePackage([])).toBe(false);
+  });
+  it("requires an independently pinned matching receipt and one complete binary",()=>{
+    expect(verifyGatewayArtifactManifest(approval,manifest,receipt,exe)).toBe(true);
+    expect(verifyGatewayArtifactManifest(approval,manifest,receipt,Buffer.concat([exe,Buffer.from([0])]))).toBe(false);
+    expect(verifyGatewayArtifactManifest(approval,manifest,Buffer.concat([receipt,Buffer.from([32])]),exe)).toBe(false);
+    expect(verifyGatewayArtifactManifest(approval,{...manifest,client_sha256:"0".repeat(64)},receipt,exe)).toBe(false);
+  });
+  it("refuses swapped principal, source, schema, and package type",()=>{
+    expect(verifyGatewayArtifactManifest(approval,{...manifest,source_sha:"2".repeat(40)},receipt,exe)).toBe(false);
+    expect(verifyGatewayArtifactManifest(approval,{...manifest,gateway_sid:approval.ServiceSid},receipt,exe)).toBe(false);
+    expect(verifyGatewayArtifactManifest({...approval,GatewaySid:approval.ServiceSid},manifest,receipt,exe)).toBe(false);
+    expect(verifyGatewayArtifactManifest(approval,{...manifest,schema:"wrong" as GatewayArtifactManifest["schema"]},receipt,exe)).toBe(false);
+    expect(verifyGatewayArtifactManifest(approval,{...manifest,package_kind:"multi-file" as GatewayArtifactManifest["package_kind"]},receipt,exe)).toBe(false);
   });
 });

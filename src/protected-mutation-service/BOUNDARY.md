@@ -11,7 +11,29 @@ the native pipe call. An unprovisioned or interactive gateway remains unbound.
 Production still requires two separately authorized SCM identities (gateway
 and worker), both operator-pinned bootstrap receipts, immutable client
 artifacts, a dedicated Notion integration, frozen journal, exclusive mutation
-authority, and native per-request attribution. Neither service is installed. The Node entry reads the fixed approved worker receipt,
+authority, and native per-request attribution. Neither service is installed.
+
+**Gateway artifact custody:** The only accepted helper package is a
+framework-dependent **single-file** `NotionAwkoyGatewayClient.exe` with no
+adjacent application DLL, deps.json or runtimeconfig.json. The fixed
+`approved-native-gateway-artifacts-v1.json` (operator-owned and protected
+independently of the gateway service) must bind:
+`schema=notionawkoy-gateway-artifacts-v1`, `source_sha`, `gateway_sid`,
+`worker_sid`, `gateway_receipt_sha256`, `client_sha256` and
+`package_kind=framework-dependent-single-file`. The runtime rehashes the
+complete executable and approved gateway receipt before binding, before each
+send, and after the child exits before accepting a result. A changed artifact
+returns unavailable or unknown, not a fabricated settled result.
+
+Operator preflight must separately verify the owner, DACL and ancestor
+DELETE_CHILD/replace rights for the receipt, manifest, executable and full
+ProgramData directory chain. Neither the interactive R47b user nor the gateway
+service may modify them or write replacement files. A matching JSON string or
+SHA-256 value from a gateway-writable directory is NOT operator approval.
+`scripts/package-native-gateway-candidate.ps1` produces a source-only,
+single-executable QA candidate without embedding authorization or installing
+anything. Exact operator-pinned release packaging and native service-token
+readback remain HOLD until independently approved; no role can authorize itself. The Node entry reads the fixed approved worker receipt,
 checks credential and history receipts, and opens only preexisting stores.
 Missing authorization fails closed and never invokes Notion writes. The live
 R47b gateway credential must be independently denied protected resource writes

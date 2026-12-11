@@ -271,6 +271,7 @@ export function createProtectedMutationClient(transport?: ProtectedMutationTrans
 // Windows service identity exist. Unprovisioned/interactive R47b stays
 // unavailable (not_sent). There is no env URL, mutable global setter, local
 // SDK fallback or request-selected transport.
+const operatorGatewayTransport = createOperatorGatewayTransport();
 export const gatewayProtectedMutationClient =
-  createProtectedMutationClient(createOperatorGatewayTransport());
+  createProtectedMutationClient(operatorGatewayTransport,operatorGatewayTransport?65_000:20_000);
 

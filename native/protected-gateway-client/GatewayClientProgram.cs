@@ -15,6 +15,9 @@ public static class GatewayClientProgram
     private static readonly string Receipt = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
         "SanityCloud", "NotionAwkoy", "approved-native-gateway-v1.json");
+    private static readonly string ApprovedExecutable = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+        "SanityCloud", "NotionAwkoy", "gateway", "NotionAwkoyGatewayClient.exe");
     private static string? Metadata(string key) => typeof(GatewayClientProgram).Assembly
         .GetCustomAttributes<AssemblyMetadataAttribute>()
         .SingleOrDefault(a => a.Key == key)?.Value;
@@ -24,7 +27,9 @@ public static class GatewayClientProgram
     {
         var expectedSource = Metadata("NotionAwkoyGatewaySourceSha");
         var pin = Metadata("NotionAwkoyGatewayReceiptSha256");
-        if (!Hex(expectedSource, 40) || !Hex(pin, 64) || !File.Exists(Receipt))
+        if (!string.Equals(Path.GetFullPath(Environment.ProcessPath ?? "invalid"),
+                ApprovedExecutable, StringComparison.OrdinalIgnoreCase) ||
+            !Hex(expectedSource, 40) || !Hex(pin, 64) || !File.Exists(Receipt))
             throw new InvalidOperationException("native gateway caller not provisioned");
         using var file = new FileStream(Receipt, FileMode.Open, FileAccess.Read, FileShare.Read);
         if (file.Length is < 1 or > 8192)
