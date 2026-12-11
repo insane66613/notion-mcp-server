@@ -27,10 +27,16 @@ public static class ServiceProgram
     }
 }
 
+internal sealed record ApprovedBwsArtifactPins(
+    string cliFile, string cliSha256, string resolverFile, string resolverSha256,
+    string machineTokenDpapiFile, string machineTokenDpapiSha256,
+    string powershellSha256);
+internal sealed record ApprovedBwsWorkerPolicy(ApprovedBwsArtifactPins? bwsCredential);
 internal sealed record ApprovedWorkerRuntime(
     string SourceSha, string ServiceSid, string GatewaySid,
     string NodePath, string NodeSha256, string ScriptPath, string ScriptSha256,
-    string WorkingDirectory, string LedgerSha256, string CredentialReceiptSha256);
+    string WorkingDirectory, string LedgerSha256, string CredentialReceiptSha256,
+    ApprovedBwsWorkerPolicy? WorkerPolicy = null);
 
 internal static class ProtectedServiceBootstrap
 {
@@ -150,6 +156,28 @@ internal static class ProtectedServiceBootstrap
         pinned.PinFile(approved.NodePath, approved.NodeSha256);
         pinned.PinFile(approved.ScriptPath, approved.ScriptSha256);
         pinned.PinDirectory(approved.WorkingDirectory);
+        // Hold immutable BWS, resolver and DPAPI ciphertext file objects for
+        // the entire native worker lifetime. A hash-and-close check would leave
+        // a path-swap window before PowerShell or CreateProcess reopens files.
+        var bws = approved.WorkerPolicy?.bwsCredential;
+        if (bws is not null)
+        {
+            var protectedRoot = Path.GetFullPath(Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                "SC-NotionAwkoy-Protected-v2")) + Path.DirectorySeparatorChar;
+            foreach (var file in new[] { bws.cliFile, bws.resolverFile, bws.machineTokenDpapiFile })
+            {
+                if (!Path.IsPathFullyQualified(file) ||
+                    !Path.GetFullPath(file).StartsWith(protectedRoot, StringComparison.OrdinalIgnoreCase))
+                    throw new UnauthorizedAccessException("BWS worker-only artifact root invalid");
+            }
+            pinned.PinFile(Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                "PowerShell", "7", "pwsh.exe"), bws.powershellSha256);
+            pinned.PinFile(bws.cliFile, bws.cliSha256);
+            pinned.PinFile(bws.resolverFile, bws.resolverSha256);
+            pinned.PinFile(bws.machineTokenDpapiFile, bws.machineTokenDpapiSha256);
+        }
         using var child = new StdioWorkerChannel(approved.NodePath, approved.ScriptPath, approved.WorkingDirectory);
         using var workerLost = new CancellationTokenSource();
         using var active = CancellationTokenSource.CreateLinkedTokenSource(stop, workerLost.Token);

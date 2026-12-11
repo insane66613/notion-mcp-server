@@ -10,6 +10,7 @@ param(
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'Assert-WorkerBwsAcl.ps1')
 $workerService = 'NotionAwkoyDashboardMutation'
 $root = Join-Path $env:ProgramData 'SC-NotionAwkoy-Protected-v2'
 $destination = Join-Path $root 'worker-bws-machine-token.dpapi'
@@ -39,18 +40,9 @@ try {
       (Test-Path -LiteralPath $destination)) {
     throw 'preapproved protected root unavailable or token already enrolled'
   }
-  $rootItem = Get-Item -LiteralPath $root -Force
-  $acl = Get-Acl -LiteralPath $root
-  if (($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-      -not $acl.AreAccessRulesProtected) { throw 'protected root identity/ACL refused' }
-  foreach ($access in $acl.Access) {
-    if ($access.AccessControlType -ne 'Allow') { continue }
-    $who = $access.IdentityReference.Value
-    if ($who -notin @('NT AUTHORITY\SYSTEM','BUILTIN\Administrators',
-        ('NT SERVICE\' + $workerService))) {
-      throw 'protected root grants an unrelated principal'
-    }
-  }
+  # Validate owner, explicit DACL and worker rights BEFORE any token input.
+  # A worker FullControl ACE is not a permissible way to grant read access.
+  $null = Assert-WorkerBwsReadOnlyAcl -Path $root -WorkerServiceName $workerService
   if ((Get-Item -LiteralPath $BwsExe).Attributes -band [IO.FileAttributes]::ReparsePoint) {
     throw 'untrusted BWS executable path'
   }
@@ -84,6 +76,9 @@ try {
   $fs = [IO.FileStream]::new($destination, [IO.FileMode]::CreateNew,
     [IO.FileAccess]::Write, [IO.FileShare]::None, 4096, [IO.FileOptions]::WriteThrough)
   try { $fs.Write($contents); $fs.Flush($true) } finally { $fs.Dispose() }
+  # Explicitly remove inherited file ACEs; verify actual installed rights.
+  # On any failure preserve ciphertext for operator forensic reconciliation.
+  Set-WorkerBwsTokenReadOnlyAcl -Path $destination -WorkerServiceName $workerService
   Write-Output 'WORKER_BWS_DPAPI_ENROLLMENT_CREATED_OPERATOR_READBACK_REQUIRED'
   Write-Output ('APPROVED_NOTION_TOKEN_SHA256 ' +
     [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(

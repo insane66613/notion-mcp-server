@@ -57,4 +57,15 @@ foreach ($test in $cases) {
     Write-Output ("SHA256=" + (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash + " " + $test.Name)
 }
 Remove-Item Env:SC_NATIVE_FIXTURE_NODE -ErrorAction SilentlyContinue
-Write-Output 'NATIVE_PROTECTED_ACCEPTANCE_PASS=49'
+# Synthetic Windows service-SID ACL fixture exercises credential custody
+# negatives without reading any production key or changing an installed SCM.
+$aclScript = Join-Path $PSScriptRoot 'qa-bws-worker-acl.ps1'
+$aclResult = @(& pwsh -NoProfile -NonInteractive -File $aclScript 2>&1)
+$aclExit = $LASTEXITCODE
+$aclResult | Out-Host
+if ($aclExit -ne 0 -or
+    @($aclResult | Where-Object { [string]$_ -ceq 'BWS_ACL_FIXTURE_PASS=4' }).Count -ne 1) {
+    throw 'Worker BWS ACL fixture did not independently pass'
+}
+Write-Output 'BWS_ACL_FIXTURE_VERIFIED=4'
+Write-Output 'NATIVE_PROTECTED_ACCEPTANCE_PASS=53'

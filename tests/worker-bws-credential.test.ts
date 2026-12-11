@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -16,6 +16,8 @@ const good: WorkerBwsCredentialSpec = {
   cliFile: "C:\\Pinned\\bws.exe", cliSha256: digest("bws"),
   resolverFile: "C:\\Pinned\\resolver.ps1", resolverSha256: digest("resolver"),
   machineTokenDpapiFile: "C:\\Worker\\machine.dpapi",
+  machineTokenDpapiSha256: digest("machine-ciphertext"),
+  powershellSha256: digest("powershell"),
 };
 const credential = "secret_verified_worker_notion_000000";
 describe("worker BWS credential boundary", () => {
@@ -25,6 +27,8 @@ describe("worker BWS credential boundary", () => {
       { secretId: "../../secrets" }, { projectId: "any" },
       { secretKey: "Token With Spaces" }, { cliSha256: "a" },
       { resolverSha256: "A".repeat(64) },
+      { machineTokenDpapiSha256: "not-a-hash" },
+      { powershellSha256: "malformed" },
       { cliFile: good.resolverFile }, { machineTokenDpapiFile: "relative.dpapi" },
       { machineTokenDpapiFile: "C:\\Worker\\machine.txt" },
     ]) expect(() => validateWorkerBwsSpec({ ...good, ...changes })).toThrow();
@@ -60,8 +64,10 @@ describe("worker BWS credential boundary", () => {
       writeFileSync(cli, "not-a-bws-executable");
       writeFileSync(resolver, "# mock-powershell");
       writeFileSync(tokenFile, "not-a-real-dpapi-token");
+      const powershell = "C:\\Program Files\\PowerShell\\7\\pwsh.exe";
+      const powershellSha256 = createHash("sha256").update(readFileSync(powershell)).digest("hex");
       const test = { ...good, cliFile:cli, resolverFile:resolver,
-        machineTokenDpapiFile:tokenFile };
+        powershellSha256, machineTokenDpapiFile:tokenFile };
       await expect(resolveWorkerBwsCredential(test, digest(credential)))
         .rejects.toThrow("approved binary changed");
     } finally { rmSync(folder, {recursive:true,force:true}); }

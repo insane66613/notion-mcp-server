@@ -509,3 +509,20 @@ gateway/R47b ACL denial, worker-only read access, project/secret permission
 scope, and independent artifact hashes before enrolling and cutting over.
 Unprovisioned resources and indeterminate historical provider sends remain
 HOLD. BWS source acceptance does not authorize PR39 merge or deployment.
+
+**Copilot exact-head repair (source-only):** Native SCM pins the BWS
+executable, resolver script and separately SHA256-approved DPAPI ciphertext as
+nonreplaceable open file handles before launching the Node child. All three
+must be under the dedicated `C:\ProgramData\SC-NotionAwkoy-Protected-v2`
+root; the operator must separately prove that ancestor DACLs forbid replacement.
+Node now obtains and verifies its real Windows TokenUser SID against the worker
+SID in the independently pinned operator receipt, rejecting an interactive
+launch even with matching Node binary, cwd and argv. The enrollment script
+verifies explicit root owner, protected DACL, and a read-only worker ACE,
+rejecting worker FullControl/WRITE_DAC/delete; newly created ciphertext receives
+an explicit protected DACL with readback. These source checks are not substitutes
+for operator-run effective-denial tests using actual gateway/R47b/service tokens,
+independent package/source digest attestation, or native Notion acceptance.
+The new BWS project `7dcb93cd-344f-4678-a69a-b51d0044b8ef` is currently
+empty and cannot authorize a worker without a distinct Bitwarden machine
+account and genuinely worker-scoped Notion integration credential.

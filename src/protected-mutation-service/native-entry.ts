@@ -8,6 +8,7 @@ import { parseWidgetReceiptScope } from "../coordination/widget-identity.js";
 import { createMutationHandler } from "./service.js";
 import { createServiceOwnedNotionProvider } from "./notion-provider.js";
 import { resolveWorkerBwsCredential, type WorkerBwsCredentialSpec } from "./bws-worker-credential.js";
+import { assertWorkerServiceTokenUser } from "./worker-service-identity.js";
 import { createCompositeVisualHandler } from "./composite-visual.js";
 import { createUnifiedGatewayFrameHandler } from "./gateway-wire.js";
 import { runTrustedStdioWorker, type NativeBootstrapProof } from "./trusted-stdio.js";
@@ -27,7 +28,7 @@ type Policy = {
   widgetDatabase:string; keysDatabase:string; compositeDatabase:string; unifiedDatabase:string;
 };
 type Approval = {
-  SourceSha:string; GatewaySid:string; NodePath:string; ScriptPath:string;
+  SourceSha:string; ServiceSid:string; GatewaySid:string; NodePath:string; ScriptPath:string;
   WorkingDirectory:string; LedgerSha256:string; CredentialReceiptSha256:string;
   WorkerPolicy:Policy;
 };
@@ -55,11 +56,15 @@ const validIds=(p:Policy)=>[p.workspaceId,p.principalId,p.dashboardId,p.dataSour
 async function run():Promise<void>{
   assert(process.platform==="win32"&&process.argv.length===2,"SCM-only worker entry");
   const r=json<Approval>(protectedFile(RECEIPT,16384)),p=r.WorkerPolicy;
-  assert(!!p&&COMMIT.test(r.SourceSha)&&SID.test(r.GatewaySid)&&
+  assert(!!p&&COMMIT.test(r.SourceSha)&&SID.test(r.ServiceSid)&&SID.test(r.GatewaySid)&&
+    r.ServiceSid!==r.GatewaySid&&
     SHA.test(r.LedgerSha256)&&SHA.test(r.CredentialReceiptSha256)&&
     validIds(p)&&equal(process.execPath,r.NodePath)&&
     equal(path.win32.resolve(process.argv[1]!),path.win32.resolve(r.ScriptPath))&&
     equal(process.cwd(),r.WorkingDirectory),"worker receipt identity refused");
+  // Node must validate its own TokenUser, not assume C# SCM ancestry.
+  // Direct interactive launches with correct argv/cwd and readable files refuse.
+  assertWorkerServiceTokenUser(r.ServiceSid);
   assert(!process.env.NOTION_TOKEN&&!process.env.NOTION_API_KEY&&!process.env.BWS_ACCESS_TOKEN,
     "inherited provider credential refused");
   assert(Array.isArray(p.approvedIntentFingerprints)&&p.approvedIntentFingerprints.length>0&&
