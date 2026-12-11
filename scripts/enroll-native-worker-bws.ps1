@@ -32,7 +32,7 @@ try {
     }
     $sidType = & sc.exe qsidtype $name 2>$null
     if ($LASTEXITCODE -ne 0 -or
-        -not ($sidType -match 'SERVICE_SID_TYPE_(UNRESTRICTED|RESTRICTED)')) {
+        -not ($sidType -match 'SERVICE_SID_TYPE\s*:\s*RESTRICTED\b')) {
       throw 'protected SCM service SID is not enabled'
     }
   }
