@@ -12,6 +12,7 @@ export type WorkerBwsCredentialSpec = Readonly<{
   secretId: string; projectId: string; secretKey: string;
   cliFile: string; cliSha256: string; resolverFile: string;
   resolverSha256: string; machineTokenDpapiFile: string;
+  machineTokenDpapiSha256: string; powershellSha256: string;
 }>;
 const hash = (b: Buffer): string => createHash("sha256").update(b).digest("hex");
 function absoluteFile(file: string, maxBytes: number): Buffer {
@@ -26,7 +27,8 @@ function absoluteFile(file: string, maxBytes: number): Buffer {
 export function validateWorkerBwsSpec(spec: WorkerBwsCredentialSpec): void {
   if (!spec || !UUID.test(spec.secretId) || !UUID.test(spec.projectId) ||
       !KEY.test(spec.secretKey) || !SHA.test(spec.cliSha256) ||
-      !SHA.test(spec.resolverSha256))
+      !SHA.test(spec.resolverSha256) || !SHA.test(spec.machineTokenDpapiSha256) ||
+      !SHA.test(spec.powershellSha256))
     throw Error("worker BWS approval metadata invalid");
   for (const file of [spec.cliFile, spec.resolverFile, spec.machineTokenDpapiFile]) {
     if (typeof file !== "string" || !path.win32.isAbsolute(file))
@@ -67,12 +69,16 @@ export async function resolveWorkerBwsCredential(
   validateWorkerBwsSpec(spec);
   if (process.env.BWS_ACCESS_TOKEN || process.env.NOTION_TOKEN || process.env.NOTION_API_KEY)
     throw Error("inherited credential environment refused");
-  if (hash(absoluteFile(spec.cliFile, 128 * 1024 * 1024)) !== spec.cliSha256 ||
+  if (hash(absoluteFile(POWERSHELL, 128 * 1024 * 1024)) !== spec.powershellSha256 ||
+      hash(absoluteFile(spec.cliFile, 128 * 1024 * 1024)) !== spec.cliSha256 ||
       hash(absoluteFile(spec.resolverFile, 64 * 1024)) !== spec.resolverSha256)
     throw Error("worker BWS approved binary changed");
-  // The DPAPI ciphertext is never read by Node. It must be installed with a
-  // worker-only ACL, separately tested against the gateway and old R47b owner.
-  absoluteFile(spec.machineTokenDpapiFile, 32 * 1024);
+  // The ciphertext is not decrypted by Node, but must be the same immutable
+  // file that the native parent pinned before creating this worker process.
+  // The native SCM parent holds no-write/no-delete handles for all three BWS
+  // artifacts throughout the worker lifetime; see ServiceProgram.cs.
+  if (hash(absoluteFile(spec.machineTokenDpapiFile, 32 * 1024)) !==
+      spec.machineTokenDpapiSha256) throw Error("worker BWS ciphertext changed");
   const output = await invoke(spec.resolverFile, [
     "-SecretId", spec.secretId, "-ProjectId", spec.projectId,
     "-SecretKey", spec.secretKey, "-BwsExe", spec.cliFile,

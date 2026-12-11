@@ -48,6 +48,22 @@ internal static class ServiceBootstrapFixture
                 catch (IOException) { writeRefused = true; }
                 catch (UnauthorizedAccessException) { writeRefused = true; }
                 if (!writeRefused) throw new InvalidOperationException("pinned worker could be overwritten");
+                // The BWS resolver and CLI are now held by the same SCM
+                // NativePinnedPaths lifetime, not merely hashed then closed.
+                foreach (var name in new[] { "bws.exe", "resolve-native-worker-bws.ps1" })
+                {
+                    var bwsAsset = Path.Combine(folder, name);
+                    File.WriteAllText(bwsAsset, "approved native BWS fixture bytes");
+                    var bwsHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+                        File.ReadAllBytes(bwsAsset))).ToLowerInvariant();
+                    pins.PinFile(bwsAsset, bwsHash);
+                    var rejectedRename = false;
+                    try { File.Move(bwsAsset, bwsAsset + ".replaced"); }
+                    catch (IOException) { rejectedRename = true; }
+                    catch (UnauthorizedAccessException) { rejectedRename = true; }
+                    if (!rejectedRename)
+                        throw new InvalidOperationException("pinned BWS artifact replaced before execution");
+                }
             }
             File.Move(source, moved);
             if (!File.Exists(moved)) throw new InvalidOperationException("released file could not move");
