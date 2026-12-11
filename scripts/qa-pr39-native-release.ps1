@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)][string] $SourceRoot
+    [Parameter(Mandatory = $true)][string] $SourceRoot,
+    [string] $GatewayServiceName = ''
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -16,6 +17,19 @@ if ($json.mode -cne 'READ_ONLY_NO_ACTIVATION' -or $json.deploymentAuthorized -ne
     throw 'A metadata-only preflight must never issue release authorization.'
 }
 if ($json.sourceSha -cne $sha -or $json.remainingGates.Count -lt 3) { throw 'Missing durable release identity or blockers.' }
+if ($GatewayServiceName) {
+    $raw = (& pwsh -NoProfile -NonInteractive -File $scriptPath -RepoPath $SourceRoot -ExpectedHead $sha -GatewayServiceName $GatewayServiceName 2>&1)
+    if ($LASTEXITCODE -ne 0) { throw 'Explicit gateway SCM inspection failed.' }
+    $observed = ($raw | Out-String) | ConvertFrom-Json
+    if (-not $observed.workerService.installed -or -not $observed.gatewayService.installed -or
+        -not $observed.workerService.distinctVirtualIdentity -or
+        -not $observed.gatewayService.distinctVirtualIdentity -or
+        -not $observed.workerService.serviceSidTypeKnown -or
+        -not $observed.gatewayService.serviceSidTypeKnown -or
+        -not $observed.scmProvisioned -or $observed.deploymentAuthorized -ne $false) {
+        throw 'Staged SCM identity presence or release HOLD was misreported.'
+    }
+}
 $wrong = '0000000000000000000000000000000000000000'
 if ($sha -ceq $wrong) { $wrong = 'ffffffffffffffffffffffffffffffffffffffff' }
 $null = & pwsh -NoProfile -NonInteractive -File $scriptPath -RepoPath $SourceRoot -ExpectedHead $wrong 2>&1
@@ -26,4 +40,4 @@ if (-not $json.scmProvisioned -or -not $json.artifactFilesPresent) {
 }
 $after = (& git -C $SourceRoot rev-parse HEAD).Trim()
 if ($after -cne $sha) { throw 'Preflight mutated source HEAD.' }
-Write-Output 'PR39_NATIVE_READONLY_PREFLIGHT_PASS=3'
+Write-Output 'PR39_NATIVE_READONLY_PREFLIGHT_PASS=4'

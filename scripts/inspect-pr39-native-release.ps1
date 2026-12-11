@@ -65,7 +65,7 @@ function ServiceStatus([string] $name) {
     # independently attested by native service-process tests.
     $sidOutput = @(& sc.exe qsidtype $name 2>$null)
     $sidKnown = $LASTEXITCODE -eq 0 -and
-        [bool](@($sidOutput | Where-Object { $_ -match 'SERVICE_SID_TYPE_(UNRESTRICTED|RESTRICTED)' }).Count)
+        [bool](@($sidOutput | Where-Object { $_ -match 'SERVICE_SID_TYPE\s*:\s*(UNRESTRICTED|RESTRICTED)\b' }).Count)
     return [ordered]@{
         nameConfigured = $true
         installed = $true

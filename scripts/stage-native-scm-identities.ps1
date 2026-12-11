@@ -75,12 +75,19 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 # Do not create or run executable binaries, receipts, secrets or scheduled tasks.
 # Register only service identities, fixed future paths and disabled start mode.
 function Register-DisabledServiceIdentity([string]$name,[string]$exe) {
-    if ($null -ne (Find-Service $name)) { return }
-    $account='NT SERVICE\' + $name
-    $null = & sc.exe create $name ('binPath=') $exe ('start=') 'disabled' ('obj=') $account ('password=') '' 2>&1
-    if ($LASTEXITCODE -ne 0) { throw ('SCM identity stage failed: ' + $name) }
-    $null = & sc.exe sidtype $name restricted 2>&1
-    if ($LASTEXITCODE -ne 0) { throw ('SCM service SID configuration failed: ' + $name) }
+    if ($null -eq (Find-Service $name)) {
+        $account='NT SERVICE\' + $name
+        # Do not pass password=: a new virtual service account is created by SCM
+        # with no operator-provided password; an empty password= is rejected.
+        $null = & sc.exe create $name 'binPath=' $exe 'start=' 'disabled' 'obj=' $account 2>&1
+        if ($LASTEXITCODE -ne 0) { throw ('SCM identity stage failed: ' + $name) }
+    }
+    $status=(& sc.exe qsidtype $name 2>&1)|Out-String
+    if ($LASTEXITCODE -ne 0) { throw ('SCM SID metadata unavailable: ' + $name) }
+    if ($status -notmatch 'SERVICE_SID_TYPE\s*:\s*RESTRICTED') {
+        $null = & sc.exe sidtype $name restricted 2>&1
+        if ($LASTEXITCODE -ne 0) { throw ('SCM service SID configuration failed: ' + $name) }
+    }
 }
 Register-DisabledServiceIdentity $workerName $workerExe
 Register-DisabledServiceIdentity $GatewayServiceName $gatewayExe
@@ -94,7 +101,7 @@ foreach ($pair in @(@($workerName,$workerExe),@($GatewayServiceName,$gatewayExe)
         $svc[0].StartName -ine ('NT SERVICE\' + $name) -or
         $svc[0].PathName.Trim('"') -ine $exe) { throw ('SCM readback mismatch: '+$name) }
     $sidtype=(& sc.exe qsidtype $name 2>&1)|Out-String
-    if ($LASTEXITCODE -ne 0 -or $sidtype -notmatch 'SERVICE_SID_TYPE_RESTRICTED') {
+    if ($LASTEXITCODE -ne 0 -or $sidtype -notmatch 'SERVICE_SID_TYPE\s*:\s*RESTRICTED') {
         throw ('SCM SID type readback mismatch: '+$name)
     }
 }
