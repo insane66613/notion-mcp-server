@@ -1,0 +1,29 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)][string] $SourceRoot
+)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+if (-not $IsWindows) { throw 'Windows fixture required.' }
+$sha = (& git -C $SourceRoot rev-parse HEAD).Trim()
+if ($LASTEXITCODE -ne 0 -or $sha -notmatch '^[0-9a-f]{40}$') { throw 'Invalid source checkout.' }
+$scriptPath = Join-Path $SourceRoot 'scripts\inspect-pr39-native-release.ps1'
+$raw = (& pwsh -NoProfile -NonInteractive -File $scriptPath -RepoPath $SourceRoot -ExpectedHead $sha 2>&1)
+if ($LASTEXITCODE -ne 0) { throw 'Read-only inventory invocation failed.' }
+$json = ($raw | Out-String) | ConvertFrom-Json
+if ($json.schema -cne 'notionawkoy-pr39-readonly-provisioning-audit-v1') { throw 'Unexpected schema.' }
+if ($json.mode -cne 'READ_ONLY_NO_ACTIVATION' -or $json.deploymentAuthorized -ne $false -or $json.independentlyAccepted -ne $false) {
+    throw 'A metadata-only preflight must never issue release authorization.'
+}
+if ($json.sourceSha -cne $sha -or $json.remainingGates.Count -lt 3) { throw 'Missing durable release identity or blockers.' }
+$wrong = '0000000000000000000000000000000000000000'
+if ($sha -ceq $wrong) { $wrong = 'ffffffffffffffffffffffffffffffffffffffff' }
+$null = & pwsh -NoProfile -NonInteractive -File $scriptPath -RepoPath $SourceRoot -ExpectedHead $wrong 2>&1
+if ($LASTEXITCODE -eq 0) { throw 'Wrong source HEAD incorrectly accepted.' }
+if (-not $json.scmProvisioned -or -not $json.artifactFilesPresent) {
+    $null = & pwsh -NoProfile -NonInteractive -File $scriptPath -RepoPath $SourceRoot -ExpectedHead $sha -RequireScmArtifactsPresent 2>&1
+    if ($LASTEXITCODE -ne 42) { throw 'Unavailable provisioned artifacts did not produce the expected HOLD exit code.' }
+}
+$after = (& git -C $SourceRoot rev-parse HEAD).Trim()
+if ($after -cne $sha) { throw 'Preflight mutated source HEAD.' }
+Write-Output 'PR39_NATIVE_READONLY_PREFLIGHT_PASS=3'

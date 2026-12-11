@@ -469,3 +469,17 @@ The widget and unified parent journals now use schema v3 on explicit offline ini
 Composite progress is reported from the bound worker-owned journal, including verified, indeterminate and not-attempted phases. Standalone visual exact-key deduplication requires matching verified parent and child receipts, exact native embed membership, original upload ID and metadata, deterministic rerender at the native recorded generation timestamp, and the persisted full plan digest. No SEND is replayed. Current drift is not reported as a verified existing effect. The historical JSON receipt store remains frozen and is not a substitute for worker receipt lookup. Unsupported linked-database mode remains refused before any mutation; workspace-wide unresolved mutation admission remains authoritative. Separate test-only authenticated HTTP fixtures exercise real SQLite journals and the strict worker frame, not direct SDK write mocks.
 
 The installed Notion SDK is pinned to 5.32.0; the definitive error classification was checked against its installed error types and official status/retry documentation (https://developers.notion.com/reference/status-codes and https://developers.notion.com/reference/request-limits, Context7 Notion API reference). Ambiguous status/body mismatches and foreign errors are not definitive rejections. Production bootstrap, live credential custody, historical unknown reconciliation and independent exact-head review remain release gates.
+
+
+## Read-only operator release diagnostics (PR39)
+
+Run scripts/inspect-pr39-native-release.ps1 with the exact -RepoPath and
+-ExpectedHead SHA; supply -GatewayServiceName only after its approved SCM
+service name is established. It reports actual service/virtual-account SID-type
+metadata and fixed artifact existence without reading secrets or changing SCM.
+-RequireScmArtifactsPresent returns exit code 42 if the two service identities
+or required files are missing. **Even a zero exit code is NOT release approval.**
+The report always states deploymentAuthorized=false: only separate operator
+approval, real native token/ACL checks, historical mutation fencing and live
+provider acceptance can authorize protected activation. A source-only candidate
+must never be installed or used to create approval receipts.
