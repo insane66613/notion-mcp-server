@@ -13,6 +13,7 @@ param(
     [switch] $OperatorAuthorizedStage
 )
 Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot 'Assert-WorkerBwsAcl.ps1')
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows) { throw 'Windows SCM bootstrap required.' }
 $workerName = 'NotionAwkoyDashboardMutation'
@@ -105,8 +106,13 @@ foreach ($pair in @(@($workerName,$workerExe),@($GatewayServiceName,$gatewayExe)
         throw ('SCM SID type readback mismatch: '+$name)
     }
 }
-# Install a sealed, empty worker directory. This grants no provider access.
-# Existing roots are preserved: the operator must independently audit their ACL.
+# Resolve service SID BEFORE directory creation. Never infer custody from
+# path existence: interrupted ACL work leaves the root as a HOLD.
+$workerSidText=((& sc.exe showsid $workerName 2>&1)|Out-String)
+if ($LASTEXITCODE -ne 0 -or $workerSidText -notmatch 'S-1-5-80-(?:\d+-){4}\d+') {
+    throw 'Worker service SID not resolvable.'
+}
+$workerSid=[Security.Principal.SecurityIdentifier]$Matches[0]
 if (-not (Test-Path -LiteralPath $workerRoot)) {
     $null=New-Item -ItemType Directory -Path $workerRoot -ErrorAction Stop
     $acl=Get-Acl -LiteralPath $workerRoot
@@ -116,11 +122,6 @@ if (-not (Test-Path -LiteralPath $workerRoot)) {
     $allow=[Security.AccessControl.AccessControlType]::Allow
     $admin=[Security.Principal.SecurityIdentifier]'S-1-5-32-544'
     $system=[Security.Principal.SecurityIdentifier]'S-1-5-18'
-    $workerSidText=((& sc.exe showsid $workerName 2>&1)|Out-String)
-    if ($LASTEXITCODE -ne 0 -or $workerSidText -notmatch 'S-1-5-80-(?:\d+-){4}\d+') {
-        throw 'Worker service SID not resolvable.'
-    }
-    $workerSid=[Security.Principal.SecurityIdentifier]$Matches[0]
     $acl.SetOwner($admin)
     foreach ($sid in @($admin,$system)) {
         $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
@@ -130,10 +131,15 @@ if (-not (Test-Path -LiteralPath $workerRoot)) {
         $workerSid,[Security.AccessControl.FileSystemRights]::ReadAndExecute,$inherit,$none,$allow))
     Set-Acl -LiteralPath $workerRoot -AclObject $acl
 }
+# Existing roots must never be silently re-ACL'd. Both new and existing
+# directory states require independent owner/DACL readback or refusal.
+$rootAclVerified = Assert-WorkerBwsReadOnlyAcl -Path $workerRoot -WorkerServiceName $workerName
+if (-not $rootAclVerified) { throw 'Protected worker directory ACL not verified.' }
 [ordered]@{
     schema='notionawkoy-scm-identity-stage-v1';mode='DISABLED_IDENTITIES_STAGED'
     workerName=$workerName;gatewayName=$GatewayServiceName
     protectedRootPresent=(Test-Path -LiteralPath $workerRoot -PathType Container)
+    protectedRootAclVerified=[bool]$rootAclVerified
     credentialsProvisioned=$false;releaseAuthorized=$false;serviceStarted=$false
     next='independent ACL/operator review, dedicated BWS enrollment, pinned images and native acceptance'
 } | ConvertTo-Json -Depth 4
