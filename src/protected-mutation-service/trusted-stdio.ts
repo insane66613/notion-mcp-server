@@ -47,22 +47,21 @@ export async function runTrustedStdioWorker(input: Readable, output: Writable,
     pending = Buffer.alloc(0);
     let reply: unknown;
     const requestText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(frame);
-    const probe = CHALLENGED_PROBE.exec(requestText);
-    // Any malformed attempt at the reserved native control operation
-    // is a transport error, never a mutation-capable gateway frame.
-    if (!probe) {
-      // Escaped JSON operation names must not evade the reserved namespace.
-      let reserved = requestText.includes("native_bootstrap_probe");
-      if (!reserved) {
-        try {
-          const candidate: unknown = JSON.parse(requestText);
-          reserved = !!candidate && typeof candidate === "object" &&
-            !Array.isArray(candidate) &&
-            (candidate as Record<string, unknown>).operation === "native_bootstrap_probe";
-        } catch { /* Malformed non-probe JSON remains a normal refused frame. */ }
-      }
-      if (reserved) throw Error("native bootstrap probe invalid");
+    // Validate every inner frame before it can acquire branded mutation authority.
+    // The existing unified handler also requires byte-canonical JSON.
+    let parsed: unknown;
+    try { parsed = JSON.parse(requestText); }
+    catch {
+      if (requestText.includes("native_bootstrap_probe"))
+        throw Error("native bootstrap probe invalid");
+      throw Error("worker frame invalid");
     }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) ||
+        JSON.stringify(parsed) !== requestText)
+      throw Error("worker frame noncanonical");
+    const probe = CHALLENGED_PROBE.exec(requestText);
+    if (!probe && (parsed as Record<string, unknown>).operation === "native_bootstrap_probe")
+      throw Error("native bootstrap probe invalid");
     if (probe) {
       // Distinct native challenges defeat a cached earlier startup response.
       // The proof is recomputed here, without invoking a provider mutation.

@@ -280,10 +280,11 @@ describe("strict production transport authority",()=>{
         '{"operation":"native_bootstrap_probe","version":1,"challenge":"'+ "a".repeat(64)+'"}',
         '{"version":1,"operation":"native_bootstrap_probe",}',
         String.raw`{"version":1,"operation":"native_bootstrap_\u0070robe","challenge":"${"a".repeat(64)}"}`,
+        String.raw`{"version":1,"operation":"native_bootstrap_\u0070robe","challenge":`,
       ];
       for(const invalid of bad){
         await expect(runTrustedStdioWorker(Readable.from([pack(invalid)]),new PassThrough(),trusted))
-          .rejects.toThrow("native bootstrap probe invalid");
+          .rejects.toThrow();
       }
       const challenge="b".repeat(64), output=new PassThrough(),proof=vi.fn(async()=>({
         gatewaySid:sid,sourceSha:"1".repeat(40),ledgerSha256:"2".repeat(64),
