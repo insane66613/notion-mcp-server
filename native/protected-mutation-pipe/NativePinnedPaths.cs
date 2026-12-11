@@ -6,12 +6,12 @@ using Microsoft.Win32.SafeHandles;
 
 namespace NotionAwkoy.ProtectedMutation;
 
-// Pins every ancestor directory plus the final file object with no
-// FILE_SHARE_DELETE/FILE_SHARE_WRITE until service shutdown. The node image,
-// script, receipt and working directory cannot be silently replaced between
-// hash verification and CreateProcessW by a nonprivileged second process.
-// Administrator/recovery privilege, ACL attestation and native SCM ownership
-// remain separate operator release gates.
+// Pins ancestor directories and final file objects without FILE_SHARE_DELETE
+// or FILE_SHARE_WRITE until disposal. This prevents ordinary competing opens,
+// but NOT writes through pre-existing writable memory mappings or necessarily
+// directory renames. Production requires verified immutable root ACL/owner and SCM identity;
+// those are operator release gates, not established by these handles.
+// SCM bootstrap owns this mutable pin set serially; it is not thread-safe.
 internal sealed class NativePinnedPaths : IDisposable
 {
     private const uint ReadAttributes = 0x00000080;
@@ -72,9 +72,12 @@ internal sealed class NativePinnedPaths : IDisposable
         var current = root;
         void Add(string path)
         {
-            if (!pinnedDirs.Add(path)) return;
+            if (pinnedDirs.Contains(path)) return;
+            // Never mark a directory as pinned until its native handle exists.
+            // A failed acquisition must remain retryable on this same instance.
             var pin = OpenPinned(path, true);
             held.Add(pin);
+            pinnedDirs.Add(path);
         }
         Add(root);
         foreach (var segment in Path.GetRelativePath(root, absolute)
@@ -97,8 +100,8 @@ internal sealed class NativePinnedPaths : IDisposable
         var pin = OpenPinned(file, false);
         try
         {
-            // Pinned native file handle prevents renaming or overwriting between
-            // this hash, opening by name, suspended launch and eventual shutdown.
+            // Validate the identity and bytes behind the held native handle.
+            // Existing writable mappings remain an external immutable-root gate.
             using (var content = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
                 if (Identity(content.SafeFileHandle) != Identity(pin))

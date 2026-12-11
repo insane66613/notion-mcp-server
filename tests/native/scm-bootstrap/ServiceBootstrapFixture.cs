@@ -58,6 +58,34 @@ internal static class ServiceBootstrapFixture
                 catch (UnauthorizedAccessException) { rejected = true; }
                 if (!rejected) throw new InvalidOperationException("wrong release hash accepted");
             }
+            var retryDir = Path.Combine(folder, "retry-missing");
+            using (var retryPins = new NativePinnedPaths())
+            {
+                var missingRefused = false;
+                try { retryPins.PinDirectory(retryDir); }
+                catch (System.ComponentModel.Win32Exception) { missingRefused = true; }
+                if (!missingRefused) throw new InvalidOperationException("missing directory was pinned");
+                var pinnedHandleField = typeof(NativePinnedPaths).GetField("held",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                int CountPinned() => ((System.Collections.ICollection)pinnedHandleField.GetValue(retryPins)!).Count;
+                var beforeRetry = CountPinned();
+                Directory.CreateDirectory(retryDir);
+                retryPins.PinDirectory(retryDir);
+                if (CountPinned() != beforeRetry + 1)
+                    throw new InvalidOperationException("failed directory pin was not reacquired on retry");
+                var pins = (System.Collections.IList)pinnedHandleField.GetValue(retryPins)!;
+                var acquired = (System.Runtime.InteropServices.SafeHandle)pins[pins.Count - 1]!;
+                if (acquired.IsClosed || acquired.IsInvalid)
+                    throw new InvalidOperationException("retry recorded invalid directory handle");
+                // A pinned directory alone is not a trusted immutable root.
+                var renamed = false;
+                try { Directory.Move(retryDir, retryDir + "-moved"); renamed = true; }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                Console.WriteLine(renamed
+                    ? "PIN_ROOT_RENAME_ALLOWED_REQUIRES_OPERATOR_ACL"
+                    : "PIN_ROOT_RENAME_REJECTED");
+            }
         }
         finally { Directory.Delete(folder, true); }
         var nodeExe = Environment.GetEnvironmentVariable("SC_NATIVE_FIXTURE_NODE")
@@ -90,7 +118,7 @@ internal static class ServiceBootstrapFixture
                 throw new InvalidOperationException("dead worker incorrectly caused SCM readiness");
             }
         }
-        Console.WriteLine("NATIVE_SCM_BOOTSTRAP_FIXTURE_PASS=9");
+        Console.WriteLine("NATIVE_SCM_BOOTSTRAP_FIXTURE_PASS=10");
         return 0;
     }
 }
