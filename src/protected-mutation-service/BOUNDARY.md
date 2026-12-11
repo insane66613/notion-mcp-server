@@ -483,3 +483,29 @@ The report always states deploymentAuthorized=false: only separate operator
 approval, real native token/ACL checks, historical mutation fencing and live
 provider acceptance can authorize protected activation. A source-only candidate
 must never be installed or used to create approval receipts.
+
+## BWS-only dedicated worker credential (owner approved, source candidate)
+
+The native SCM worker optionally accepts an operator-pinned `WorkerPolicy.bwsCredential`
+instead of `credentialFile`, never both. The pinned BWS CLI executable and
+`scripts/resolve-native-worker-bws.ps1` must match the exact approved SHA256
+values. The worker subprocess does not inherit a Notion or BWS token; only
+its separately protected Windows service identity can read the machine-token
+DPAPI ciphertext from the protected root. The resolver decrypts machine-scoped
+DPAPI in memory, verifies the machine account sees exactly one **dedicated**
+BWS project (not `SanityCloud Runtime Secrets`), and fetches one pinned
+secret ID/key. Node checks the resulting Notion token's operator-pinned SHA256
+and verifies the live provider workspace/principal identity before readiness.
+
+Use the existing BWS infrastructure, **not** the broad existing machine
+account or its access to 63 secrets. The Bitwarden admin/operator must create
+a distinct read-only worker machine account, restricted project, and token;
+`bws` CLI 2.1.0 does not issue a machine account or access token.
+`scripts/enroll-native-worker-bws.ps1` is deliberately interactive and
+fail-closed: it requires both approved distinct SCM services and an existing
+locked-down root. It never runs implicitly at startup, overwrites an existing
+token, or uses credentials from the `harmo` context. An operator must confirm
+gateway/R47b ACL denial, worker-only read access, project/secret permission
+scope, and independent artifact hashes before enrolling and cutting over.
+Unprovisioned resources and indeterminate historical provider sends remain
+HOLD. BWS source acceptance does not authorize PR39 merge or deployment.

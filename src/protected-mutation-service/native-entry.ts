@@ -7,6 +7,7 @@ import { CallerKeyBindings, CompositeMutationReceipts, DashboardWidgetReceipts,
 import { parseWidgetReceiptScope } from "../coordination/widget-identity.js";
 import { createMutationHandler } from "./service.js";
 import { createServiceOwnedNotionProvider } from "./notion-provider.js";
+import { resolveWorkerBwsCredential, type WorkerBwsCredentialSpec } from "./bws-worker-credential.js";
 import { createCompositeVisualHandler } from "./composite-visual.js";
 import { createUnifiedGatewayFrameHandler } from "./gateway-wire.js";
 import { runTrustedStdioWorker, type NativeBootstrapProof } from "./trusted-stdio.js";
@@ -20,7 +21,8 @@ type Policy = {
   workspaceId:string; principalId:string; dashboardId:string; dataSourceId:string; pageId:string;
   approvedIntentFingerprints:string[]; approvedRequestFingerprints:string[];
   approvedPrimitives:Primitive[]; approvedExistingEmbeds?:Record<string,string>;
-  credentialFile:string; credentialReceiptFile:string; exclusionReceiptFile:string;
+  credentialFile?:string; bwsCredential?:WorkerBwsCredentialSpec;
+  credentialReceiptFile:string; exclusionReceiptFile:string;
   exclusionReceiptSha256:string; legacyFile:string; legacySha256:string; legacyCount:number;
   widgetDatabase:string; keysDatabase:string; compositeDatabase:string; unifiedDatabase:string;
 };
@@ -58,7 +60,8 @@ async function run():Promise<void>{
     validIds(p)&&equal(process.execPath,r.NodePath)&&
     equal(path.win32.resolve(process.argv[1]!),path.win32.resolve(r.ScriptPath))&&
     equal(process.cwd(),r.WorkingDirectory),"worker receipt identity refused");
-  assert(!process.env.NOTION_TOKEN&&!process.env.NOTION_API_KEY,"inherited provider credential refused");
+  assert(!process.env.NOTION_TOKEN&&!process.env.NOTION_API_KEY&&!process.env.BWS_ACCESS_TOKEN,
+    "inherited provider credential refused");
   assert(Array.isArray(p.approvedIntentFingerprints)&&p.approvedIntentFingerprints.length>0&&
     p.approvedIntentFingerprints.every(x=>SHA.test(x))&&
     Array.isArray(p.approvedRequestFingerprints)&&p.approvedRequestFingerprints.length>0&&
@@ -74,9 +77,20 @@ async function run():Promise<void>{
     x.legacyCount===p.legacyCount&&x.completeHistoricalEvidence===true&&
     x.gatewayCredentialDenied===true&&x.nativeWorkerSoleWriter===true,
     "independent operator custody and history not verified");
-  const secret=protectedFile(p.credentialFile,1024),credential=secret.toString("utf8").trim();
-  assert(credential.length>20&&digest(Buffer.from(credential))===c.tokenSha256,
-    "dedicated Notion integration credential unavailable");
+  assert(!(p.bwsCredential && p.credentialFile),
+    "worker credential sources must not overlap");
+  let credential:string;
+  if (p.bwsCredential) {
+    // BWS CLI is invoked only in the worker service identity. Neither the
+    // gateway nor the Node environment receives the machine-account token.
+    credential=await resolveWorkerBwsCredential(p.bwsCredential,c.tokenSha256);
+  } else {
+    assert(typeof p.credentialFile==="string","dedicated credential source unavailable");
+    const secret=protectedFile(p.credentialFile,1024);
+    credential=secret.toString("utf8").trim();
+    assert(credential.length>20&&digest(Buffer.from(credential))===c.tokenSha256,
+      "dedicated Notion integration credential unavailable");
+  }
   const provider=createServiceOwnedNotionProvider(credential);
   const scope=parseWidgetReceiptScope(await provider.identity());
   assert(scope.workspaceId===p.workspaceId&&scope.principalId===p.principalId,
