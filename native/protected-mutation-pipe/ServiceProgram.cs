@@ -137,7 +137,9 @@ internal static class ProtectedServiceBootstrap
     public static async Task RunAsync(Action<Func<bool>> ready, CancellationToken stop)
     {
         ArgumentNullException.ThrowIfNull(ready);
+        stop.ThrowIfCancellationRequested();
         var approved = ReadPinnedOperatorReceipt();
+        stop.ThrowIfCancellationRequested();
         var pinnedReceiptSha = typeof(ServiceProgram).Assembly
             .GetCustomAttributes<AssemblyMetadataAttribute>()
             .Single(a => a.Key == "NotionAwkoyOperatorReceiptSha256").Value!;

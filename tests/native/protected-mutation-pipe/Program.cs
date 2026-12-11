@@ -106,6 +106,11 @@ var newFixtures = Directory.GetDirectories(root, "qa-integration-native-worker-*
 if (newFixtures.Length != 1) throw new Exception("fixture identity ambiguous");
 using (var evidence = System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(Path.Combine(newFixtures[0], "fixture-receipt.json"))))
     Check(evidence.RootElement.GetProperty("calls").GetInt32() == 1, "independent child invocation count exactly one");
+Check(ScmServiceDispatcher.StartupAllowed(2, false) &&
+    !ScmServiceDispatcher.StartupAllowed(3, false) &&
+    !ScmServiceDispatcher.StartupAllowed(2, true) &&
+    !ScmServiceDispatcher.StartupAllowed(1, false),
+    "SCM STOP_PENDING cannot regress to START_PENDING or bootstrap");
 var scmCalled = false;
 try { ScmServiceDispatcher.Run((_, _) => { scmCalled = true; return Task.CompletedTask; }); throw new Exception("console SCM fallback accepted"); }
 catch (Win32Exception e) when (e.NativeErrorCode == 1063) { Check(!scmCalled, "SCM-only dispatcher rejects console startup"); }

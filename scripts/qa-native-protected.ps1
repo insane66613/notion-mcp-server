@@ -25,7 +25,7 @@ $base = @(
     'native/protected-mutation-pipe/NativePinnedPaths.cs'
 )
 $cases = @(
-    @{ Name = 'NativePipeFixture'; Sources = @('native/protected-mutation-pipe/StdioWorkerChannel.cs', 'tests/native/protected-mutation-pipe/Program.cs'); Marker = 'NATIVE_FIXTURE_PASS=14' },
+    @{ Name = 'NativePipeFixture'; Sources = @('native/protected-mutation-pipe/StdioWorkerChannel.cs', 'tests/native/protected-mutation-pipe/Program.cs'); Marker = 'NATIVE_FIXTURE_PASS=15' },
     @{ Name = 'SuspendedFixture'; Sources = @('tests/native/suspended-custody/SuspendedFixture.cs'); Marker = 'SUSPENDED_FIXTURE_PASS=12' },
     @{ Name = 'ScmBootstrapFixture'; Sources = @('native/protected-mutation-pipe/ServiceProgram.cs', 'native/protected-mutation-pipe/StdioWorkerChannel.cs', 'tests/native/scm-bootstrap/ServiceBootstrapFixture.cs'); Marker = 'NATIVE_SCM_BOOTSTRAP_FIXTURE_PASS=13'; Main = 'NotionAwkoy.ProtectedMutation.Qa.ServiceBootstrapFixture' }
 )
@@ -56,4 +56,4 @@ foreach ($test in $cases) {
     Write-Output ("SHA256=" + (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash + " " + $test.Name)
 }
 Remove-Item Env:SC_NATIVE_FIXTURE_NODE -ErrorAction SilentlyContinue
-Write-Output 'NATIVE_PROTECTED_ACCEPTANCE_PASS=39'
+Write-Output 'NATIVE_PROTECTED_ACCEPTANCE_PASS=40'

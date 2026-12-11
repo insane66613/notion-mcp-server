@@ -9,6 +9,8 @@ namespace NotionAwkoy.ProtectedMutation;
 public static class ScmServiceDispatcher
 {
     public const string ServiceName = "NotionAwkoyDashboardMutation";
+    internal static bool StartupAllowed(uint current, bool cancellationRequested) =>
+        current == 2 && !cancellationRequested;
     private static int dispatched;
     public static void Run(Func<Action<Func<bool>>, CancellationToken, Task> approvedBootstrap)
     {
@@ -47,8 +49,9 @@ public static class ScmServiceDispatcher
         }
         private void Ready(Func<bool> workerLive)
         {
-            // The actual SCM status transition owns the liveness predicate;
-            // callers cannot announce readiness by a prior stale observation.
+            // Evaluate live worker state during the SCM status transition.
+            // A worker may exit immediately after READY; the independent
+            // worker-exit monitor must then report STOPPED/failure promptly.
             lock (stateLock)
             {
                 if (ready || state != 2 || stop.IsCancellationRequested || !workerLive())
@@ -69,10 +72,22 @@ public static class ScmServiceDispatcher
             {
                 statusHandle = RegisterServiceCtrlHandlerExW(ServiceName, handler, IntPtr.Zero);
                 if (statusHandle == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error(), "SCM handler registration failed");
-                lock (stateLock) Report(2);
+                // STOP may arrive after native handler registration. Never
+                // regress STOP_PENDING back to START_PENDING.
+                lock (stateLock)
+                {
+                    if (!StartupAllowed(state, stop.IsCancellationRequested))
+                        throw new OperationCanceledException("SCM stopped before startup");
+                    Report(2);
+                }
                 // StartService-supplied extra arguments are never approval inputs.
                 if (argc != 1 || argv == IntPtr.Zero || !string.Equals(Marshal.PtrToStringUni(Marshal.ReadIntPtr(argv)), ServiceName, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException("SCM startup identity mismatch");
+                lock (stateLock)
+                {
+                    if (!StartupAllowed(state, stop.IsCancellationRequested))
+                        throw new OperationCanceledException("SCM stop preempted bootstrap");
+                }
                 bootstrap(Ready, stop.Token).GetAwaiter().GetResult();
                 if (!ready || !stop.IsCancellationRequested) result = 1; // unexpected host exit
             }

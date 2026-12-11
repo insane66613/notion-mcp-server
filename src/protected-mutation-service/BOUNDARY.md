@@ -12,7 +12,7 @@ before the worker is enabled; source tests are not production acceptance.
 
 ## Required Windows host and custody
 
-* Separate SCM virtual account NT SERVICE\\NotionDashboardMutation, its
+* Separate SCM virtual account NT SERVICE\\NotionAwkoyDashboardMutation, its
   resolved S-1-5-80 service SID, restricted service privileges, no interactive
   logon, no inherited gateway credential environment. Verify the actual
   process token user SID and enabled service SID against operator-approved
