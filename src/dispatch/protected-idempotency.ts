@@ -228,7 +228,8 @@ function targetedMutationScopes(operation, payload) {
                     if (v?.mode === "dashboard_widget") {
                         add("dashboard-widget", normalizedTargetId(v.dashboard_view_id, "view"), name);
                     } else if (v?.mode === "linked_database" || v?.mode === undefined) {
-                        add("linked-database", page, name);
+                        add("linked-database", page,
+                            normalizedTargetId(v?.data_source_id, "object"), name);
                     } else {
                         throw Object.assign(new Error("Unknown protected native view mode."), {
                             code: "target_claim_invalid",
@@ -259,7 +260,8 @@ function targetedMutationScopes(operation, payload) {
                     });
                 }
                 const page = normalizedTargetId(item.create_database?.parent?.page_id, "block");
-                add("linked-database", page, name);
+                add("linked-database", page,
+                    normalizedTargetId(item.data_source_id, "object"), name);
             } else if (item.data_source_id) {
                 // Database-ID aliases cannot be safely resolved to a source
                 // without a native read. A canonical data_source_id is required.

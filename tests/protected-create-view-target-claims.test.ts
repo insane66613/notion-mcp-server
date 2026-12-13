@@ -8,23 +8,23 @@ import { beginIdempotentRequest, completeIdempotentRequest, markDownstreamAttemp
 
 const PAGE = "3ab5030f-c6e5-801e-b170-cd93167dd607";
 const SOURCE = "d52a5a76-5fc3-4ef8-aadb-0a89908267d2";
+const SOURCE_B = "64a141a2-7279-444b-ae3e-fec350c8b5d3";
 const DASHBOARD = "b0a9162d-c4f7-4e9d-b539-83622b732c0c";
-const linked = (name = "Open Tasks") => ({
-  data_source_id: SOURCE, create_database: { parent: { type: "page_id", page_id: PAGE } },
+const linked = (name = "Open Tasks", source = SOURCE) => ({
+  data_source_id: source, create_database: { parent: { type: "page_id", page_id: PAGE } },
   name, type: "table",
 });
 const view = (name = "Open Tasks") => ({ data_source_id: SOURCE, name, type: "table" });
 const widget = (name = "Open Tasks") => ({ view_id: DASHBOARD, data_source_id: SOURCE, name, type: "table" });
-const manifest = (name = "Open Tasks", mode: "linked_database" | "dashboard_widget" = "linked_database") => ({
+const manifest = (name = "Open Tasks", mode: "linked_database" | "dashboard_widget" = "linked_database", source = SOURCE) => ({
   manifest: {
     target_page_id: PAGE, dashboard_id: "case-overview", title: "Case Overview",
     visuals: [], native_views: [{
-      id: "tasks", name, data_source_id: SOURCE, type: "table", mode,
+      id: "tasks", name, data_source_id: source, type: "table", mode,
       ...(mode === "dashboard_widget" ? { dashboard_view_id: DASHBOARD } : {}),
     }],
   },
 });
-const errors = { calls: 0 };
 vi.mock("../src/services/notion.js", () => ({
   getClient: async () => { throw new Error("Provider calls are forbidden in admission-only tests"); },
 }));
@@ -34,7 +34,6 @@ beforeAll(async () => { await initOperations(); });
 beforeEach(async () => {
   folder = await mkdtemp(join(tmpdir(), "notion-r50-target-fence-"));
   vi.stubEnv("NOTION_MCP_IDEMPOTENCY_STATE_PATH", join(folder, "ledger.json"));
-  errors.calls = 0;
 });
 afterEach(async () => {
   vi.unstubAllEnvs();
@@ -85,6 +84,27 @@ describe("R50 primitive target claims across view creation paths", () => {
   it("allows disjoint linked-database names without a false collision", async () => {
     expect((await attempt("create_view", linked("Tasks"), "linked-tasks")).action).toBe("execute");
     expect((await attempt("create_view", linked("Evidence"), "linked-evidence")).action).toBe("execute");
+    expect(Object.keys((await snapshot()).target_claims)).toHaveLength(2);
+  });
+  it("admits same-parent, same-name linked views from different canonical sources", async () => {
+    expect((await attempt("create_view", linked("Open Tasks", SOURCE), "source-one")).action).toBe("execute");
+    expect((await attempt("create_view", linked(" open tasks ", SOURCE_B), "source-two")).action).toBe("execute");
+    expect(Object.keys((await snapshot()).target_claims)).toHaveLength(2);
+  });
+  it("admits manifest S1 before a same-name linked S2 without false ownership", async () => {
+    expect((await attempt("apply_dashboard_manifest", manifest("Open Tasks", "linked_database", SOURCE), "manifest-S1")).action).toBe("execute");
+    expect((await attempt("create_view", linked(" Open Tasks ", SOURCE_B), "standalone-S2")).action).toBe("execute");
+  });
+  it("admits standalone S1 before a same-name manifest S2 without false ownership", async () => {
+    expect((await attempt("create_view", linked("Open Tasks", SOURCE), "standalone-S1")).action).toBe("execute");
+    expect((await attempt("apply_dashboard_manifest", manifest(" open  tasks ", "linked_database", SOURCE_B), "manifest-S2")).action).toBe("execute");
+  });
+  it("permits a single batch with same-page/name and distinct source IDs", async () => {
+    const admitted = await beginIdempotentRequest("create_view", {
+      items: [linked("Open Tasks", SOURCE), linked("OPEN tasks", SOURCE_B)],
+      idempotency_key: "distinct-sources-in-batch",
+    }, "distinct-sources-in-batch");
+    expect(admitted.action).toBe("execute");
     expect(Object.keys((await snapshot()).target_claims)).toHaveLength(2);
   });
   it("claims linked-database identity from manifest just like standalone creation", async () => {
