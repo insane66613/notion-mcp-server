@@ -10,6 +10,7 @@ const LEDGER_VERSION = 1;
 const DEFAULT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const DEFAULT_MAX_ENTRIES = 2048;
 const MAX_TARGET_CLAIMS = 2048; // No silent eviction of unresolved source/target ownership.
+const TARGET_CLAIM_SCHEMA_VERSION = 2; // R50: primitive view targets, including linked databases.
 const LOCK_STALE_MS = 30_000;
 const LOCK_WAIT_MS = 10_000;
 const WRITE_RETRIES = 6;
@@ -169,6 +170,20 @@ function normalizedTargetId(value, kind = "object") {
     const logical = raw.normalize("NFKC");
     return /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(logical) ? logical : null;
 }
+function targetClaimName(value) {
+    const name = typeof value === "string"
+        ? value.normalize("NFKC").trim().replace(/\s+/gu, " ").toLowerCase() : null;
+    if (!name || name.length > 256 || /\p{C}/u.test(name)) {
+        throw Object.assign(new Error("Protected mutation name is invalid."), {
+            code: "target_claim_invalid",
+        });
+    }
+    return name;
+}
+
+// All primitives that create an equivalent Notion target must reserve the
+// SAME durable identity. These are pre-provider claims: only saved hashes,
+// never private source names or raw Notion payloads, enter the ledger.
 function targetedMutationScopes(operation, payload) {
     if (!TARGETED_OPERATIONS.has(operation)) return [];
     const items = Array.isArray(payload?.items) ? payload.items : [payload];
@@ -179,38 +194,99 @@ function targetedMutationScopes(operation, payload) {
                 code: "target_claim_invalid",
             });
         }
-        found.add(`sha256:${sha256(stableJson(parts))}`);
+        const scope = `sha256:${sha256(stableJson(parts))}`;
+        // Same request cannot publish the same primitive twice under one
+        // owner key: a Set alone would silently coalesce duplicate intents.
+        if (found.has(scope)) {
+            throw Object.assign(new Error("Duplicate protected target within one request."), {
+                code: "target_claim_duplicate_in_request",
+            });
+        }
+        found.add(scope);
     };
     for (const item of items) {
-        if (!item || typeof item !== "object" || Array.isArray(item) || item.dry_run === true) continue;
+        if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+        // Unlike other protected operations, create_view has no dry_run field.
+        if (item.dry_run === true && operation !== "create_view") continue;
         if (operation === "render_visual_component") {
+            if (!item.attach_to_page_id) continue; // Pure renderer preview; no provider write.
             const page = normalizedTargetId(item.attach_to_page_id, "block");
             const component = item.props?.component_id ?? `visual-${item.component_type ?? ""}`;
-            if (page) add("visual-component", page, normalizedTargetId(component));
+            add("visual-component", page, normalizedTargetId(component));
         } else if (operation === "apply_dashboard_manifest" || operation === "reconcile_dashboard") {
             const m = item.manifest;
             const page = normalizedTargetId(m?.target_page_id, "block");
-            if (!page) continue;
-            add("dashboard", page, normalizedTargetId(m.dashboard_id));
-            for (const v of Array.isArray(m.visuals) ? m.visuals : []) {
+            add("dashboard", page, normalizedTargetId(m?.dashboard_id));
+            for (const v of Array.isArray(m?.visuals) ? m.visuals : []) {
                 add("visual-component", page, normalizedTargetId(v?.component_id));
             }
-        } else if (typeof item.view_id === "string" && item.view_id.trim()) {
-            // Reserve a logical widget name, not the entire Dashboard. Two
-            // different widgets on one Dashboard must remain independently
-            // creatable; same-name cross-operation writes must be fenced.
-            const view = normalizedTargetId(item.view_id, "view");
-            const name = typeof item.name === "string"
-                ? item.name.normalize("NFKC").trim().replace(/\s+/gu, " ").toLowerCase() : null;
-            if (!name || name.length > 256 || /\p{C}/u.test(name)) {
-                throw Object.assign(new Error("Protected Dashboard widget name is invalid."), {
+            // apply_dashboard_manifest can call views.create for linked databases.
+            // reconcile_dashboard does not create native views; do not overclaim.
+            if (operation === "apply_dashboard_manifest") {
+                for (const v of Array.isArray(m?.native_views) ? m.native_views : []) {
+                    const name = targetClaimName(v?.name);
+                    if (v?.mode === "dashboard_widget") {
+                        add("dashboard-widget", normalizedTargetId(v.dashboard_view_id, "view"), name);
+                    } else if (v?.mode === "linked_database" || v?.mode === undefined) {
+                        add("linked-database", page,
+                            normalizedTargetId(v?.data_source_id, "object"), name);
+                    } else {
+                        throw Object.assign(new Error("Unknown protected native view mode."), {
+                            code: "target_claim_invalid",
+                        });
+                    }
+                }
+            }
+        } else if (operation === "create_view") {
+            // Reject handler-invalid combinations before they can permanently
+            // reserve an unrelated target identity without any provider write.
+            if ((item.create_database && (item.database_id || item.view_id || !item.data_source_id)) ||
+                (item.view_id && (item.database_id || !item.data_source_id || item.type === "dashboard")) ||
+                (item.position && (item.view_id || item.create_database)) ||
+                (item.placement && !item.view_id) ||
+                (item.where !== undefined && item.filter !== undefined) ||
+                (item.configuration?.type && item.configuration.type !== item.type)) {
+                throw Object.assign(new Error("Conflicting protected create_view target fields."), {
                     code: "target_claim_invalid",
                 });
             }
-            add("dashboard-widget", view, name);
+            const name = targetClaimName(item.name);
+            if (typeof item.view_id === "string" && item.view_id.trim()) {
+                add("dashboard-widget", normalizedTargetId(item.view_id, "view"), name);
+            } else if (item.create_database !== undefined) {
+                if (!item.data_source_id) {
+                    throw Object.assign(new Error("Linked database creation requires data_source_id."), {
+                        code: "target_claim_invalid",
+                    });
+                }
+                const page = normalizedTargetId(item.create_database?.parent?.page_id, "block");
+                add("linked-database", page,
+                    normalizedTargetId(item.data_source_id, "object"), name);
+            } else if (item.data_source_id) {
+                // Database-ID aliases cannot be safely resolved to a source
+                // without a native read. A canonical data_source_id is required.
+                add("database-view", normalizedTargetId(item.data_source_id, "object"), name);
+            } else {
+                throw Object.assign(new Error("Protected database view requires data_source_id."), {
+                    code: "target_claim_invalid",
+                });
+            }
+        } else if (operation === "ensure_dashboard_widget") {
+            add("dashboard-widget", normalizedTargetId(item.view_id, "view"), targetClaimName(item.name));
         }
     }
     return [...found].sort();
+}
+
+// Detect earlier provider attempts that have no complete primitive claim.
+// Zero-scope create_view history was previously admitted without any durable
+// protection, and pre-v2 manifests could omit nested native view identities.
+function attemptedUnattributedHistory(entry) {
+    if (!TARGETED_OPERATIONS.has(entry.operation) || !entry.downstream_write_attempted) return false;
+    return !Array.isArray(entry.target_claim_scopes) ||
+        (entry.operation === "create_view" && entry.target_claim_scopes.length === 0) ||
+        (entry.operation === "apply_dashboard_manifest" &&
+            entry.target_claim_schema_version !== TARGET_CLAIM_SCHEMA_VERSION);
 }
 
 function newLedger() {
@@ -387,8 +463,7 @@ function pruneLedger(ledger) {
     // Legacy attempted targeted writes have no owner in the claim index.
     // Preserve the only remaining evidence even if their result was unsuccessful.
     const protectedHistory = (hash, entry) => claimedOwners.has(hash) ||
-        (TARGETED_OPERATIONS.has(entry.operation) && entry.downstream_write_attempted &&
-            !Array.isArray(entry.target_claim_scopes));
+        attemptedUnattributedHistory(entry);
     const cutoff = Date.now() - ttlMs;
     for (const [hash, entry] of Object.entries(ledger.entries)) {
         if (entry.state !== "completed" || protectedHistory(hash, entry)) continue;
@@ -554,6 +629,21 @@ export async function beginIdempotentRequest(operation, payload, rawKey) {
         const fingerprint = requestFingerprint(operation, payload);
         const target = targetFingerprint(operation, payload);
         let entry = ledger.entries[fullKeyHash];
+        // Exact completed-key evidence retrieval cannot invoke a provider write.
+        // Keep unresolved target admission fences intact for new keys, changed
+        // payloads and explicit recovery; do not let them obscure old results.
+        if (entry?.state === "completed" && payload?.resume_pending !== true &&
+            entry.operation === operation &&
+            entry.request_fingerprint === fingerprint &&
+            entry.target_fingerprint === target) {
+            const firstReceiptId = entry.attempts[0]?.receipt_id ?? null;
+            const attempt = appendAttempt(entry, "deduplicated", firstReceiptId);
+            return {
+                action: "deduplicated",
+                receipt: receiptFrom(entry, attempt),
+                stored_result: sanitizeResult(entry.stored_result),
+            };
+        }
         if (!entry && payload?.resume_pending === true) {
             // A recovery marker cannot authorize the FIRST invocation of
             // an unknown key. Reject without creating a pending ledger entry.
@@ -589,11 +679,8 @@ export async function beginIdempotentRequest(operation, payload, rawKey) {
                         message: "The protected target registry is at its immutable safety limit.",
                         fix: "Reconcile and retire verified historical target claims under an approved owner procedure; never evict unknown writes." } };
             }
-            const legacyUnattributed = Object.values(ledger.entries).some((older) =>
-                ["render_visual_component", "apply_dashboard_manifest",
-                 "reconcile_dashboard", "ensure_dashboard_widget"].includes(older.operation) &&
-                older.downstream_write_attempted &&
-                !Array.isArray(older.target_claim_scopes));
+            const legacyUnattributed = Object.values(ledger.entries)
+                .some(attemptedUnattributedHistory);
             const collision = scopes.find((scope) =>
                 ledger.target_claims[scope] && ledger.target_claims[scope] !== fullKeyHash);
             const orphan = !entry && scopes.some((scope) => ledger.target_claims[scope] === fullKeyHash);
@@ -628,6 +715,7 @@ export async function beginIdempotentRequest(operation, payload, rawKey) {
                 request_fingerprint: fingerprint,
                 target_fingerprint: target,
                 target_claim_scopes: scopes,
+                target_claim_schema_version: TARGET_CLAIM_SCHEMA_VERSION,
                 state: "pending",
                 submitted_attempt_count: 1,
                 downstream_write_attempted: false,
@@ -667,14 +755,6 @@ export async function beginIdempotentRequest(operation, payload, rawKey) {
                     message: "The idempotency key was already bound to a different operation, target, or payload fingerprint.",
                     fix: "Use the original payload or generate a new idempotency key.",
                 },
-            };
-        }
-        if (entry.state === "completed" && payload?.resume_pending !== true) {
-            const attempt = appendAttempt(entry, "deduplicated", firstReceiptId);
-            return {
-                action: "deduplicated",
-                receipt: receiptFrom(entry, attempt),
-                stored_result: sanitizeResult(entry.stored_result),
             };
         }
         // A recovered batch may skip known-settled items, but ONLY if the old
