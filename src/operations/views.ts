@@ -813,7 +813,7 @@ register({
   access: "write",
   domain: "views",
   description:
-    "Create a database view, or add a filtered widget to an existing Dashboard with view_id, data_source_id and optional placement. Honors 4-per-row/12-total limits. create_database adds a block to a page and requires append_blocks permission; atomic batches are refused because the linked block cannot be rolled back. An uncertain response yields linked_database_outcome_unknown; do not repeat the write without native page-block reconciliation.",
+    "Create a database view, or add a filtered widget to an existing Dashboard with view_id, data_source_id and optional placement. Protected runtimes require an explicit stable idempotency_key and canonical data_source_id for every CREATE. create_view does not support dry_run; use read-only planning first. Honors 4-per-row/12-total limits. create_database adds a block to a page and requires append_blocks permission; atomic batches are refused because the linked block cannot be rolled back. An uncertain response yields linked_database_outcome_unknown; do not repeat the write without native page-block reconciliation.",
   batchable: true,
   schema: CreateViewParams,
   example: {

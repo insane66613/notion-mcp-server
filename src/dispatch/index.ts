@@ -126,6 +126,9 @@ function unknownOperationError(name: string): OperationError {
 const KEYED_VISUAL_MUTATIONS = new Set([
   "render_visual_component", "apply_dashboard_manifest", "reconcile_dashboard",
 ]);
+const PROTECTED_TARGETED_MUTATIONS = new Set([
+  ...KEYED_VISUAL_MUTATIONS, "create_view", "ensure_dashboard_widget",
+]);
 function requiresProtectedDashboardKey(operationName: string, payload: RawPayload): boolean {
   if (operationName !== "create_view" && operationName !== "ensure_dashboard_widget" &&
       !KEYED_VISUAL_MUTATIONS.has(operationName)) return false;
@@ -135,7 +138,10 @@ function requiresProtectedDashboardKey(operationName: string, payload: RawPayloa
   return items.some((item) => {
     if (!item || typeof item !== "object" || Array.isArray(item)) return false;
     const value = item as Record<string, unknown>;
-    if (value.dry_run === true) return false;
+    // create_view has no dry_run contract. A raw dry_run property would
+    // otherwise be stripped by validation while the write still executes.
+    if (value.dry_run === true && operationName !== "create_view") return false;
+    if (operationName === "create_view") return true;
     if (operationName === "render_visual_component") {
       return typeof value.attach_to_page_id === "string" && value.attach_to_page_id.trim().length > 0;
     }
@@ -175,12 +181,29 @@ async function dispatchWithinRequest(
     return { ok: false, error: operationNotAllowedError(operationName) };
   }
 
+  // create_view has no dry-run handler. Zod normally strips unknown fields;
+  // accepting dry_run:true would silently turn a preview into a real CREATE.
+  if (operationName === "create_view" && payload && typeof payload === "object" &&
+      !Array.isArray(payload)) {
+    const envelope = payload as Record<string, unknown>;
+    const items = Array.isArray(envelope.items) ? envelope.items : [envelope];
+    if (items.some((item) => item && typeof item === "object" &&
+        !Array.isArray(item) &&
+        Object.prototype.hasOwnProperty.call(item, "dry_run"))) {
+      return { ok: false, error: {
+        code: "create_view_dry_run_unsupported",
+        message: "create_view does not support dry_run; an unrecognized preview flag cannot authorize a real provider create.",
+        fix: "Use read-only planning and native inspection tools before an explicitly keyed create_view.",
+      } };
+    }
+  }
+
   if (protectedRuntimeEnabled() && requiresProtectedDashboardKey(operationName, payload) &&
       !(typeof (payload as { idempotency_key?: unknown }).idempotency_key === "string" &&
         (payload as { idempotency_key: string }).idempotency_key.trim().length > 0)) {
     return { ok: false, error: {
       code: "dashboard_idempotency_key_required",
-      message: "Protected Dashboard and visual publication require a stable idempotency_key before provider mutation.",
+      message: "Protected view, Dashboard and visual publication require a stable idempotency_key before provider mutation.",
       fix: "Preserve one non-secret key for the exact visual/dashboard request across retries and restart reconciliation.",
     } };
   }
@@ -411,6 +434,31 @@ async function runProtectedBatch(
       fix: "Provide a stable, non-secret key for this request.",
     } };
   }
+  // Never reserve a durable claim for a payload the public schema will
+  // reject. Without this preflight, a malformed create could poison future
+  // valid requests to the same target even though no SDK call was made.
+  if (PROTECTED_TARGETED_MUTATIONS.has(def.name)) {
+    for (const item of payload.items) {
+      const parsed = def.schema.safeParse(item);
+      if (!parsed.success) {
+        return { ok: false, error: buildValidationError(def, parsed.error) };
+      }
+    }
+  }
+  // The currently supported dashboard compiler explicitly rejects native
+  // widget creation. Do so BEFORE reservation rather than leaving a
+  // permanent ownership claim for a request guaranteed not to reach Notion.
+  if (def.name === "apply_dashboard_manifest" &&
+      payload.items.some((item) => item && typeof item === "object" &&
+        Array.isArray((item as { manifest?: { native_views?: unknown[] } }).manifest?.native_views) &&
+        (item as { manifest: { native_views: { mode?: string }[] } }).manifest.native_views
+          .some((view) => view?.mode === "dashboard_widget"))) {
+    return { ok: false, error: {
+      code: "widget_runtime_not_attested",
+      message: "Dashboard widget creation through a manifest is not enabled.",
+      fix: "Use a separately authorized protected widget creation operation.",
+    } };
+  }
   let context: DurableContext | undefined;
   let partialBatch: BatchResult | undefined;
   try {
@@ -443,6 +491,15 @@ async function runProtectedBatch(
   } catch (error) {
     const reason = error && typeof error === "object" && "code" in error
       ? String(error.code) : "idempotency_infrastructure_error";
+    // Target validation failed before any durable owner was allocated and
+    // before an SDK operation. Do not misreport this as an unknown send.
+    if (!context && ["target_claim_invalid", "target_claim_duplicate_in_request"].includes(reason)) {
+      return { ok: false, error: {
+        code: reason,
+        message: "Protected target admission rejected a missing, unresolved, or duplicate primitive identity.",
+        fix: "Supply a canonical data_source_id, unique target name, and exact parent identity before submitting a new request.",
+      } };
+    }
     return attachIdempotencyReceipt({ ...(partialBatch ?? {}), ok: false, error: {
       code: "idempotency_indeterminate",
       message: "The durable idempotency outcome could not be verified. Automatic replay is blocked.",
