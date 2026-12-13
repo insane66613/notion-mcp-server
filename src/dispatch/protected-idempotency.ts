@@ -384,14 +384,19 @@ function pruneLedger(ledger) {
     // original provider attempt. Keep the evidence until owner-led native
     // reconciliation; no TTL/size eviction of claimed history is safe.
     const claimedOwners = new Set(Object.values(ledger.target_claims ?? {}));
+    // Legacy attempted targeted writes have no owner in the claim index.
+    // Preserve the only remaining evidence even if their result was unsuccessful.
+    const protectedHistory = (hash, entry) => claimedOwners.has(hash) ||
+        (TARGETED_OPERATIONS.has(entry.operation) && entry.downstream_write_attempted &&
+            !Array.isArray(entry.target_claim_scopes));
     const cutoff = Date.now() - ttlMs;
     for (const [hash, entry] of Object.entries(ledger.entries)) {
-        if (entry.state !== "completed" || claimedOwners.has(hash)) continue;
+        if (entry.state !== "completed" || protectedHistory(hash, entry)) continue;
         const completedMs = Date.parse(entry.completed_at ?? entry.updated_at ?? "");
         if (Number.isFinite(completedMs) && completedMs < cutoff) delete ledger.entries[hash];
     }
     const completed = Object.entries(ledger.entries)
-        .filter(([hash, entry]) => entry.state === "completed" && !claimedOwners.has(hash))
+        .filter(([hash, entry]) => entry.state === "completed" && !protectedHistory(hash, entry))
         .sort(([, left], [, right]) => Date.parse(left.updated_at) - Date.parse(right.updated_at));
     while (Object.keys(ledger.entries).length > maxEntries && completed.length > 0) {
         const [hash] = completed.shift();
